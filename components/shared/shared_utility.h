@@ -202,7 +202,7 @@ namespace Detours
 			}
 
 			friend void AddLogHook(uint8_t * target, const char* msg);
-			friend static void RemoveLogHook(uint8_t * target);
+			friend void RemoveLogHook(uint8_t * target);
 		};
 
 		// Print a message when the code at the target address is executed

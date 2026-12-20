@@ -77,7 +77,7 @@ int __cdecl FS_HashFileName(const char *fname, int hashSize)
 
 const char* FS_GetExtensionSubString(const char* filename)
 {
-	if (filename == '\0')
+	if (filename == nullptr)
 		return NULL;
 
 	const char* substr = 0;

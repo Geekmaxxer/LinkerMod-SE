@@ -51,8 +51,8 @@ struct GfxRawPixel
 	char a;
 
 	GfxRawPixel(void);
-	GfxRawPixel(vec3& vec);
-	GfxRawPixel(vec4& vec);
+	GfxRawPixel(const vec3& vec);
+	GfxRawPixel(const vec4& vec);
 };
 
 struct GfxRawImage

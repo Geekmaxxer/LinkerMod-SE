@@ -1,0 +1,115 @@
+# LinkerMod-SE Native C/C++ Plugin SDK Guide
+
+LinkerMod-SE includes a versioned C11/C++20 native plugin ABI (`LMSE_API_VERSION = 1`) modeled after SKSE/F4SE. Native plugins compile as **32-bit x86 (Win32) DLLs** against only the public headers under `sdk/include/lmse/`, with zero dependency on LinkerMod-SE internal sources.
+
+## 1. Public SDK Headers (`sdk/include/lmse/`)
+
+All 9 headers compile cleanly under both C11 (`-std=c11 -Wall -Wextra -Werror`) and C++20 (`-std=c++20 -Wall -Wextra -Werror`):
+
+| Header | Contents |
+| --- | --- |
+| `lmse_api.h` | Master `LmseHostApi` table, `LMSE_API_VERSION = 1`, logging, and sub-API pointers |
+| `lmse_plugin.h` | `LmsePluginInfo`, `LMSE_PluginQuery`, `LMSE_PluginLoad`, `LMSE_PluginUnload`, flags, `LMSE_CALL` / `LMSE_EXPORT` |
+| `lmse_script.h` | Register GSC/CSC builtins & methods, typed arg getters/return setters, `ExecThread` |
+| `lmse_events.h` | Lifecycle & gameplay hooks: `OnMapLoad`, `OnMapShutdown`, `OnPreMapRestart`, `OnServerFrame`, `OnClientFrame`, `OnPmovePre`/`Post`, `OnCalcView`, `OnCalcViewmodel`, `OnBulletFire`, `OnNetMessage` |
+| `lmse_render.h` | D3D9 draw callback, `WorldToScreen`, 2D/3D texture swaps, HLSL shaders, 2D overlays, 3D primitives, entity highlights, stock HUD suppression, screenshots |
+| `lmse_audio.h` | Retail mixer mute/volume scaling + external 2D & 3D spatialized audio playback |
+| `lmse_assets.h` | XAsset lookup, pool telemetry, and pre-load pool size requests |
+| `lmse_dvar.h` | Runtime DVAR & console command registration, DVAR getters/setters |
+| `lmse_memory.h` | Verified retail binary info, `VerifyBytes`, `VerifyAndPatch`, `DetourFunction`, `PatchCall` |
+
+Every interface struct begins with `uint32_t structSize` so future API revisions remain backwards-compatible without breaking existing plugins.
+
+---
+
+## 2. Plugin Discovery & Load Order
+
+LinkerMod-SE discovers and loads plugins in deterministic sorted order:
+
+1. **Global plugins:** `<Black Ops>\linkermod-se\plugins\*.dll`
+2. **Manifest-declared mod plugins:** `mods\<active_mod>\lmse.json` `"plugins": ["plugins/my_plugin.dll"]`
+3. **Mod folder plugins:** `mods\<active_mod>\plugins\*.dll`
+
+Security and validation rules:
+- Paths are canonicalized and confined to the plugin root (path traversal `..` and non-`.dll` extensions are rejected).
+- Every loaded plugin's SHA-256 hash, name, version, API level, and scope (`global` or `mod`) are logged to `logs/linkermod-se.log`.
+- Duplicate plugin names and incompatible `apiVersion` / `structSize` values are rejected cleanly before `LMSE_PluginLoad` is called.
+- Use console command `se_plugins` at runtime to inspect all loaded plugins and fault states.
+
+---
+
+## 3. SEH Fault Isolation & Zero-Overhead Fast Paths
+
+- `LMSE_PluginQuery`, `LMSE_PluginLoad`, `LMSE_PluginUnload`, and every registered plugin callback are wrapped in Win32 Structured Exception Handling (`__try` / `__except`).
+- If a plugin triggers an access violation or other fatal SEH exception, LinkerMod-SE logs the plugin name, exception code, and address, marks the plugin faulted (`MarkPluginFaulted`), and evicts its callbacks so the game continues running cleanly.
+- Callback dispatch checks an atomic subscriber counter before entering any lock or loop, preserving zero overhead when no plugin subscribes to an event.
+
+---
+
+## 4. Minimal Plugin Walkthrough (`sdk/templates/native_plugin_template/`)
+
+```cpp
+#include <lmse/lmse_api.h>
+
+static const LmseHostApi* g_api = nullptr;
+static uint32_t g_mapLoadHandle = 0;
+
+static void LMSE_CALL OnMapLoad(const char* mapName, void*) {
+    if (g_api && g_api->Log) {
+        g_api->Log(LMSE_LOG_INFO, "my_lmse_plugin", mapName ? mapName : "<unknown>");
+    }
+}
+
+static void LMSE_CALL GScr_MyPluginMultiply() {
+    const auto* s = g_api->script;
+    int32_t a = s->GetNumParam(LMSE_SCRIPT_SERVER) >= 1 ? s->GetInt(0, LMSE_SCRIPT_SERVER) : 0;
+    int32_t b = s->GetNumParam(LMSE_SCRIPT_SERVER) >= 2 ? s->GetInt(1, LMSE_SCRIPT_SERVER) : 0;
+    s->AddInt(a * b, LMSE_SCRIPT_SERVER);
+}
+
+extern "C" {
+
+LMSE_EXPORT int LMSE_CALL LMSE_PluginQuery(LmsePluginInfo* outInfo) {
+    if (!outInfo || outInfo->structSize < sizeof(LmsePluginInfo)) return 0;
+    outInfo->structSize  = sizeof(LmsePluginInfo);
+    outInfo->apiVersion  = LMSE_API_VERSION;
+    outInfo->name        = "my_lmse_plugin";
+    outInfo->author      = "Your Name";
+    outInfo->version     = "1.0.0";
+    outInfo->description = "Starter native plugin for LinkerMod-SE";
+    outInfo->flags       = LMSE_PLUGIN_FLAG_NONE;
+    return 1;
+}
+
+LMSE_EXPORT int LMSE_CALL LMSE_PluginLoad(const LmseHostApi* api) {
+    if (!api || api->structSize < sizeof(LmseHostApi) || api->apiVersion != LMSE_API_VERSION) return 0;
+    g_api = api;
+    api->script->RegisterServerFunction("myplugin_multiply", &GScr_MyPluginMultiply);
+    g_mapLoadHandle = api->events->OnMapLoad(&OnMapLoad, nullptr);
+    return 1;
+}
+
+LMSE_EXPORT void LMSE_CALL LMSE_PluginUnload(void) {
+    if (g_api && g_api->events && g_mapLoadHandle) {
+        g_api->events->Unregister(g_mapLoadHandle);
+    }
+    g_api = nullptr;
+}
+
+} // extern "C"
+```
+
+## 5. Building a Plugin (32-bit x86 Win32 Required)
+
+Because retail `BlackOps.exe` is a 32-bit x86 process, plugins **must** target `Win32` (`x86`):
+
+```powershell
+# Visual Studio / MSBuild
+msbuild sdk\templates\native_plugin_template\native_plugin_template.vcxproj /p:Configuration=Release /p:Platform=Win32
+
+# Or CMake (32-bit generator)
+cmake -S sdk/templates/native_plugin_template -B build_plugin -A Win32
+cmake --build build_plugin --config Release
+```
+
+Copy the resulting `.dll` into `mods/<your_mod>/plugins/` (or global `linkermod-se/plugins/`) and list it in `lmse.json` if mod-scoped.

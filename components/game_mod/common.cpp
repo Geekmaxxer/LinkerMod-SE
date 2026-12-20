@@ -1,4 +1,7 @@
 #include "stdafx.h"
+#include "se_plugin_bridge.hpp"
+#include "se_telemetry.hpp"
+#include "../se_core/se_core.hpp"
 
 std::vector<LevelDependency> g_LevelDependencies;
 
@@ -12,8 +15,15 @@ void hk_Com_Init(char *commandLine)
 	// Hijack thread index #9 ("Worker7") to use as the console update thread
 	Sys_CreateThread(Sys_ConsoleThread, 9);
 
+	// Load native LinkerMod-SE SDK plugins outside the Windows loader lock, before Com_Init runs +devmap / GScr_LoadScripts
+	SE_LoadPlugins();
+
 	// Call original function
 	Com_Init(commandLine);
+
+	SE_RegisterTelemetryCommands();
+	SE_FlushPluginCommands();
+	se::PostComInit(fs_gameDirVar ? fs_gameDirVar->current.string : "");
 }
 
 void Field_Clear(field_t *edit)
@@ -60,7 +70,7 @@ void Com_DPrintf(int channel, const char *fmt, ...)
 	if (com_developer_print == NULL
 		|| (com_developer_print && com_developer_print->current.integer == 0))
 	{
-		if (!com_developer || !com_developer->current.integer)
+		if (!developer || developer->current.integer <= 0)
 			return;
 	}
 
@@ -343,10 +353,14 @@ void Com_LoadLevelFastFiles(const char *mapName)
 	R_BeginRemoteScreenUpdate();
 	DB_LoadXAssets(zoneInfo, zoneCount, 0);
 	R_EndRemoteScreenUpdate(nullptr);
+
+	se::PostLevelFastFilesLoad(mapName, fs_gameDirVar ? fs_gameDirVar->current.string : "");
 }
 
 void Com_FreeWeaponInfoMemory(int source)
 {
+	BG_RevertPatchedWeaponDefs();
+
 	if (weaponInfoSource == source)
 	{
 		weaponInfoSource = 0;
@@ -368,7 +382,7 @@ inline void __cdecl Com_RunAutoExec(int localClientNum, int controllerIndex)
 	if (localClientNum >= 0)
 	{
 		Dvar_SetInAutoExec(1);
-		if (com_developer && com_developer->current.enabled)
+		if (developer && developer->current.integer > 0)
 			Cmd_ExecuteSingleCommand(localClientNum, controllerIndex, "exec autoexec_dev.cfg");
 		Dvar_SetInAutoExec(0);
 	}

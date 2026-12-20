@@ -1,42 +1,45 @@
-*.user
-*.suo
-*.sdf
-*.ipch
-*.log
-*.opensdf
-*.vcxproj.filters
-*.nvuser
-*.opendb
-*.db
+# Build outputs and IDE state
+build/
+.vs/
+ipch/
+Release/
+Debug/
+Production/
+x64/
+Win32/
+*.obj
 *.tlog
-*.aps
+*.lastbuildstate
+*.log
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.suo
+*.user
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
 
-!components/asset_util/asset_util.vcxproj.filters
+# Runtime logs, crash dumps, and IDA databases
+logs/
+*.dmp
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
 
-/build
-/ipch
-/.vs
-/tmp
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
 
-/Debug
-/Release
-/Production
-
-components/sdk
-components/game_mod/steam
-components/**/Debug
-components/**/Release
-components/**/Production
-components/shared/*/Debug
-components/shared/*/Release
-components/shared/*/Production
-components/D3DBSP_Lib/*/Release
-components/D3DBSP_Lib/*/Debug
-components/D3DBSP_Lib/*/Production
-components/launcher/imgui.ini
-
-components/gsc_parser/src/cpp/parser
-
-!*.lib
-
-installer/tmp
+# Keep bundled third-party static libs if any under components/shared
+!components/shared/**/*.lib

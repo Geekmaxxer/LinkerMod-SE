@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../se_core/se_gameplay_state.hpp"
 
 void XAnimSetTime(XAnimTree_s *tree, unsigned int animIndex, float time, int cmdIndex)
 {
@@ -133,6 +134,29 @@ void StartWeaponAnim(int localClientNum, int weaponNum, DObj *obj, int animIndex
 		ASSERT(perk_weapMeleeMultiplier->current.value > 0.0f);
 
 		rate /= perk_weapMeleeMultiplier->current.value;
+	}
+
+	// LinkerMod-SE: mirror per-player weapon mod & custom perk animation speeds
+	if (se::gameplay::HasAnyPlayerWeaponMods() || se::gameplay::HasAnyActiveCustomPerks())
+	{
+		const int cid = static_cast<unsigned char>(*(cgameGlob + 0x8A494)); // cg->predictedPlayerState.clientNum (0x8A364 + 0x130)
+		const auto pmod = se::gameplay::GetPlayerWeaponMod(cid, static_cast<std::uint32_t>(weaponNum));
+		const auto cperk = se::gameplay::GetCombinedCustomPerkModifiers(cid);
+		float timeScale = 1.0f;
+		if (IS_WEAPONSTATE_RELOAD(weaponstate) || IS_WEAPONSTATE_RELOAD(weaponstateLeft))
+			timeScale = (pmod.active ? pmod.reloadScale : 1.0f) * cperk.reloadScale;
+		else if (weaponstate == WEAPON_RECHAMBER_START || weaponstate == WEAPON_RECHAMBERING)
+			timeScale = (pmod.active ? pmod.fireRateScale : 1.0f) * cperk.fireRateScale;
+		else if (BG_CanFastSwitch(weapDef, weaponstate))
+			timeScale = (pmod.active ? pmod.switchScale : 1.0f) * cperk.switchScale;
+		else if (IS_WEAPONSTATE_OFFHAND(weaponstate))
+			timeScale = (pmod.active ? pmod.offhandScale : 1.0f) * cperk.offhandScale;
+		else if (weaponstate == WEAPON_SPRINT_DROP)
+			timeScale = (pmod.active ? pmod.sprintRecoveryScale : 1.0f) * cperk.sprintRecoveryScale;
+		else if (IS_WEAPONSTATE_MELEE(weaponstate))
+			timeScale = (pmod.active ? pmod.meleeScale : 1.0f) * cperk.meleeScale;
+		if (timeScale > 0.01f && timeScale != 1.0f)
+			rate /= timeScale;
 	}
 
 	for (int i = 1; i < WEAP_ANIM_VIEWMODEL_END; i++)

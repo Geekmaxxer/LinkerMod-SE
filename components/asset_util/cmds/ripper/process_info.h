@@ -27,3 +27,29 @@ extern ProcessInfo g_process;
 
 int ProcessInfo_Init(processId_t pid);
 void ProcessInfo_Free(void);
+
+template<typename T>
+inline T ForeignPointer<T>::operator*(void) const
+{
+	T out;
+	SIZE_T numofbytesread = 0;
+	ReadProcessMemory(g_process.handle, pAddress, &out, sizeof(T), &numofbytesread);
+	return out;
+}
+
+template<typename T>
+inline T ForeignPointer<T>::operator[](int index) const
+{
+	T out;
+	SIZE_T numofbytesread = 0;
+	ReadProcessMemory(g_process.handle, pAddress + index, &out, sizeof(T), &numofbytesread);
+	return out;
+}
+
+template<typename T>
+inline T* ForeignPointer<T>::operator->(void) const
+{
+	SIZE_T numofbytesread;
+	ReadProcessMemory(g_process.handle, (void*)pAddress, (void*)&content, sizeof(T), &numofbytesread);
+	return (T*)&content;
+}

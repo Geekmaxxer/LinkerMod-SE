@@ -1569,6 +1569,7 @@ void R_StreamUpdate_EndQuery_Internal()
 		{
 			int imagePartIndex = 0;
 			GfxImage *image = nullptr;
+			stream_status status{};
 
 			while (true)
 			{
@@ -1592,7 +1593,7 @@ void R_StreamUpdate_EndQuery_Internal()
 					goto LABEL_23;
 			}
 
-			stream_status status = R_StreamRequestImageAllocation(request, image, true, streamFrontendGlob.imageImportance[imagePartIndex]);
+			status = R_StreamRequestImageAllocation(request, image, true, streamFrontendGlob.imageImportance[imagePartIndex]);
 
 			if (status == STREAM_STATUS_INPROGRESS)
 			{

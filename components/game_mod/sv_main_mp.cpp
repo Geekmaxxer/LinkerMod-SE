@@ -114,12 +114,13 @@ void SV_PostFrame(bool FrameTimeout)
 // Should always be enabled except when doing ChangeLevel()
 int sv_allowMapPreload = 1;
 
-int __cdecl SV_UseMapPreloading(void)
+int __cdecl SV_UseMapPreloading(bool consume)
 {
 	int preload = sv_allowMapPreload;
 
-	// Re-enable preloading for the next check
-	if (!preload)
+	// Only SV_SpawnServer consumes the one-shot override; PartyHost can query
+	// before server spawn without resetting preload for the same transition.
+	if (!preload && consume)
 		sv_allowMapPreload = true;
 
 	return preload;
@@ -134,7 +135,9 @@ void __declspec(naked) mfh_PartyHost_StartMatch(void)
 	{
 		push ecx
 		push edi
+		push 0
 		call SV_UseMapPreloading
+		add esp, 4
 		pop edi
 		pop ecx
 
@@ -160,7 +163,9 @@ void __declspec(naked) mfh_SV_SpawnServer(void)
 	{
 		push ecx
 		push edi
+		push 1
 		call SV_UseMapPreloading
+		add esp, 4
 		pop edi
 		pop ecx
 

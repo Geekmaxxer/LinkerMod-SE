@@ -130,7 +130,8 @@ VANILLA_DVAR(cl_demoLiveStreaming, 0x028D9DD0);
 VANILLA_DVAR(cl_ingame, 0x02910158);
 VANILLA_DVAR(com_sv_running, 0x0243FD3C);
 VANILLA_DVAR(com_maxclients, 0x02481720);
-VANILLA_DVAR(com_developer, 0x0243FCA0);
+// Retail slot for integer DVAR `developer` (0..2), not `com_developer`.
+VANILLA_DVAR(developer, 0x0243FCA0);
 VANILLA_DVAR(sv_mapname, 0x02899CEC);
 VANILLA_DVAR(sv_floodProtect, 0x02866FE4);
 

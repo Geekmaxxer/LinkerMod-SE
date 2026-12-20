@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" ToolsVersion="12.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -14,24 +14,25 @@
     <ProjectGuid>{BC639CC4-91E1-4F6F-8953-FEC7200DB40C}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
     <RootNamespace>parser</RootNamespace>
+      <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
-    <PlatformToolset>v120</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>v120</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
     <WholeProgramOptimization>true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ImportGroup Label="ExtensionSettings">
-    <Import Project="props\win_flex_bison_custom_build.props" />
+    <Import Project="custom_build_rules\win_flex_bison_custom_build.props" />
   </ImportGroup>
   <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
@@ -47,11 +48,13 @@
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
     <LinkIncremental>false</LinkIncremental>
-    <OutDir>.\bin\</OutDir>
+    <OutDir>..\..\build\$(Configuration)\</OutDir>
     <IntDir>obj\$(Configuration)\</IntDir>
+    <TargetName>gsc_parser</TargetName>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
       <PrecompiledHeader>
       </PrecompiledHeader>
       <WarningLevel>Level3</WarningLevel>
@@ -81,13 +84,14 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
     <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
       <WarningLevel>Level3</WarningLevel>
       <PrecompiledHeader>
       </PrecompiledHeader>
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>WIN32;NDEBUG;_CONSOLE;_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;__STDC_VERSION__=199901L;_CRT_SECURE_NO_WARNINGS;NDEBUG;_CONSOLE;_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -96,21 +100,19 @@
       <OptimizeReferences>true</OptimizeReferences>
     </Link>
     <Bison>
-      <OutputFile>$(ProjectDir)/src/cpp/parser/%(Filename).tab.cpp</OutputFile>
-      <DefinesFile>$(ProjectDir)/src/cpp/parser/%(Filename).tab.hpp</DefinesFile>
+      <OutputFile>cpp/parser/%(Filename).tab.cpp</OutputFile>
+      <DefinesFile>cpp/parser/%(Filename).tab.hpp</DefinesFile>
       <Warnings>all</Warnings>
       <Verbose>
       </Verbose>
     </Bison>
     <Flex>
-      <OutputFile>$(ProjectDir)/src/cpp/parser/%(Filename).yy.cpp</OutputFile>
-      <HeaderFile>$(ProjectDir)/src/cpp/parser/%(Filename).yy.h</HeaderFile>
+      <OutputFile>cpp/parser/%(Filename).yy.cpp</OutputFile>
+      <HeaderFile>cpp/parser/%(Filename).yy.h</HeaderFile>
       <Reentrant>true</Reentrant>
     </Flex>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="..\src\cpp\**\*.c" />
-    <ClCompile Include="..\src\cpp\**\*.cpp" />
     <ClCompile Include="src\cpp\cache\cache.cpp" />
     <ClCompile Include="src\cpp\cl\cl_arg.cpp" />
     <ClCompile Include="src\cpp\cl\cl_cmd.cpp" />
@@ -154,8 +156,6 @@
     <ClCompile Include="src\cpp\util\location.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="..\src\cpp\**\*.h" />
-    <ClInclude Include="..\src\cpp\**\*.hpp" />
     <ClInclude Include="src\cpp\cache\cache.h" />
     <ClInclude Include="src\cpp\cl\cl_arg.h" />
     <ClInclude Include="src\cpp\cl\cl_cmd.h" />
@@ -204,6 +204,6 @@
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
-    <Import Project="props\win_flex_bison_custom_build.targets" />
+    <Import Project="custom_build_rules\win_flex_bison_custom_build.targets" />
   </ImportGroup>
 </Project>

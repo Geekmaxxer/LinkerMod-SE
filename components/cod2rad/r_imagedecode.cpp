@@ -45,7 +45,7 @@ GfxRawPixel::GfxRawPixel(void)
 {
 }
 
-GfxRawPixel::GfxRawPixel(vec3& vec)
+GfxRawPixel::GfxRawPixel(const vec3& vec)
 {
 	this->r = (BYTE)(vec.r * 255.0f);
 	this->g = (BYTE)(vec.g * 255.0f);
@@ -53,7 +53,7 @@ GfxRawPixel::GfxRawPixel(vec3& vec)
 	this->a = -1;
 }
 
-GfxRawPixel::GfxRawPixel(vec4& vec)
+GfxRawPixel::GfxRawPixel(const vec4& vec)
 {
 	this->r = (BYTE)(vec.r * 255.0f);
 	this->g = (BYTE)(vec.g * 255.0f);

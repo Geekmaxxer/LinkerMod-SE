@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "se_gameplay_bridge.hpp"
 
 WeaponVariantDef *bg_weaponVariantDefs[2048];
 WeaponVariantDefHash bg_weaponVariantNameHashTable[2048];
@@ -190,10 +191,10 @@ void BG_InitDefaultWeaponDef()
 	bg_weaponVariantNameHashTableSorted = false;
 }
 
-// /bgame/bg_weapons_def.cpp:274
-void BG_ClearWeaponDef()
+void BG_RevertPatchedWeaponDefs()
 {
-	// Set changed variables back to default
+	SE_RevertGlobalWeaponDefEdits();
+	// Set changed variables back to default before fastfiles can be unloaded
 	for (auto& weapon : bg_PatchedVariantDefs)
 	{
 		weapon->weapDef->iStartAmmo -= 1;
@@ -205,6 +206,12 @@ void BG_ClearWeaponDef()
 	bg_CheckedVariantDefs.clear();
 	bg_PatchedVariantDefs.clear();
 	bg_PatchedWeapDefs.clear();
+}
+
+// /bgame/bg_weapons_def.cpp:274
+void BG_ClearWeaponDef()
+{
+	BG_RevertPatchedWeaponDefs();
 
 	BG_InitDefaultWeaponDef();
 

@@ -1,5 +1,30 @@
 #define G_VERSION 1, 3, 2
 #include "stdafx.h"
+#include "../se_core/se_core.hpp"
+#include "../se_core/se_crash_report.hpp"
+#include "../se_core/se_pools.hpp"
+#include "../se_core/se_render_lifecycle.hpp"
+#include "se_audio_bridge.hpp"
+#include "se_autoload.hpp"
+#include "se_events.hpp"
+#include "se_gameplay_bridge.hpp"
+#include "se_plugin_bridge.hpp"
+#include "se_input_bridge.hpp"
+#include "se_render_bridge.hpp"
+#include "se_script_bridge.hpp"
+#include "se_vm_provenance.hpp"
+
+static std::string GameMod_BuildCrashContext()
+{
+	char buf[512]{};
+	const char* fs_game = (fs_gameDirVar && fs_gameDirVar->current.string) ? fs_gameDirVar->current.string : "";
+	const char* mapname = Dvar_GetString("mapname");
+	const char* nextmap = Dvar_GetString("nextmap");
+	const int dev = developer ? developer->current.integer : 0;
+	sprintf_s(buf, "  fs_game=%s\n  mapname=%s\n  nextmap=%s\n  developer=%d",
+		fs_game, mapname ? mapname : "", nextmap ? nextmap : "", dev);
+	return buf;
+}
 
 // Defined in patch_misc.cpp
 #if USE_MISC_PATCHES
@@ -38,6 +63,14 @@ BOOL GameMod_Init(HMODULE hModule)
 	// Disable STDOUT buffering
 	//
 	setvbuf(stdout, nullptr, _IONBF, 0);
+
+	//
+	// Initialize LinkerMod-SE early safety core (binary verification, logging, PatchGuard, net fixes)
+	//
+	se::render::SetBorderlessEnforceCallback(&R_EnforceBorderlessFullPanel);
+	se::crash::SetGameContextProvider(&GameMod_BuildCrashContext);
+	se::crash::SetVmStackProvider(&SE_BuildCrashVmStackReport);
+	se::EarlyInit(hModule);
 
 	//
 	// Bypass CEG's code hashes
@@ -144,6 +177,17 @@ BOOL GameMod_Init(HMODULE hModule)
 	// Patch openfile, closefile
 	//
 	Scr_PatchFunctions();
+
+	//
+	// Install LinkerMod-SE Script Extender (GSC/CSC builtins, detours, autoload, event bus, net bus)
+	//
+	SE_InstallScriptExtenderHooks();
+	SE_InstallAutoloadHooks();
+	SE_InstallEventHooks();
+	SE_InstallRenderHooks();
+	SE_InstallInputHooks();
+	SE_InstallAudioHooks();
+	SE_InstallGameplayHooks();
 	
 	//
 	// Add r_showTess
@@ -195,6 +239,7 @@ BOOL GameMod_Init(HMODULE hModule)
 	Detours::X86::DetourFunction((PBYTE)0x005A30FD, (PBYTE)mfh_PartyHost_StartMatch);
 	Detours::X86::DetourFunction((PBYTE)0x0050F06B, (PBYTE)mfh_SV_SpawnServer);
 	Detours::X86::DetourFunction((PBYTE)0x007FBBB0, (PBYTE)GScr_ChangeLevel);
+	DB_InstallLoadXAssetsHook();
 
 	// Add Support for Custom Server / Client Commands
 	Detours::X86::DetourFunction((PBYTE)0x004AFBC7, (PBYTE)&mfh_ClientCommand);				// SERVERSIDE
@@ -568,6 +613,12 @@ BOOL GameMod_Init(HMODULE hModule)
 	ptr = &hk_SetWindowLongA;
 	PatchMemory(0x009A33C8, (PBYTE)&ptr, 4);
 
+	ptr = &hk_SetWindowPos;
+	PatchMemory(0x009A33B8, (PBYTE)&ptr, 4);
+
+	ptr = &hk_ScreenToClient;
+	PatchMemory(0x009A3394, (PBYTE)&ptr, 4);
+
 	//
 	// Utilize DirectX 9Ex when possible
 	//
@@ -653,21 +704,9 @@ BOOL GameMod_Init(HMODULE hModule)
 #endif
 
 	//
-	// Increase Asset Limits
+	// Increase Asset Limits (IDA-audited XAsset pools + g_assetEntryPool)
 	//
-	DB_ReallocXAssetPool(ASSET_TYPE_WEAPON, 254); // Must not exceed BYTE_MAX (255)
-
-	void* g_XModelPool_entries = (PBYTE)(DB_ReallocXAssetPool(ASSET_TYPE_XMODEL, 2048)) + 4;
-	PatchMemory(0x0047298B, (PBYTE)&g_XModelPool_entries, 4); // DB_GetXModelAtIndex
-	PatchMemory(0x004F3E36, (PBYTE)&g_XModelPool_entries, 4); // DB_GetXModelIndex
-
-	void* g_MaterialPool_entries = (PBYTE)(DB_ReallocXAssetPool(ASSET_TYPE_MATERIAL, 4096)) + 8;
-	PatchMemory(0x0052C28B, (PBYTE)&g_MaterialPool_entries, 4); // DB_GetMaterialAtIndex
-	PatchMemory(0x005FB286, (PBYTE)&g_MaterialPool_entries, 4); // DB_GetMaterialIndex
-
-	void* g_GfxImagePool_entries = (PBYTE)(DB_ReallocXAssetPool(ASSET_TYPE_IMAGE, 6000)) + 4;
-	PatchMemory(0x004561D8, (PBYTE)&g_GfxImagePool_entries, 4); // DB_GetImageAtIndex
-	PatchMemory(0x005A1DC6, (PBYTE)&g_GfxImagePool_entries, 4); // DB_GetImageIndex
+	se::pools::InstallPoolExpansions();
 
 	PatchUseFF();
 
@@ -695,6 +734,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 	}
 	else if(ul_reason_for_call == DLL_PROCESS_DETACH)
 	{
+		SE_UnloadPlugins(lpReserved != nullptr);
+		se::Shutdown();
 		ReShade_Free();
 		if (ReflectionsWereUpdated() && IsInjectionMode())
 			return InjectReflections();

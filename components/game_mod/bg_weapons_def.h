@@ -242,6 +242,7 @@ void BG_SetupWeaponAlts(unsigned int weapIndex, void(__cdecl *regWeap)(unsigned 
 void BG_SetupDualWieldAlts(unsigned int weapIndex, void(__cdecl *regWeap)(unsigned int));
 void BG_SetupWeaponMountedVersions(unsigned int weaponIndex, void(__cdecl *regWeap)(unsigned int));
 void BG_InitDefaultWeaponDef();
+void BG_RevertPatchedWeaponDefs();
 void BG_ClearWeaponDef();
 void BG_SetupWeaponIndex(unsigned int weapIndex);
 int BG_SetupWeaponVariantDef(WeaponVariantDef *weapVariantDef, void(__cdecl *regWeap)(unsigned int));

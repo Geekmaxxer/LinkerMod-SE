@@ -2,7 +2,7 @@
 #include "bg_weapons_def.h"
 
 #define MAX_MATERIAL_POOL_SIZE	0x1000
-#define MAX_XMODEL_POOL_SIZE	0x3E8
+#define MAX_XMODEL_POOL_SIZE	0x1000
 
 enum FF_DIR : DWORD
 {
@@ -227,6 +227,7 @@ void DB_SyncXAssets();
 void DB_LoadGraphicsAssetsForPC();
 void DB_ModXFileHandle_hk();
 void DB_ModXFileHandle(HANDLE *zoneFile, char* zoneName, FF_DIR *zoneDir);
+void DB_InstallLoadXAssetsHook();
 void* DB_ReallocXAssetPool(XAssetType type, unsigned int size);
 void __cdecl DB_ListAssetPool_f(void);
 bool DB_IsXAssetDefault(XAssetType type, const char *name);

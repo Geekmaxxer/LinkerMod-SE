@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -26,21 +26,21 @@
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
     <CharacterSet>Unicode</CharacterSet>
-    <PlatformToolset>v142</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
     <WholeProgramOptimization>true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
-    <PlatformToolset>v142</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Production|Win32'" Label="Configuration">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
     <WholeProgramOptimization>true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
-    <PlatformToolset>v142</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ImportGroup Label="ExtensionSettings">
@@ -203,6 +203,18 @@
     <ClCompile Include="r_stream.cpp" />
     <ClCompile Include="r_streamalloc.cpp" />
     <ClCompile Include="scr_cmds.cpp" />
+    <ClCompile Include="se_audio_bridge.cpp" />
+    <ClCompile Include="se_autoload.cpp" />
+    <ClCompile Include="se_events.cpp" />
+    <ClCompile Include="se_gameplay_bridge.cpp" />
+    <ClCompile Include="se_plugin_bridge.cpp" />
+    <ClCompile Include="se_input_bridge.cpp" />
+    <ClCompile Include="se_render_bridge.cpp" />
+    <ClCompile Include="se_script_bridge.cpp" />
+    <ClCompile Include="se_script_vm.cpp" />
+    <ClCompile Include="se_stdlib_bridge.cpp" />
+    <ClCompile Include="se_telemetry.cpp" />
+    <ClCompile Include="se_vm_provenance.cpp" />
     <ClCompile Include="sv_ccmds_mp.cpp" />
     <ClCompile Include="sv_client_mp.cpp" />
     <ClCompile Include="sv_main_mp.cpp" />
@@ -284,6 +296,18 @@
     <ClInclude Include="r_stream.h" />
     <ClInclude Include="r_streamalloc.h" />
     <ClInclude Include="scr_cmds.h" />
+    <ClInclude Include="se_autoload.hpp" />
+    <ClInclude Include="se_audio_bridge.hpp" />
+    <ClInclude Include="se_events.hpp" />
+    <ClInclude Include="se_gameplay_bridge.hpp" />
+    <ClInclude Include="se_plugin_bridge.hpp" />
+    <ClInclude Include="se_input_bridge.hpp" />
+    <ClInclude Include="se_render_bridge.hpp" />
+    <ClInclude Include="se_script_bridge.hpp" />
+    <ClInclude Include="se_script_vm.hpp" />
+    <ClInclude Include="se_stdlib_bridge.hpp" />
+    <ClInclude Include="se_telemetry.hpp" />
+    <ClInclude Include="se_vm_provenance.hpp" />
     <ClInclude Include="stdafx.h" />
     <ClInclude Include="sv_ccmds_mp.h" />
     <ClInclude Include="sv_client_mp.h" />
@@ -299,6 +323,12 @@
     <ClInclude Include="win_main.h" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\se_core\se_core.vcxproj">
+      <Project>{a7e3c124-9b50-4f21-8e17-6c3d2b9a4f10}</Project>
+    </ProjectReference>
+    <ProjectReference Include="..\shared\detours\detours.vcxproj">
+      <Project>{06e30c65-d79a-4fec-8a60-b36d907e6601}</Project>
+    </ProjectReference>
     <ProjectReference Include="..\shared\jsoncpp\makefiles\msvc\lib_json.vcxproj">
       <Project>{1e6c2c1c-6453-4129-ae3f-0ee8e6599c89}</Project>
     </ProjectReference>

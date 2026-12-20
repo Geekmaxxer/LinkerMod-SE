@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../se_core/se_gameplay_state.hpp"
 
 WeaponVariantDef *bg_weapAmmoTypes[2048];
 WeaponDef *bg_sharedAmmoCaps[2048];
@@ -268,6 +269,27 @@ void BG_AddAmmoToClip(playerState_s *ps, int clipIndex, int amount)
 		clip->count = min(clip->count, maximum);
 		break;
 	}
+
+	// LinkerMod-SE: per-player clipSizeScale override
+	if (se::gameplay::HasAnyPlayerWeaponMods())
+	{
+		const int cid = static_cast<unsigned char>(ps->clientNum);
+		for (int slot = 0; slot < ARRAYSIZE(ps->heldWeapons); slot++)
+		{
+			const unsigned int widx = ps->heldWeapons[slot].weapon;
+			if (!widx) continue;
+			WeaponVariantDef *wvd = BG_GetWeaponVariantDef(widx);
+			if (!wvd || wvd->iClipIndex != clipIndex) continue;
+			const auto pmod = se::gameplay::GetPlayerWeaponMod(cid, widx);
+			if (pmod.active && pmod.clipSizeScale != 1.0f)
+			{
+				const int scaledMax = (std::max)(1, static_cast<int>(static_cast<float>(wvd->iClipSize) * pmod.clipSizeScale));
+				if (clip->count > scaledMax)
+					clip->count = scaledMax;
+			}
+			break;
+		}
+	}
 }
 
 // /bgame/bg_weapons_ammo.cpp:470
@@ -304,6 +326,16 @@ int BG_GetAmmoPlayerMax(playerState_s *ps, unsigned int weaponIndex, unsigned in
 			if (BG_HasPerk(ps->perks, PERK_STOCKPILE))
 				total += (BG_GetClipSize(thisWeapIdx) * 2);
 		}
+	}
+
+	if (se::gameplay::HasAnyPlayerWeaponMods() || se::gameplay::HasAnyActiveCustomPerks())
+	{
+		const int cid = static_cast<unsigned char>(ps->clientNum);
+		const auto pmod = se::gameplay::GetPlayerWeaponMod(cid, weaponIndex);
+		const auto cperk = se::gameplay::GetCombinedCustomPerkModifiers(cid);
+		const float ammoScale = (pmod.active ? pmod.maxAmmoScale : 1.0f) * cperk.maxAmmoScale;
+		if (ammoScale != 1.0f && total > 0)
+			total = (std::max)(1, static_cast<int>(static_cast<float>(total) * ammoScale));
 	}
 
 	return total;

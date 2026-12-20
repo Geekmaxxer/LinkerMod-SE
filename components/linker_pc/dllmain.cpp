@@ -1,18 +1,13 @@
 #define G_VERSION 1, 0, 0
 #include "stdafx.h"
 #include "r_material_load_obj.h"
+#include "se_linker_diag.hpp"
 
 #define FIND_STATEMAPS 1
 
 LONG WINAPI MyUnhandledExceptionFilter(PEXCEPTION_POINTERS ExceptionInfo)
 {
-	printf("\n\nEXCEPTION DETECTED:\n");
-	printf("EIP: 0x%X\n", ExceptionInfo->ContextRecord->Eip);
-	printf("EX0: 0x%p\n", (void*)ExceptionInfo->ExceptionRecord->ExceptionInformation[0]);
-	printf("EX1: 0x%p\n", (void*)ExceptionInfo->ExceptionRecord->ExceptionInformation[1]);
-	printf("\n\n");
-
-	return EXCEPTION_CONTINUE_SEARCH;
+	return SE_LinkerDiag_UnhandledExceptionFilter(ExceptionInfo);
 }
 
 BOOL g_initted = FALSE;
@@ -76,6 +71,7 @@ BOOL LinkerMod_Init()
 #endif
 
 	g_initted = TRUE;
+	SE_LinkerDiag_Install();
 	return TRUE;
 }
 
@@ -85,6 +81,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 	{
 		DisableThreadLibraryCalls(hModule);
 		return LinkerMod_Init();
+	}
+	else if (ul_reason_for_call == DLL_PROCESS_DETACH)
+	{
+		SE_LinkerDiag_PrintSummary();
 	}
 
 	return TRUE;

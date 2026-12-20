@@ -42,11 +42,25 @@ void Scr_PatchFunctions()
 	PatchMemory((ULONG_PTR)&client_functions[142].actionFunc, (PBYTE)&ptr, 4);
 }
 
+static bool Scr_IsUnsafeScriptDataPath(const char* filename)
+{
+	if (!filename || !filename[0])
+		return true;
+	if (strstr(filename, "..") != nullptr)
+		return true;
+	if (strchr(filename, ':') != nullptr)
+		return true;
+	if (filename[0] == '/' || filename[0] == '\\')
+		return true;
+	return false;
+}
+
 void CScr_OpenFile()
 {
-	if (!com_developer->current.enabled || !developer_script->current.enabled)
+	if (!developer || developer->current.integer <= 0 || !developer_script || !developer_script->current.enabled)
 	{
 		Scr_AddInt(-1, SCRIPTINSTANCE_CLIENT);
+		return;
 	}
 
 	int* f = 0;
@@ -72,14 +86,11 @@ void CScr_OpenFile()
 			//
 			// Prevent Scripts from Opening Files Outside of the ScriptData Directory
 			//
-			char* possibleRelativePath = strstr((char*)filename, "..");
-			if (possibleRelativePath == filename && strlen(possibleRelativePath) >= 3)
+			if (Scr_IsUnsafeScriptDataPath(filename))
 			{
-				if (possibleRelativePath[2] == '/' || possibleRelativePath[2] == '\\')
-				{
-					Com_Printf(24, "OpenFile failed.  Relative paths are not allowed!\n");
-					Scr_AddInt(-1, SCRIPTINSTANCE_CLIENT);
-				}
+				Com_Printf(24, "OpenFile failed.  Relative paths are not allowed!\n");
+				Scr_AddInt(-1, SCRIPTINSTANCE_CLIENT);
+				return;
 			}
 
 			if (!strcmp(mode, "read"))
@@ -137,9 +148,10 @@ void CScr_OpenFile()
 
 void GScr_OpenFile()
 {
-	if (!com_developer->current.enabled || !developer_script->current.enabled)
+	if (!developer || developer->current.integer <= 0 || !developer_script || !developer_script->current.enabled)
 	{
 		Scr_AddInt(-1, SCRIPTINSTANCE_SERVER);
+		return;
 	}
 
 	int* f = 0;
@@ -165,14 +177,11 @@ void GScr_OpenFile()
 			//
 			// Prevent Scripts from Opening Files Outside of the ScriptData Directory
 			//
-			char* possibleRelativePath = strstr((char*)filename, "..");
-			if (possibleRelativePath == filename && strlen(possibleRelativePath) >= 3)
+			if (Scr_IsUnsafeScriptDataPath(filename))
 			{
-				if (possibleRelativePath[2] == '/' || possibleRelativePath[2] == '\\')
-				{
-					Com_Printf(24, "OpenFile failed.  Relative paths are not allowed!\n");
-					Scr_AddInt(-1, SCRIPTINSTANCE_SERVER);
-				}
+				Com_Printf(24, "OpenFile failed.  Relative paths are not allowed!\n");
+				Scr_AddInt(-1, SCRIPTINSTANCE_SERVER);
+				return;
 			}
 
 			if (!strcmp(mode, "read"))
@@ -230,15 +239,16 @@ void GScr_OpenFile()
 
 void CScr_CloseFile()
 {
-	if (!com_developer->current.enabled || !developer_script->current.enabled)
+	if (!developer || developer->current.integer <= 0 || !developer_script || !developer_script->current.enabled)
 	{
 		Scr_AddInt(-1, SCRIPTINSTANCE_CLIENT);
+		return;
 	}
 
 	if (Scr_GetNumParam(SCRIPTINSTANCE_CLIENT))
 	{
 		int filenum = Scr_GetInt(0, SCRIPTINSTANCE_CLIENT);
-		if (filenum < 0 || filenum > 1)
+		if (filenum < 0 || filenum >= ARRAYSIZE(client_openScriptIOFileHandles))
 		{
 			Com_Printf(24, "CloseFile failed, invalid file number %i\n", filenum);
 			Scr_AddInt(-1, SCRIPTINSTANCE_CLIENT);
@@ -272,15 +282,16 @@ void CScr_CloseFile()
 
 void GScr_CloseFile()
 {
-	if (!com_developer->current.enabled || !developer_script->current.enabled)
+	if (!developer || developer->current.integer <= 0 || !developer_script || !developer_script->current.enabled)
 	{
 		Scr_AddInt(-1, SCRIPTINSTANCE_SERVER);
+		return;
 	}
 
 	if (Scr_GetNumParam(SCRIPTINSTANCE_SERVER))
 	{
 		int filenum = Scr_GetInt(0, SCRIPTINSTANCE_SERVER);
-		if (filenum < 0 || filenum > 1)
+		if (filenum < 0 || filenum >= ARRAYSIZE(level_openScriptIOFileHandles))
 		{
 			Com_Printf(24, "CloseFile failed, invalid file number %i\n", filenum);
 			Scr_AddInt(-1, SCRIPTINSTANCE_SERVER);
@@ -314,15 +325,16 @@ void GScr_CloseFile()
 
 void __cdecl CScr_FPrint_internal(bool commaBetweenFields)
 {
-	if (!com_developer->current.enabled || !developer_script->current.enabled)
+	if (!developer || developer->current.integer <= 0 || !developer_script || !developer_script->current.enabled)
 	{
 		Scr_AddInt(-1, SCRIPTINSTANCE_CLIENT);
+		return;
 	}
 
 	if (Scr_GetNumParam(SCRIPTINSTANCE_CLIENT) > 1)
 	{
 		int filenum = Scr_GetInt(0, SCRIPTINSTANCE_CLIENT);
-		if (filenum >= 0 && filenum <= 1)
+		if (filenum >= 0 && filenum < ARRAYSIZE(client_openScriptIOFileHandles))
 		{
 			if (client_openScriptIOFileHandles[filenum])
 			{
@@ -361,15 +373,16 @@ void __cdecl CScr_FPrint_internal(bool commaBetweenFields)
 
 void __cdecl Scr_FPrint_internal(bool commaBetweenFields)
 {
-	if (!com_developer->current.enabled || !developer_script->current.enabled)
+	if (!developer || developer->current.integer <= 0 || !developer_script || !developer_script->current.enabled)
 	{
 		Scr_AddInt(-1, SCRIPTINSTANCE_SERVER);
+		return;
 	}
 
 	if (Scr_GetNumParam(SCRIPTINSTANCE_SERVER) > 1)
 	{
 		int filenum = Scr_GetInt(0, SCRIPTINSTANCE_SERVER);
-		if (filenum >= 0 && filenum <= 1)
+		if (filenum >= 0 && filenum < ARRAYSIZE(level_openScriptIOFileHandles))
 		{
 			if (level_openScriptIOFileHandles[filenum])
 			{
@@ -452,6 +465,11 @@ void GScr_ChangeLevel(void)
 	extern int sv_allowMapPreload;
 
 	gentity_s* player = G_Find(0, 348, *reinterpret_cast<unsigned __int16*>(0x023A562C));
+	if (!player)
+	{
+		Com_PrintWarning(0, "ChangeLevel deferred: player entity has not spawned.\n");
+		return;
+	}
 	if (player->health > 0 && !g_reloading->current.integer)
 	{
 		int argc = Scr_GetNumParam(SCRIPTINSTANCE_SERVER) - 1;

@@ -1,4 +1,6 @@
 #include "stdafx.h"
+#include "se_events.hpp"
+#include "../se_core/se_gameplay_state.hpp"
 
 // /game_mp/g_client_script_cmd_mp.cpp:4125
 void PlayerCmd_SetPerk(scr_entref_t entref)
@@ -19,10 +21,19 @@ void PlayerCmd_SetPerk(scr_entref_t entref)
 	unsigned int perkIndex = BG_GetPerkIndexForName(perkName);
 
 	if (perkIndex == PERK_UNKNOWN)
+	{
+		if (se::gameplay::IsCustomPerkRegistered(perkName))
+		{
+			se::gameplay::SetPlayerCustomPerk(static_cast<unsigned char>(pSelf->client->ps.clientNum), perkName);
+			SE_NotifyPerkChange(pSelf, perkName, true);
+			return;
+		}
 		Scr_Error(va("Unknown perk: %s\n", perkName), false);
+	}
 
 	BG_SetPerk(pSelf->client->ps.perks, perkIndex);
 	BG_SetPerk((unsigned int *)((DWORD)pSelf->client + 0x1B64), perkIndex);
+	SE_NotifyPerkChange(pSelf, perkName, true);
 }
 
 // /game_mp/g_client_script_cmd_mp.cpp:4155
@@ -44,7 +55,14 @@ void PlayerCmd_HasPerk(scr_entref_t entref)
 	unsigned int perkIndex = BG_GetPerkIndexForName(perkName);
 
 	if (perkIndex == PERK_UNKNOWN)
+	{
+		if (se::gameplay::IsCustomPerkRegistered(perkName))
+		{
+			Scr_AddBool(se::gameplay::HasPlayerCustomPerk(static_cast<unsigned char>(pSelf->client->ps.clientNum), perkName), SCRIPTINSTANCE_SERVER);
+			return;
+		}
 		Scr_Error(va("Unknown perk: %s\n", perkName), false);
+	}
 
 	Scr_AddBool(BG_HasPerk(pSelf->client->ps.perks, perkIndex), SCRIPTINSTANCE_SERVER);
 }
@@ -68,8 +86,17 @@ void PlayerCmd_UnsetPerk(scr_entref_t entref)
 	unsigned int perkIndex = BG_GetPerkIndexForName(perkName);
 
 	if (perkIndex == PERK_UNKNOWN)
+	{
+		if (se::gameplay::IsCustomPerkRegistered(perkName))
+		{
+			se::gameplay::UnsetPlayerCustomPerk(static_cast<unsigned char>(pSelf->client->ps.clientNum), perkName);
+			SE_NotifyPerkChange(pSelf, perkName, false);
+			return;
+		}
 		Scr_Error(va("Unknown perk: %s\n", perkName), false);
+	}
 
 	BG_UnsetPerk(pSelf->client->ps.perks, perkIndex);
 	BG_UnsetPerk((unsigned int *)((DWORD)pSelf->client + 0x1B64), perkIndex);
+	SE_NotifyPerkChange(pSelf, perkName, false);
 }

@@ -993,7 +993,7 @@ SRCLINE(3840)
 bool Material_ParseArgumentSource(MaterialShaderType shaderType, const char **text, const char *shaderName, ShaderParamType paramType, ShaderArgumentSource *argSource)
 {
 	ASSERT(text != nullptr);
-	ASSERT(*text != '\0');
+	ASSERT(*text != nullptr);
 	ASSERT(shaderName != nullptr);
 	ASSERT(argSource != nullptr);
 
@@ -1900,6 +1900,8 @@ bool Material_SetPassShaderArguments_DX(const char **text, const char *shaderNam
 	// Create a constant table from the shader program
 	//
 	LPD3DXCONSTANTTABLE constants;
+	LPD3DXSHADER_CONSTANTTABLE constantTable = nullptr;
+	bool success = false;
 
 	if (FAILED(hr = D3DXGetShaderConstantTable(program, &constants)))
 		goto __d3dfail;
@@ -1909,13 +1911,13 @@ bool Material_SetPassShaderArguments_DX(const char **text, const char *shaderNam
 	//
 	// Get a pointer to the raw constant table
 	//
-	LPD3DXSHADER_CONSTANTTABLE constantTable	= (LPD3DXSHADER_CONSTANTTABLE)constants->GetBufferPointer();
+	constantTable								= (LPD3DXSHADER_CONSTANTTABLE)constants->GetBufferPointer();
 	paramSet->uniformInputCount					= Material_PrepareToParseShaderArguments(constantTable, paramSet->uniformInputs);
 
 	//
 	// Parse all shader arguments
 	//
-	bool success = Material_ParseShaderArguments(
+	success = Material_ParseShaderArguments(
 		text,
 		shaderName,
 		shaderType,

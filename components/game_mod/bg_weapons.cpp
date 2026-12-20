@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../se_core/se_gameplay_state.hpp"
 
 // /bgame/bg_weapons.cpp:278
 void PM_StartWeaponAnim(playerState_s *ps, int anim, int leftAnim)
@@ -214,6 +215,29 @@ int PM_Weapon_WeaponTimeAdjust(pmove_t *pm, pml_t *pml)
 	{
 		// Default modifier time
 		msec = pml->msec;
+	}
+
+	// LinkerMod-SE: per-player weapon mods & custom perk timing scales (zero-overhead when inactive)
+	if (se::gameplay::HasAnyPlayerWeaponMods() || se::gameplay::HasAnyActiveCustomPerks())
+	{
+		const int cid = static_cast<unsigned char>(ps->clientNum);
+		const auto pmod = se::gameplay::GetPlayerWeaponMod(cid, weaponIndex);
+		const auto cperk = se::gameplay::GetCombinedCustomPerkModifiers(cid);
+		float timeScale = 1.0f;
+		if (IS_WEAPONSTATE_RELOAD(*weaponState))
+			timeScale = (pmod.active ? pmod.reloadScale : 1.0f) * cperk.reloadScale;
+		else if (IS_WEAPONSTATE_FIRE(*weaponState) && !IS_WEAPONSTATE_MELEE(*weaponState))
+			timeScale = (pmod.active ? pmod.fireRateScale : 1.0f) * cperk.fireRateScale;
+		else if (BG_CanFastSwitch(weapDef, *weaponState))
+			timeScale = (pmod.active ? pmod.switchScale : 1.0f) * cperk.switchScale;
+		else if (IS_WEAPONSTATE_OFFHAND(*weaponState))
+			timeScale = (pmod.active ? pmod.offhandScale : 1.0f) * cperk.offhandScale;
+		else if (*weaponState == WEAPON_SPRINT_DROP)
+			timeScale = (pmod.active ? pmod.sprintRecoveryScale : 1.0f) * cperk.sprintRecoveryScale;
+		else if (IS_WEAPONSTATE_MELEE(*weaponState))
+			timeScale = (pmod.active ? pmod.meleeScale : 1.0f) * cperk.meleeScale;
+		if (timeScale > 0.01f && timeScale != 1.0f)
+			msec = (std::max)(1, static_cast<int>(static_cast<float>(msec) / timeScale));
 	}
 
 	if (*weaponTime)

@@ -13,9 +13,10 @@
 //
 // Shared files
 //
-#include "../shared/utility.h"
+#include "../shared/shared_utility.h"
 
 #include "../D3DBSP_Lib/D3DBSP_Lib/D3DBSP_Lib.h"
+using namespace D3DBSP_Lib;
 #if _DEBUG
 #pragma comment(lib, "../../build/Debug/D3DBSP_Lib.lib")
 #else

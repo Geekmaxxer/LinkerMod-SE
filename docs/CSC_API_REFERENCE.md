@@ -1,0 +1,82 @@
+# LinkerMod-SE CSC (Client Script) API Reference
+
+LinkerMod-SE exposes **149 client CSC functions** and **4 client methods**, plus client-side `ReplaceFunc`, chainable `HookFunc`/`CallOriginal`, autoloaded `.csc` scripts, and the reliable Co-op Server <-> Client Network Message Bus.
+
+## 1. Client Script Autoload Lifecycle
+
+- Loose client scripts under `mods/<mod>/clientscripts/*.csc` and `.csc` paths listed in `mods/<mod>/lmse.json` `"autoload_scripts"` are compiled automatically alongside the map's client scripts.
+- `init()` runs immediately before `clientscripts/<map>::main()`, and `main()` runs immediately after.
+- All client detours, event listeners, overlays, shaders, and audio streams reset automatically on map shutdown, `map_restart`, or disconnect.
+
+> **Note on `developer 0` logging in CSC:** Retail BO1 suppresses client `print()` output when `developer 0`. To report client-side state to server logs or gameplay logic at `developer 0`, send a reliable message via `SE_SendToServer(channel, payload)`.
+
+---
+
+## 2. Co-op Network Bus & Client Events
+
+- `SE_SendToServer(channel, payload)` -> bool (reliable lossless `~`-escaped client-to-server message; received on server via `SE_OnClientMessage`)
+- `SE_OnServerMessage(callback, [channelFilter])` -> int listener handle (`callback(channel, payload)` receives messages from server `SE_SendToClient` / `SE_BroadcastToClients`)
+- `SE_OnKeyEvent(callback)` -> int listener handle (`callback(keyCode, isDown)`); console toggle keys (`~` / `` ` ``) are exempt so the developer console can never be locked out
+- `SE_OnDvarChanged(callback, [dvarFilter])` -> int listener handle
+- `SE_RemoveListener(handle)` -> bool
+
+```gsc
+// clientscripts/my_hud.csc
+init()
+{
+    SE_OnServerMessage(::on_srv_msg, "hud_sync");
+}
+
+main()
+{
+    wait 1.0;
+    SE_SendToServer("hud_sync", "ready");
+}
+
+on_srv_msg(channel, payload)
+{
+    SE_OverlayText("hud_status", payload, 0.05, 0.05, 1.0, (1, 1, 0.2), 1.0, "left", 1);
+}
+```
+
+---
+
+## 3. Complete Client CSC Builtin & Method Catalog
+
+### Introspection, Detours & VM Provenance
+- `SE_GetVersion()`, `SE_GetVersionString()`, `SE_HasFeature(name)`, `SE_HasPlugin(name)`
+- `BuiltinFunctionExists(name)`, `BuiltinMethodExists(name)`, `SE_ListBuiltins([filter])`
+- `ReplaceFunc(targetFn, replacementFn)`, `HookFunc(targetFn, hookFn)`, `CallOriginal(handle, [args...])`, `UnhookFunc(handle)`, `SE_BypassNextDetour()`
+- `SE_DumpActiveThreads([maxThreads])`, `SE_PrintStackTrace()`, `SE_GetVMStats()`
+
+### JSON, Strings, Regex, Crypto, Bitwise, Math, Time & PRNG
+- **JSON (in-memory):** `JSON_Parse(str)`, `JSON_Stringify(val, [pretty])`
+- **Strings:** `StrSplit`, `StrJoin`, `StrTrim`, `StrReplace`, `StrStartsWith`, `StrEndsWith`, `StrContains`, `StrIndexOf`, `StrToUpper`, `StrToLower`
+- **Regex:** `RegexMatch`, `RegexReplace`
+- **Encoding & Crypto:** `Base64Encode`, `Base64Decode`, `CRC32`, `SHA256`
+- **Bitwise & Float Bits:** `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `BitShl`, `BitShr`, `FloatToBits`, `BitsToFloat`
+- **Math:** `Clamp`, `Lerp`, `SmoothStep`, `Pow`, `Log`, `Log10`, `Atan2`, `IsNaN`, `IsFinite`
+- **Time & PRNG:** `SE_GetUnixTime`, `SE_GetLocalTimeString`, `SE_GetHighResTimeMs`, `SE_RngCreate`, `SE_RngDestroy`, `SE_RngInt`, `SE_RngFloat`
+
+### DVARs
+- `SE_RegisterDvarBool`, `SE_RegisterDvarInt`, `SE_RegisterDvarFloat`, `SE_RegisterDvarString`
+- `DvarExists`, `DvarReset`, `DvarGetType`
+
+### Render, Shaders, Overlays, 3D World Draw, Stock HUD & Debug Draw
+- **Textures:** `SE_FindLoadedImage`, `SE_LoadImage`, `SE_UnloadImage`, `SE_UnloadAllImages`, `SE_IsImageSwapped`
+- **HLSL Shaders:** `SE_LoadPostShader`, `SE_UnloadPostShader`, `SE_SetShaderParam`, `SE_SetShaderEnabled`, `SE_GetPostShaderError`
+- **Screenshots & Stats:** `SE_CaptureScreenshot`, `SE_GetScreenshotStatus`, `SE_GetRenderStats`
+- **Retained 2D Overlays:** `SE_OverlayRect`, `SE_OverlayBar`, `SE_OverlayText`, `SE_OverlayImage`, `SE_OverlaySetVisible`, `SE_OverlayRemove`, `SE_OverlayClear`
+- **3D Projection, Primitives & Highlights:** `SE_WorldToScreen`, `SE_WorldDrawBeam`, `SE_WorldDrawBillboard`, `SE_WorldDrawBox3D`, `SE_SetEntityHighlight`, `SE_ClearEntityHighlight`, `SE_ClearAllEntityHighlights`
+- **Stock HUD & Debug Draw:** `SE_SetStockHudHidden`, `SE_IsStockHudHidden`, `SE_ResetStockHud`, `SE_DebugLine`, `SE_DebugBox`, `SE_DebugSphere`, `SE_DebugPrint3D`, `Sphere`
+
+### Custom Input, Audio, Camera & Viewmodel Rig
+- **Input & Cursor:** `SE_SetCursorMode`, `SE_GetCursorMode`, `SE_GetCursorPos`, `SE_GetMouseDelta`, `SE_GetMouseScroll`, `SE_IsKeyDown`, `SE_GetAxis`, `SE_ConsumeInput`, `SE_IsInputConsumed`, `SE_ResetConsumedInput`
+- **Audio:** `SE_SetMasterMute`, `SE_GetMasterMute`, `SE_SetMasterVolumeScale`, `SE_GetMasterVolumeScale`, `SE_SetCinematicVolumeScale`, `SE_GetCinematicVolumeScale`, `SE_StopAllSounds`, `SE_AudioPlayFile`, `SE_AudioPlay3D`, `SE_AudioUpdate3D`, `SE_AudioStop`, `SE_AudioStopAll`, `SE_AudioPause`, `SE_AudioResume`, `SE_AudioSetVolume`, `SE_AudioSetPitch`, `SE_AudioSeekMs`, `SE_AudioGetPositionMs`, `SE_AudioIsPlaying`
+- **Camera & Viewmodel:** `SE_SetCameraOffset`, `SE_SetCameraAnglesOffset`, `SE_SetCameraRoll`, `SE_SetCameraFOV`, `SE_LerpCamera`, `SE_ResetCamera`, `SE_SetViewmodelOffset`, `SE_SetViewmodelAngles`, `SE_SetViewmodelFOV`, `SE_SetViewmodelBobScale`, `SE_LerpViewmodel`, `SE_ResetViewmodel`, `SE_ViewmodelHidePart`, `SE_ViewmodelShowPart`, `SE_ViewmodelAttachModel`, `SE_ViewmodelDetachModel`
+
+### Client Entity Methods (4)
+- `self CallOriginal(handle, [args...])`
+- `ent SE_GetEntNum()`
+- `ent SetEntityHighlight(rgbVec, alpha, throughWalls)`
+- `ent ClearEntityHighlight()`

@@ -64,13 +64,13 @@ public:
 	}
 
 	template <typename T2>
-	bool operator==(tvec2<T2>& arg)
+	bool operator==(const tvec2<T2>& arg)
 	{
 		return (this->x == arg.x || this->y == arg.y);
 	}
 
 	template <typename T2>
-	bool operator!=(tvec2<T2>& arg)
+	bool operator!=(const tvec2<T2>& arg)
 	{
 		return !(*this == arg);
 	}
@@ -82,24 +82,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec2<T> operator+(tvec2<T2>& arg)
+	tvec2<T> operator+(const tvec2<T2>& arg)
 	{
 		return tvec2<T>(this->x + arg.x, this->y + arg.y);
 	}
 
 	template <typename T3>
-	tvec2<T> operator+(tvec3<T3>& arg)
+	tvec2<T> operator+(const tvec3<T3>& arg)
 	{
 		return tvec2<T>(this->x + arg.x, this->y + arg.y);
 	}
 
 	template <typename T4>
-	tvec2<T> operator+(tvec4<T4>& arg)
+	tvec2<T> operator+(const tvec4<T4>& arg)
 	{
 		return tvec2<T>(this->x + arg.x, this->y + arg.y);
 	}
 
-	tvec2<T>& operator+=(T arg)
+	const tvec2<T>& operator+=(T arg)
 	{
 		this->x += arg;
 		this->y += arg;
@@ -107,7 +107,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec2<T>& operator+=(tvec2<T2>& arg)
+	const tvec2<T>& operator+=(const tvec2<T2>& arg)
 	{
 		this->x += arg.x;
 		this->y += arg.y;
@@ -115,7 +115,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec2<T>& operator+=(tvec3<T3>& arg)
+	const tvec2<T>& operator+=(const tvec3<T3>& arg)
 	{
 		this->x += arg.x;
 		this->y += arg.y;
@@ -123,7 +123,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec2<T>& operator+=(tvec4<T4>& arg)
+	const tvec2<T>& operator+=(const tvec4<T4>& arg)
 	{
 		this->x += arg.x;
 		this->y += arg.y;
@@ -137,24 +137,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec2<T> operator-(tvec2<T2>& arg)
+	tvec2<T> operator-(const tvec2<T2>& arg)
 	{
 		return tvec2<T>(this->x - arg.x, this->y - arg.y);
 	}
 
 	template <typename T3>
-	tvec2<T> operator-(tvec3<T3>& arg)
+	tvec2<T> operator-(const tvec3<T3>& arg)
 	{
 		return tvec2<T>(this->x - arg.x, this->y - arg.y);
 	}
 
 	template <typename T4>
-	tvec2<T> operator-(tvec4<T4>& arg)
+	tvec2<T> operator-(const tvec4<T4>& arg)
 	{
 		return tvec2<T>(this->x - arg.x, this->y - arg.y);
 	}
 
-	tvec2<T>& operator-=(T arg)
+	const tvec2<T>& operator-=(T arg)
 	{
 		this->x -= arg;
 		this->y -= arg;
@@ -162,7 +162,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec2<T>& operator-=(tvec2<T2>& arg)
+	const tvec2<T>& operator-=(const tvec2<T2>& arg)
 	{
 		this->x -= arg.x;
 		this->y -= arg.y;
@@ -170,7 +170,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec2<T>& operator-=(tvec3<T3>& arg)
+	const tvec2<T>& operator-=(const tvec3<T3>& arg)
 	{
 		this->x -= arg.x;
 		this->y -= arg.y;
@@ -178,7 +178,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec2<T>& operator-=(tvec4<T4>& arg)
+	const tvec2<T>& operator-=(const tvec4<T4>& arg)
 	{
 		this->x -= arg.x;
 		this->y -= arg.y;
@@ -192,24 +192,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec2<T> operator*(tvec2<T2>& arg)
+	tvec2<T> operator*(const tvec2<T2>& arg)
 	{
 		return tvec2<T>(this->x * arg.x, this->y * arg.y);
 	}
 
 	template <typename T3>
-	tvec2<T> operator*(tvec3<T3>& arg)
+	tvec2<T> operator*(const tvec3<T3>& arg)
 	{
 		return tvec2<T>(this->x * arg.x, this->y * arg.y);
 	}
 
 	template <typename T4>
-	tvec2<T> operator*(tvec4<T4>& arg)
+	tvec2<T> operator*(const tvec4<T4>& arg)
 	{
 		return tvec2<T>(this->x * arg.x, this->y * arg.y);
 	}
 
-	tvec2<T>& operator*=(T arg)
+	const tvec2<T>& operator*=(T arg)
 	{
 		this->x *= arg;
 		this->y *= arg;
@@ -217,7 +217,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec2<T>& operator*=(tvec2<T2>& arg)
+	const tvec2<T>& operator*=(const tvec2<T2>& arg)
 	{
 		this->x *= arg.x;
 		this->y *= arg.y;
@@ -225,7 +225,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec2<T>& operator*=(tvec3<T3>& arg)
+	const tvec2<T>& operator*=(const tvec3<T3>& arg)
 	{
 		this->x *= arg.x;
 		this->y *= arg.y;
@@ -233,7 +233,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec2<T>& operator*=(tvec4<T4>& arg)
+	const tvec2<T>& operator*=(const tvec4<T4>& arg)
 	{
 		this->x *= arg.x;
 		this->y *= arg.y;
@@ -247,24 +247,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec2<T> operator/(tvec2<T2>& arg)
+	tvec2<T> operator/(const tvec2<T2>& arg)
 	{
 		return tvec2<T>(this->x / arg.x, this->y / arg.y);
 	}
 
 	template <typename T3>
-	tvec2<T> operator/(tvec3<T3>& arg)
+	tvec2<T> operator/(const tvec3<T3>& arg)
 	{
 		return tvec2<T>(this->x / arg.x, this->y / arg.y);
 	}
 
 	template <typename T4>
-	tvec2<T> operator/(tvec4<T4>& arg)
+	tvec2<T> operator/(const tvec4<T4>& arg)
 	{
 		return tvec2<T>(this->x / arg.x, this->y / arg.y);
 	}
 
-	tvec2<T>& operator/=(T arg)
+	const tvec2<T>& operator/=(T arg)
 	{
 		this->x /= arg;
 		this->y /= arg;
@@ -272,7 +272,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec2<T>& operator/=(tvec2<T2>& arg)
+	const tvec2<T>& operator/=(const tvec2<T2>& arg)
 	{
 		this->x /= arg.x;
 		this->y /= arg.y;
@@ -280,7 +280,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec2<T>& operator/=(tvec3<T3>& arg)
+	const tvec2<T>& operator/=(const tvec3<T3>& arg)
 	{
 		this->x /= arg.x;
 		this->y /= arg.y;
@@ -288,7 +288,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec2<T>& operator/=(tvec4<T4>& arg)
+	const tvec2<T>& operator/=(const tvec4<T4>& arg)
 	{
 		this->x /= arg.x;
 		this->y /= arg.y;
@@ -346,13 +346,13 @@ public:
 	}
 
 	template <typename T3>
-	bool operator==(tvec3<T3>& arg)
+	bool operator==(const tvec3<T3>& arg)
 	{
 		return (this->x == arg.x || this->y == arg.y || this->z == arg.z);
 	}
 
 	template <typename T3>
-	bool operator!=(tvec3<T3>& arg)
+	bool operator!=(const tvec3<T3>& arg)
 	{
 		return !(*this == arg);
 	}
@@ -364,24 +364,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec3<T> operator+(tvec2<T2>& arg)
+	tvec3<T> operator+(const tvec2<T2>& arg)
 	{
 		return tvec3<T>(this->x + arg.x, this->y + arg.y, this->z);
 	}
 
 	template <typename T3>
-	tvec3<T> operator+(tvec3<T3>& arg)
+	tvec3<T> operator+(const tvec3<T3>& arg)
 	{
 		return tvec3<T>(this->x + arg.x, this->y + arg.y, this->z + arg.z);
 	}
 
 	template <typename T4>
-	tvec3<T> operator+(tvec4<T4>& arg)
+	tvec3<T> operator+(const tvec4<T4>& arg)
 	{
 		return tvec3<T>(this->x + arg.x, this->y + arg.y, this->z + arg.z);
 	}
 
-	tvec3<T>& operator+=(T arg)
+	const tvec3<T>& operator+=(T arg)
 	{
 		this->x += arg;
 		this->y += arg;
@@ -390,7 +390,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec3<T>& operator+=(tvec2<T2>& arg)
+	const tvec3<T>& operator+=(const tvec2<T2>& arg)
 	{
 		this->x += arg.x;
 		this->y += arg.y;
@@ -398,7 +398,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec3<T>& operator+=(tvec3<T3>& arg)
+	const tvec3<T>& operator+=(const tvec3<T3>& arg)
 	{
 		this->x += arg.x;
 		this->y += arg.y;
@@ -407,7 +407,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec3<T>& operator+=(tvec4<T4>& arg)
+	const tvec3<T>& operator+=(const tvec4<T4>& arg)
 	{
 		this->x += arg.x;
 		this->y += arg.y;
@@ -422,24 +422,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec3<T> operator-(tvec2<T2>& arg)
+	tvec3<T> operator-(const tvec2<T2>& arg)
 	{
 		return tvec3<T>(this->x - arg.x, this->y - arg.y, this->z);
 	}
 
 	template <typename T3>
-	tvec3<T> operator-(tvec3<T3>& arg)
+	tvec3<T> operator-(const tvec3<T3>& arg)
 	{
 		return tvec3<T>(this->x - arg.x, this->y - arg.y, this->z - arg.z);
 	}
 
 	template <typename T4>
-	tvec3<T> operator-(tvec4<T4>& arg)
+	tvec3<T> operator-(const tvec4<T4>& arg)
 	{
 		return tvec3<T>(this->x - arg.x, this->y - arg.y, this->z - arg.z);
 	}
 
-	tvec3<T>& operator-=(T arg)
+	const tvec3<T>& operator-=(T arg)
 	{
 		this->x -= arg;
 		this->y -= arg;
@@ -448,7 +448,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec3<T>& operator-=(tvec2<T2>& arg)
+	const tvec3<T>& operator-=(const tvec2<T2>& arg)
 	{
 		this->x -= arg.x;
 		this->y -= arg.y;
@@ -456,7 +456,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec3<T>& operator-=(tvec3<T3>& arg)
+	const tvec3<T>& operator-=(const tvec3<T3>& arg)
 	{
 		this->x -= arg.x;
 		this->y -= arg.y;
@@ -465,7 +465,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec3<T>& operator-=(tvec4<T4>& arg)
+	const tvec3<T>& operator-=(const tvec4<T4>& arg)
 	{
 		this->x -= arg.x;
 		this->y -= arg.y;
@@ -480,24 +480,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec3<T> operator*(tvec2<T2>& arg)
+	tvec3<T> operator*(const tvec2<T2>& arg)
 	{
 		return tvec3<T>(this->x * arg.x, this->y * arg.y, this->z);
 	}
 
 	template <typename T3>
-	tvec3<T> operator*(tvec3<T3>& arg)
+	tvec3<T> operator*(const tvec3<T3>& arg)
 	{
 		return tvec3<T>(this->x * arg.x, this->y * arg.y, this->z * arg.z);
 	}
 
 	template <typename T4>
-	tvec3<T> operator*(tvec4<T4>& arg)
+	tvec3<T> operator*(const tvec4<T4>& arg)
 	{
 		return tvec3<T>(this->x * arg.x, this->y * arg.y, this->z * arg.z);
 	}
 
-	tvec3<T>& operator*=(T arg)
+	const tvec3<T>& operator*=(T arg)
 	{
 		this->x *= arg;
 		this->y *= arg;
@@ -506,7 +506,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec3<T>& operator*=(tvec2<T2>& arg)
+	const tvec3<T>& operator*=(const tvec2<T2>& arg)
 	{
 		this->x *= arg.x;
 		this->y *= arg.y;
@@ -514,7 +514,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec3<T>& operator*=(tvec3<T3>& arg)
+	const tvec3<T>& operator*=(const tvec3<T3>& arg)
 	{
 		this->x *= arg.x;
 		this->y *= arg.y;
@@ -523,7 +523,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec3<T>& operator*=(tvec4<T4>& arg)
+	const tvec3<T>& operator*=(const tvec4<T4>& arg)
 	{
 		this->x *= arg.x;
 		this->y *= arg.y;
@@ -538,24 +538,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec3<T> operator/(tvec2<T2>& arg)
+	tvec3<T> operator/(const tvec2<T2>& arg)
 	{
 		return tvec3<T>(this->x / arg.x, this->y / arg.y, this->z);
 	}
 
 	template <typename T3>
-	tvec3<T> operator/(tvec3<T3>& arg)
+	tvec3<T> operator/(const tvec3<T3>& arg)
 	{
 		return tvec3<T>(this->x / arg.x, this->y / arg.y, this->z / arg.z);
 	}
 
 	template <typename T4>
-	tvec3<T> operator/(tvec4<T4>& arg)
+	tvec3<T> operator/(const tvec4<T4>& arg)
 	{
 		return tvec3<T>(this->x / arg.x, this->y / arg.y, this->z / arg.z);
 	}
 
-	tvec3<T>& operator/=(T arg)
+	const tvec3<T>& operator/=(T arg)
 	{
 		this->x /= arg;
 		this->y /= arg;
@@ -564,7 +564,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec3<T>& operator/=(tvec2<T2>& arg)
+	const tvec3<T>& operator/=(const tvec2<T2>& arg)
 	{
 		this->x /= arg.x;
 		this->y /= arg.y;
@@ -572,7 +572,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec3<T>& operator/=(tvec3<T3>& arg)
+	const tvec3<T>& operator/=(const tvec3<T3>& arg)
 	{
 		this->x /= arg.x;
 		this->y /= arg.y;
@@ -581,7 +581,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec3<T>& operator/=(tvec4<T4>& arg)
+	const tvec3<T>& operator/=(const tvec4<T4>& arg)
 	{
 		this->x /= arg.x;
 		this->y /= arg.y;
@@ -637,13 +637,13 @@ public:
 	}
 
 	template <typename T4>
-	bool operator==(tvec4<T4>& arg)
+	bool operator==(const tvec4<T4>& arg)
 	{
 		return (this->x == arg.x || this->y == arg.y || this->z == arg.z || this->w == arg.w);
 	}
 
 	template <typename T4>
-	bool operator!=(tvec4<T4>& arg)
+	bool operator!=(const tvec4<T4>& arg)
 	{
 		return !(*this == arg);
 	}
@@ -655,24 +655,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec4<T> operator+(tvec2<T2>& arg)
+	tvec4<T> operator+(const tvec2<T2>& arg)
 	{
 		return tvec4<T>(this->x + arg.x, this->y + arg.y, this->z, this->w);
 	}
 
 	template <typename T3>
-	tvec4<T> operator+(tvec3<T3>& arg)
+	tvec4<T> operator+(const tvec3<T3>& arg)
 	{
 		return tvec4<T>(this->x + arg.x, this->y + arg.y, this->z + arg.z, this->w);
 	}
 
 	template <typename T4>
-	tvec4<T> operator+(tvec4<T4>& arg)
+	tvec4<T> operator+(const tvec4<T4>& arg)
 	{
 		return tvec4<T>(this->x + arg.x, this->y + arg.y, this->z + arg.z, this->w + arg.w);
 	}
 
-	tvec4<T>& operator+=(T arg)
+	const tvec4<T>& operator+=(T arg)
 	{
 		this->x += arg;
 		this->y += arg;
@@ -682,7 +682,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec4<T>& operator+=(tvec2<T2>& arg)
+	const tvec4<T>& operator+=(const tvec2<T2>& arg)
 	{
 		this->x += arg.x;
 		this->y += arg.y;
@@ -690,7 +690,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec4<T>& operator+=(tvec3<T3>& arg)
+	const tvec4<T>& operator+=(const tvec3<T3>& arg)
 	{
 		this->x += arg.x;
 		this->y += arg.y;
@@ -699,7 +699,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec4<T>& operator+=(tvec4<T4>& arg)
+	const tvec4<T>& operator+=(const tvec4<T4>& arg)
 	{
 		this->x += arg.x;
 		this->y += arg.y;
@@ -715,24 +715,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec4<T> operator-(tvec2<T2>& arg)
+	tvec4<T> operator-(const tvec2<T2>& arg)
 	{
 		return tvec4<T>(this->x - arg.x, this->y - arg.y, this->z, this->w);
 	}
 
 	template <typename T3>
-	tvec4<T> operator-(tvec3<T3>& arg)
+	tvec4<T> operator-(const tvec3<T3>& arg)
 	{
 		return tvec4<T>(this->x - arg.x, this->y - arg.y, this->z - arg.z, this->w);
 	}
 
 	template <typename T4>
-	tvec4<T> operator-(tvec4<T4>& arg)
+	tvec4<T> operator-(const tvec4<T4>& arg)
 	{
 		return tvec4<T>(this->x - arg.x, this->y - arg.y, this->z - arg.z, this->w - arg.w);
 	}
 
-	tvec4<T>& operator-=(T arg)
+	const tvec4<T>& operator-=(T arg)
 	{
 		this->x -= arg;
 		this->y -= arg;
@@ -742,7 +742,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec4<T>& operator-=(tvec2<T2>& arg)
+	const tvec4<T>& operator-=(const tvec2<T2>& arg)
 	{
 		this->x -= arg.x;
 		this->y -= arg.y;
@@ -750,7 +750,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec4<T>& operator-=(tvec3<T3>& arg)
+	const tvec4<T>& operator-=(const tvec3<T3>& arg)
 	{
 		this->x -= arg.x;
 		this->y -= arg.y;
@@ -759,7 +759,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec4<T>& operator-=(tvec4<T4>& arg)
+	const tvec4<T>& operator-=(const tvec4<T4>& arg)
 	{
 		this->x -= arg.x;
 		this->y -= arg.y;
@@ -775,24 +775,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec4<T> operator*(tvec2<T2>& arg)
+	tvec4<T> operator*(const tvec2<T2>& arg)
 	{
 		return tvec4<T>(this->x * arg.x, this->y * arg.y, this->z, this->w);
 	}
 
 	template <typename T3>
-	tvec4<T> operator*(tvec3<T3>& arg)
+	tvec4<T> operator*(const tvec3<T3>& arg)
 	{
 		return tvec4<T>(this->x * arg.x, this->y * arg.y, this->z * arg.z, this->w);
 	}
 
 	template <typename T4>
-	tvec4<T> operator*(tvec4<T4>& arg)
+	tvec4<T> operator*(const tvec4<T4>& arg)
 	{
 		return tvec4<T>(this->x * arg.x, this->y * arg.y, this->z * arg.z, this->w * arg.w);
 	}
 
-	tvec4<T>& operator*=(T arg)
+	const tvec4<T>& operator*=(T arg)
 	{
 		this->x *= arg;
 		this->y *= arg;
@@ -802,7 +802,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec4<T>& operator*=(tvec2<T2>& arg)
+	const tvec4<T>& operator*=(const tvec2<T2>& arg)
 	{
 		this->x *= arg.x;
 		this->y *= arg.y;
@@ -810,7 +810,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec4<T>& operator*=(tvec3<T3>& arg)
+	const tvec4<T>& operator*=(const tvec3<T3>& arg)
 	{
 		this->x *= arg.x;
 		this->y *= arg.y;
@@ -819,7 +819,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec4<T>& operator*=(tvec4<T4>& arg)
+	const tvec4<T>& operator*=(const tvec4<T4>& arg)
 	{
 		this->x *= arg.x;
 		this->y *= arg.y;
@@ -835,24 +835,24 @@ public:
 	}
 
 	template <typename T2>
-	tvec4<T> operator/(tvec2<T2>& arg)
+	tvec4<T> operator/(const tvec2<T2>& arg)
 	{
 		return tvec4<T>(this->x / arg.x, this->y / arg.y, this->z, this->w);
 	}
 
 	template <typename T3>
-	tvec4<T> operator/(tvec3<T3>& arg)
+	tvec4<T> operator/(const tvec3<T3>& arg)
 	{
 		return tvec4<T>(this->x / arg.x, this->y / arg.y, this->z / arg.z, this->w);
 	}
 
 	template <typename T4>
-	tvec4<T> operator/(tvec4<T4>& arg)
+	tvec4<T> operator/(const tvec4<T4>& arg)
 	{
 		return tvec4<T>(this->x / arg.x, this->y / arg.y, this->z / arg.z, this->w / arg.w);
 	}
 
-	tvec4<T>& operator/=(T arg)
+	const tvec4<T>& operator/=(T arg)
 	{
 		this->x /= arg;
 		this->y /= arg;
@@ -862,7 +862,7 @@ public:
 	}
 
 	template <typename T2>
-	tvec4<T>& operator/=(tvec2<T2>& arg)
+	const tvec4<T>& operator/=(const tvec2<T2>& arg)
 	{
 		this->x /= arg.x;
 		this->y /= arg.y;
@@ -870,7 +870,7 @@ public:
 	}
 
 	template <typename T3>
-	tvec4<T>& operator/=(tvec3<T3>& arg)
+	const tvec4<T>& operator/=(const tvec3<T3>& arg)
 	{
 		this->x /= arg.x;
 		this->y /= arg.y;
@@ -879,7 +879,7 @@ public:
 	}
 
 	template <typename T4>
-	tvec4<T>& operator/=(tvec4<T4>& arg)
+	const tvec4<T>& operator/=(const tvec4<T4>& arg)
 	{
 		this->x /= arg.x;
 		this->y /= arg.y;

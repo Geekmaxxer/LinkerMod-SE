@@ -38,17 +38,33 @@ int StrContainsChar(char* str, char c)
 	return -1;
 }
 
+static bool IsAbsolutePath(const char* path)
+{
+	if (!path || !path[0])
+		return false;
+	if ((path[0] == '\\' && path[1] == '\\') || (path[0] == '/' && path[1] == '/'))
+		return true;
+	return path[1] == ':';
+}
+
 void FixCommandLine(int argc, char *argv[])
 {
 	// Get the current directory
 	GetCurrentDirectoryA(ARRAYSIZE(g_Directory), g_Directory);
 
 	// Skip the first argument, but add the rest
-	strcpy_s(g_CommandLine, "\"");
-	strcat_s(g_CommandLine, g_Directory);
-	strcat_s(g_CommandLine, "\\");
-	strcat_s(g_CommandLine, argv[2]);
-	strcat_s(g_CommandLine, "\"");
+	if (IsAbsolutePath(argv[2]))
+	{
+		sprintf_s(g_CommandLine, "\"%s\"", argv[2]);
+	}
+	else
+	{
+		strcpy_s(g_CommandLine, "\"");
+		strcat_s(g_CommandLine, g_Directory);
+		strcat_s(g_CommandLine, "\\");
+		strcat_s(g_CommandLine, argv[2]);
+		strcat_s(g_CommandLine, "\"");
+	}
 
 	for(int i = 3; i < argc; i++)
 	{
@@ -85,10 +101,13 @@ void FixDirectory(int argc, char *argv[])
 {
 	// Get the current directory to resolve relative paths
 	char temp[MAX_PATH];
-	sprintf_s(temp, "%s\\%s", g_Directory, argv[2]);
+	if (IsAbsolutePath(argv[2]))
+		strcpy_s(temp, argv[2]);
+	else
+		sprintf_s(temp, "%s\\%s", g_Directory, argv[2]);
 
 	char *filePart = nullptr;
-	GetFullPathNameA(temp, ARRAYSIZE(temp), g_ExeDirectory, &filePart);
+	GetFullPathNameA(temp, ARRAYSIZE(g_ExeDirectory), g_ExeDirectory, &filePart);
 
 	// Trim off the file name part
 	if (filePart)
@@ -97,16 +116,11 @@ void FixDirectory(int argc, char *argv[])
 
 void OnErrorOccurred(const char* error, ...)
 {
-	// Prompt the error and the wait
 	va_list varargs;
-
 	va_start(varargs, error);
 	vprintf(error, varargs);
 	va_end(varargs);
-
-	// Log press any key with windows handler
-	printf("\nAn error occurred on launch, press any key to continue...");
-	_getch();
+	// Never block headless/batch runs with _getch().
 }
 
 int main(int argc, char *argv[])
@@ -117,66 +131,26 @@ int main(int argc, char *argv[])
 	if (argc < 3)
 	{
 		OnErrorOccurred("USAGE: launcher_ldr <DLL> <EXE> <ARGUMENTS>\n");
-		return 0;
+		return 2;
 	}
 
-	//
-	// Redirect output to this console
-	//
 	PROCESS_INFORMATION processInfo;
 	memset(&processInfo, 0, sizeof(PROCESS_INFORMATION));
 
 	STARTUPINFOA startupInfo;
 	memset(&startupInfo, 0, sizeof(STARTUPINFOA));
-
-	// Create a process job object to kill children on exit
-	HANDLE ghJob = CreateJobObject(nullptr, nullptr);
-
-	if (ghJob == nullptr)
-	{
-		OnErrorOccurred("Could not create job object\n");
-		return 1;
-	}
-	else
-	{
-		JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
-		memset(&info, 0, sizeof(info));
-
-		// Query original information first
-		if (!QueryInformationJobObject(ghJob, JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr))
-		{
-			OnErrorOccurred("Could not QueryInformationJobObject\n");
-			return 1;
-		}
-
-		//
-		// Configure all child processes associated with the job to terminate when the
-		// parent process does
-		//
-		info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-
-		if (!SetInformationJobObject(ghJob, JobObjectExtendedLimitInformation, &info, sizeof(info)))
-		{
-			OnErrorOccurred("Could not SetInformationJobObject\n");
-			return 1;
-		}
-	}
+	startupInfo.cb = sizeof(STARTUPINFOA);
 
 	// Call the real process
 	FixCommandLine(argc, argv);
 	FixDirectory(argc, argv);
 
-	if(!CreateProcessA(nullptr, g_CommandLine, nullptr, nullptr, TRUE, CREATE_BREAKAWAY_FROM_JOB | CREATE_SUSPENDED, nullptr, g_ExeDirectory, &startupInfo, &processInfo))
+	if (!CreateProcessA(nullptr, g_CommandLine, nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, g_ExeDirectory, &startupInfo, &processInfo))
 	{
-		OnErrorOccurred("Failed to create '%s' process\n", argv[2]);
-		return 1;
-	}
-
-	// Assign the job object
-	if (!AssignProcessToJobObject(ghJob, processInfo.hProcess))
-	{
-		OnErrorOccurred("Unable to assign child process job object (0x%X)\n", GetLastError());
-		return 1;
+		DWORD createError = GetLastError();
+		OnErrorOccurred("Failed to create '%s' process (Win32 %lu); cwd='%s'; exedir='%s'; command='%s'\n",
+			argv[2], createError, g_Directory, g_ExeDirectory, g_CommandLine);
+		return static_cast<int>(createError);
 	}
 
 	// Inject the DLL
@@ -185,14 +159,55 @@ int main(int argc, char *argv[])
 	if (!injectThread)
 	{
 		OnErrorOccurred("DLL injection failed\n");
+		TerminateProcess(processInfo.hProcess, ERROR_DLL_INIT_FAILED);
+		CloseHandle(processInfo.hThread);
+		CloseHandle(processInfo.hProcess);
 		return 1;
 	}
 
-	// Resume injection thread, then the process
-	ResumeThread(injectThread);
-	WaitForSingleObject(injectThread, INFINITE);
+	// Resume injection thread, wait up to 30s, then verify LoadLibraryA return value
+	if (ResumeThread(injectThread) == static_cast<DWORD>(-1))
+	{
+		OnErrorOccurred("Unable to resume DLL injection thread (Win32 %lu)\n", GetLastError());
+		TerminateProcess(processInfo.hProcess, ERROR_DLL_INIT_FAILED);
+		CloseHandle(injectThread);
+		CloseHandle(processInfo.hThread);
+		CloseHandle(processInfo.hProcess);
+		return 1;
+	}
 
-	ResumeThread(processInfo.hThread);
+	const DWORD injectWait = WaitForSingleObject(injectThread, 30000);
+	if (injectWait != WAIT_OBJECT_0)
+	{
+		OnErrorOccurred("DLL initialization did not finish within 30000 ms (wait=%lu, Win32 %lu)\n",
+			injectWait, GetLastError());
+		TerminateProcess(processInfo.hProcess, ERROR_DLL_INIT_FAILED);
+		CloseHandle(injectThread);
+		CloseHandle(processInfo.hThread);
+		CloseHandle(processInfo.hProcess);
+		return 1;
+	}
+
+	DWORD moduleHandle = 0;
+	if (!GetExitCodeThread(injectThread, &moduleHandle) || moduleHandle == 0)
+	{
+		OnErrorOccurred("LoadLibraryA failed to initialize '%s' (Win32 %lu)\n", argv[1], GetLastError());
+		TerminateProcess(processInfo.hProcess, ERROR_DLL_INIT_FAILED);
+		CloseHandle(injectThread);
+		CloseHandle(processInfo.hThread);
+		CloseHandle(processInfo.hProcess);
+		return 1;
+	}
+
+	if (ResumeThread(processInfo.hThread) == static_cast<DWORD>(-1))
+	{
+		OnErrorOccurred("Unable to resume target process after injection (Win32 %lu)\n", GetLastError());
+		TerminateProcess(processInfo.hProcess, ERROR_DLL_INIT_FAILED);
+		CloseHandle(injectThread);
+		CloseHandle(processInfo.hThread);
+		CloseHandle(processInfo.hProcess);
+		return 1;
+	}
 
 	CloseHandle(processInfo.hThread);
 	CloseHandle(injectThread);
@@ -208,9 +223,8 @@ int main(int argc, char *argv[])
 	GetExitCodeProcess(processInfo.hProcess, &exitCode);
 
 	CloseHandle(processInfo.hProcess);
-	CloseHandle(ghJob);
 
 	// Send the exit code to the caller
 	ExitProcess(exitCode);
-	return exitCode;
+	return static_cast<int>(exitCode);
 }

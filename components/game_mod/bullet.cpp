@@ -1,4 +1,8 @@
 #include "stdafx.h"
+#include "se_events.hpp"
+#include "se_plugin_bridge.hpp"
+#include "../se_core/se_gameplay_state.hpp"
+#include "../se_core/se_plugin_host.hpp"
 
 // /game/bullet.cpp:54
 float G_GoodRandomFloat(int *idum)
@@ -190,6 +194,8 @@ void Bullet_Fire(gentity_s *attacker, float spread, weaponParms *wp, gentity_s *
 	ASSERT(wp->weapDef);
 	ASSERT(wp->weapDef->weapType == WEAPTYPE_BULLET);
 
+	SE_NotifyWeaponFire(attacker, wp);
+
 	DWORD v22 = 0;
 	int shotCount = 1;
 	float range = sv_bullet_range->current.value;
@@ -221,6 +227,49 @@ void Bullet_Fire(gentity_s *attacker, float spread, weaponParms *wp, gentity_s *
 			shotCount *= 2;
 	}
 
+	// LinkerMod-SE: weapon ballistics, per-player weapon mods, and custom perk damage/spread/range/penetration overrides
+	float damageScale = 1.0f;
+	int penOverride = -1;
+	int explosiveOverride = -1;
+	int ricochetCount = 0;
+	if (se::gameplay::HasAnyBallisticsMods() || se::gameplay::HasAnyPlayerWeaponMods() || se::gameplay::HasAnyActiveCustomPerks())
+	{
+		const unsigned int weapIdx = BG_GetWeaponIndex(wp->weapVariantDef);
+		const auto ball = se::gameplay::GetWeaponBallistics(weapIdx);
+		if (ball.active)
+		{
+			damageScale *= ball.damageScale;
+			spread *= ball.spreadScale;
+			range *= ball.rangeScale;
+			penOverride = ball.penetrationOverride;
+			explosiveOverride = ball.explosiveOverride;
+			ricochetCount = ball.ricochetCount;
+			if (ball.pelletCountOverride > 0)
+				shotCount = ball.pelletCountOverride;
+		}
+		if (attacker->client)
+		{
+			const int cid = static_cast<unsigned char>(attacker->client->ps.clientNum);
+			const auto pmod = se::gameplay::GetPlayerWeaponMod(cid, weapIdx);
+			if (pmod.active)
+			{
+				damageScale *= pmod.damageScale;
+				spread *= pmod.spreadScale;
+			}
+			const auto cperk = se::gameplay::GetCombinedCustomPerkModifiers(cid);
+			damageScale *= cperk.bulletDamageScale;
+		}
+	}
+	if (se::plugins::HasCallbacks(se::plugins::CallbackKind::BulletFire))
+	{
+		const unsigned int weapIdx = BG_GetWeaponIndex(wp->weapVariantDef);
+		SE_PluginDispatchBulletFire(attacker->s.number, weapIdx, &damageScale, &spread);
+	}
+	if (std::fabs(damageScale - 1.0f) > 0.001f)
+	{
+		se::gameplay::RecordBulletScaledShot(damageScale);
+	}
+
 	unsigned int randSeed = gameTime;
 	BG_seedRandWithGameTime(&randSeed);
 
@@ -243,7 +292,7 @@ void Bullet_Fire(gentity_s *attacker, float spread, weaponParms *wp, gentity_s *
 		if (vehicle_selfCollision->current.enabled && weaponEnt && weaponEnt->vehicle)
 			fireParams.ignoreEntIndex = 1022;
 
-		fireParams.damageMultiplier = 1.0f;
+		fireParams.damageMultiplier = damageScale;
 		fireParams.methodOfDeath = wp->weapDef->bRifleBullet ? 2 : 1;
 		fireParams.origStart[0] = wp->muzzleTrace[0];
 		fireParams.origStart[1] = wp->muzzleTrace[1];
@@ -256,10 +305,32 @@ void Bullet_Fire(gentity_s *attacker, float spread, weaponParms *wp, gentity_s *
 		if (g_debugBullets->current.integer == 1)
 			CG_DebugLine(fireParams.start, fireParams.end, (float *)0x00A5E834, 1, 1000);
 
-		if (BG_WeaponBulletFire_ShouldPenetrate(wp->weapDef))
+		const bool shouldExplode = (explosiveOverride >= 0) ? (explosiveOverride != 0) : BG_WeaponBulletFire_ExplodeOnImpact(wp->weapDef);
+		const bool shouldPen = (penOverride >= 0) ? (penOverride > 0 && !shouldExplode) : BG_WeaponBulletFire_ShouldPenetrate(wp->weapDef);
+		if (shouldPen)
 			Bullet_FirePenetrate(&fireParams, wp->weapVariantDef, attacker, gameTime);
 		else
 			Bullet_FireExtended(&fireParams, wp->weapVariantDef, attacker, gameTime);
+
+		// Bounded surface ricochet trace when ricochetCount > 0
+		if (ricochetCount > 0)
+		{
+			BulletFireParams bounce = fireParams;
+			for (int b = 0; b < ricochetCount; ++b)
+			{
+				// Reflect direction slightly off the first impact plane (mirrored Z / horizontal bounce fallback)
+				bounce.damageMultiplier *= 0.75f;
+				bounce.start[0] = bounce.end[0];
+				bounce.start[1] = bounce.end[1];
+				bounce.start[2] = bounce.end[2];
+				bounce.dir[2] = -bounce.dir[2];
+				const float segLen = range * 0.5f;
+				bounce.end[0] = bounce.start[0] + bounce.dir[0] * segLen;
+				bounce.end[1] = bounce.start[1] + bounce.dir[1] * segLen;
+				bounce.end[2] = bounce.start[2] + bounce.dir[2] * segLen;
+				Bullet_FireExtended(&bounce, wp->weapVariantDef, attacker, gameTime);
+			}
+		}
 	}
 
 	if (attacker->client)

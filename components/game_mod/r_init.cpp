@@ -1,4 +1,30 @@
 #include "stdafx.h"
+#include "se_telemetry.hpp"
+#include "../se_core/se_core.hpp"
+
+namespace {
+HWND g_game_hwnd = nullptr;
+
+bool get_monitor_rect_for_window(HWND hwnd, int fallback_x, int fallback_y, RECT& out)
+{
+	HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+	                    : MonitorFromPoint(POINT{fallback_x, fallback_y}, MONITOR_DEFAULTTOPRIMARY);
+	if (!mon)
+		mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+	if (mon)
+	{
+		MONITORINFO mi{};
+		mi.cbSize = sizeof(mi);
+		if (GetMonitorInfoA(mon, &mi))
+		{
+			out = mi.rcMonitor;
+			return (out.right > out.left) && (out.bottom > out.top);
+		}
+	}
+	out = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+	return (out.right > out.left) && (out.bottom > out.top);
+}
+}
 
 cmd_function_s& R_Cmd_Screenshot_VAR = *(cmd_function_s*)0x046461F0;
 cmd_function_s& R_Cmd_ScreenshotJpeg_VAR = *(cmd_function_s*)0x046461D8;
@@ -18,16 +44,59 @@ const char *R_ErrorDescription(HRESULT hr)
 	return ((const char *(__stdcall *)(HRESULT))0x0098F062)(hr);
 }
 
+HWND R_GetGameWindow()
+{
+	return (g_game_hwnd && IsWindow(g_game_hwnd)) ? g_game_hwnd : nullptr;
+}
+
+void R_EnforceBorderlessFullPanel()
+{
+	if (!g_game_hwnd || !IsWindow(g_game_hwnd) || vidConfig.isFullscreen || !r_noborder || !r_noborder->current.enabled)
+		return;
+	if (!se::GetConfig().enable_borderless_snap)
+		return;
+	RECT mon{};
+	if (!get_monitor_rect_for_window(g_game_hwnd, 0, 0, mon))
+		return;
+	const int mon_w = mon.right - mon.left;
+	const int mon_h = mon.bottom - mon.top;
+	const LONG style = GetWindowLongA(g_game_hwnd, GWL_STYLE);
+	RECT cur{};
+	GetWindowRect(g_game_hwnd, &cur);
+	const bool bad_style = (style & (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_SYSMENU)) != 0 || (style & WS_POPUP) == 0;
+	const bool bad_rect = cur.left != mon.left || cur.top != mon.top ||
+		(cur.right - cur.left) != mon_w || (cur.bottom - cur.top) != mon_h;
+	if (!bad_style && !bad_rect)
+		return;
+	if (bad_style)
+		SetWindowLongA(g_game_hwnd, GWL_STYLE, WS_VISIBLE | WS_POPUP);
+	SetWindowPos(g_game_hwnd, nullptr, mon.left, mon.top, mon_w, mon_h,
+		SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
 HWND WINAPI hk_CreateWindowExA(DWORD dwExStyle, LPCSTR lpClassName, LPCSTR lpWindowName, DWORD dwStyle, int x, int y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam)
 {
-	// If this is the main window, set the customized style
-	if (lpClassName && strstr(lpClassName, "CoDBlackOps"))
+	const bool is_game = (lpClassName && strstr(lpClassName, "CoDBlackOps") != nullptr);
+	if (is_game && r_noborder && r_noborder->current.enabled && (dwStyle & (WS_CAPTION | WS_SYSMENU)))
 	{
-		if (r_noborder->current.enabled)
-			dwStyle = WS_VISIBLE | WS_POPUP;
+		dwStyle = WS_VISIBLE | WS_POPUP;
+		if (se::GetConfig().enable_borderless_snap)
+		{
+			RECT mon{};
+			if (get_monitor_rect_for_window(nullptr, x, y, mon))
+			{
+				x = mon.left;
+				y = mon.top;
+				nWidth = mon.right - mon.left;
+				nHeight = mon.bottom - mon.top;
+			}
+		}
 	}
 
-	return CreateWindowExA(dwExStyle, lpClassName, lpWindowName, dwStyle, x, y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+	HWND hwnd = CreateWindowExA(dwExStyle, lpClassName, lpWindowName, dwStyle, x, y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+	if (is_game && hwnd)
+		g_game_hwnd = hwnd;
+	return hwnd;
 }
 
 BOOL WINAPI hk_AdjustWindowRectEx(LPRECT lpRect, DWORD dwStyle, BOOL bMenu, DWORD dwExStyle)
@@ -35,7 +104,7 @@ BOOL WINAPI hk_AdjustWindowRectEx(LPRECT lpRect, DWORD dwStyle, BOOL bMenu, DWOR
 	// If windowed mode
 	if (dwStyle & (WS_CAPTION | WS_SYSMENU))
 	{
-		if (r_noborder->current.enabled)
+		if (r_noborder && r_noborder->current.enabled)
 			dwStyle = WS_VISIBLE | WS_POPUP;
 	}
 
@@ -47,11 +116,52 @@ LONG WINAPI hk_SetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong)
 	// If windowed mode
 	if (nIndex == GWL_STYLE && (dwNewLong & (WS_CAPTION | WS_SYSMENU)))
 	{
-		if (r_noborder->current.enabled)
+		if (r_noborder && r_noborder->current.enabled)
 			dwNewLong = WS_VISIBLE | WS_POPUP;
 	}
 
 	return SetWindowLongA(hWnd, nIndex, dwNewLong);
+}
+
+BOOL WINAPI hk_SetWindowPos(HWND hWnd, HWND hWndInsertAfter, int X, int Y, int cx, int cy, UINT uFlags)
+{
+	if (hWnd && hWnd == g_game_hwnd && se::GetConfig().enable_borderless_snap &&
+		r_noborder && r_noborder->current.enabled && !vidConfig.isFullscreen)
+	{
+		if (!(uFlags & SWP_NOMOVE) || !(uFlags & SWP_NOSIZE))
+		{
+			RECT mon{};
+			if (get_monitor_rect_for_window(hWnd, X, Y, mon))
+			{
+				X = mon.left;
+				Y = mon.top;
+				cx = mon.right - mon.left;
+				cy = mon.bottom - mon.top;
+				uFlags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+			}
+		}
+	}
+	return SetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+}
+
+BOOL WINAPI hk_ScreenToClient(HWND hWnd, LPPOINT lpPoint)
+{
+	const BOOL ok = ScreenToClient(hWnd, lpPoint);
+	if (!ok || !lpPoint || !hWnd || hWnd != g_game_hwnd || vidConfig.isFullscreen)
+		return ok;
+	RECT client{};
+	if (!GetClientRect(hWnd, &client))
+		return ok;
+	const int cw = client.right - client.left;
+	const int ch = client.bottom - client.top;
+	if (cw <= 0 || ch <= 0 || vidConfig.displayWidth == 0 || vidConfig.displayHeight == 0)
+		return ok;
+	if (cw != static_cast<int>(vidConfig.displayWidth) || ch != static_cast<int>(vidConfig.displayHeight))
+	{
+		lpPoint->x = static_cast<LONG>((static_cast<long long>(lpPoint->x) * static_cast<long long>(vidConfig.displayWidth)) / cw);
+		lpPoint->y = static_cast<LONG>((static_cast<long long>(lpPoint->y) * static_cast<long long>(vidConfig.displayHeight)) / ch);
+	}
+	return ok;
 }
 
 void R_FullscreenToggle_f()
@@ -127,6 +237,8 @@ void __cdecl R_RegisterCmds()
 	Cmd_AddCommandInternal("r_fullscreen_toggle", R_FullscreenToggle_f, &R_FullscreenToggle_f_VAR);
 
 	Cmd_AddCommandInternal("gfx_world", R_MaterialList_f, &R_MaterialList_f_VAR); // custom
+
+	SE_RegisterTelemetryCommands();
 
 	R_InitRenderTweaks();
 }

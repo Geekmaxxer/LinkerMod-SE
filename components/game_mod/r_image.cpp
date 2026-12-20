@@ -59,6 +59,11 @@ void Image_Create2DTexture_PC(GfxImage *image, unsigned __int16 width, unsigned 
 	if (FAILED(hr))
 	{
 		g_disableRendering++;
+		const char *imageName = (image->name) ? image->name : "<unnamed>";
+		Com_Printf(16,
+			"[LMSE/image] CreateTexture failed image=%s size=%ux%u levels=%d flags=0x%08X format=%d usage=0x%08X pool=%d d3d9ex=%d hr=0x%08X (%s)\n",
+			imageName, width, height, mipmapCount, imageFlags, imageFormat, usage, memPool,
+			IsD3D9ExAvailable() ? 1 : 0, static_cast<unsigned int>(hr), R_ErrorDescription(hr));
 		Com_Error(ERR_FATAL, "dx.device->CreateTexture(width, height, mipmapCount, usage, imageFormat, memPool, &image->texture.map, nullptr) failed: %s\n", R_ErrorDescription(hr));
 	}
 }

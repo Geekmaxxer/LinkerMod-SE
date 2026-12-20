@@ -396,7 +396,7 @@ int Rip_Sound_Alias_Callback_f(ForeignPointer<snd_alias_t>& alias, snd_ripper_in
 	return 0;
 }
 
-std::string Snd_ResolveBaseName(std::string& str)
+std::string Snd_ResolveBaseName(const std::string& str)
 {
 	auto offset = str.find(".");
 

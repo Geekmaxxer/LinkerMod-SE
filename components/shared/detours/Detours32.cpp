@@ -87,7 +87,11 @@ namespace Detours
 			header->TrampolineOffset	= ALIGN_32(header->InstructionOffset + header->InstructionLength + JUMP_LENGTH_32 + header->TrampolineLength);
 
 			// Write the assembly in the allocation block
-			DetourWriteStub(header);
+			if (!DetourWriteStub(header))
+			{
+				VirtualFree(jumpTrampolinePtr, 0, MEM_RELEASE);
+				return nullptr;
+			}
 
 			bool result = true;
 
@@ -158,7 +162,22 @@ namespace Detours
 			return DetourVTable(Target, Function, TableIndex) != nullptr;
 		}
 
-		void DetourWriteStub(JumpTrampolineHeader *Header)
+		// Check the CPU's modulo-32-bit rel32 destination before publishing
+		// an entry patch. Checking only the stolen-byte return jump is partial.
+		static bool ExactBranch(AsmGen &Code, uint8_t *Site, uint8_t *Destination,
+			uint8_t Opcode, uint8_t (&Bytes)[JUMP_LENGTH_32])
+		{
+			if (Code.GetStreamLength() != JUMP_LENGTH_32) return false;
+			const auto stream = Code.GetStream();
+			if (!stream || stream[0] != Opcode) return false;
+			uint32_t delta = 0;
+			memcpy(&delta, stream + 1, sizeof(delta));
+			if ((uint32_t)Site + JUMP_LENGTH_32 + delta != (uint32_t)Destination) return false;
+			memcpy(Bytes, stream, JUMP_LENGTH_32);
+			return true;
+		}
+
+		bool DetourWriteStub(JumpTrampolineHeader *Header)
 		{
 			/********** Allocated code block modifications **********/
 
@@ -169,15 +188,21 @@ namespace Detours
 			uint8_t *binstr_ptr = (Header->InstructionOffset + Header->InstructionLength);
 
 			AsmGen hookGen(binstr_ptr, ASMGEN_32);
-			hookGen.AddCode("jmp 0x%X", unhookStart);
-
-			memcpy(binstr_ptr, hookGen.GetStream(), hookGen.GetStreamLength());
+			uint8_t back[JUMP_LENGTH_32];
+			if (!hookGen.AddCode("jmp 0x%X", unhookStart) ||
+				!ExactBranch(hookGen, binstr_ptr, unhookStart, 0xE9, back))
+				return false;
 
 			// Jump to user function (Write the trampoline)
 			AsmGen userGen(Header->TrampolineOffset, ASMGEN_32);
-			userGen.AddCode("jmp 0x%X", Header->DetourOffset);
+			uint8_t relay[JUMP_LENGTH_32];
+			if (!userGen.AddCode("jmp 0x%X", Header->DetourOffset) ||
+				!ExactBranch(userGen, Header->TrampolineOffset, Header->DetourOffset, 0xE9, relay))
+				return false;
 
-			memcpy(Header->TrampolineOffset, userGen.GetStream(), userGen.GetStreamLength());
+			memcpy(binstr_ptr, back, sizeof(back));
+			memcpy(Header->TrampolineOffset, relay, sizeof(relay));
+			return true;
 		}
 
 		bool DetourWriteJump(JumpTrampolineHeader *Header)
@@ -185,9 +210,10 @@ namespace Detours
 			AsmGen gen(Header->CodeOffset, ASMGEN_32);
 
 			// Jump to trampoline (from hooked function)
-			gen.AddCode("jmp 0x%X", Header->TrampolineOffset);
-
-			return DetourAtomicCopy4X8(Header->CodeOffset, gen.GetStream(), gen.GetStreamLength());
+			uint8_t bytes[JUMP_LENGTH_32];
+			return gen.AddCode("jmp 0x%X", Header->TrampolineOffset) &&
+				ExactBranch(gen, Header->CodeOffset, Header->TrampolineOffset, 0xE9, bytes) &&
+				DetourAtomicCopy4X8(Header->CodeOffset, bytes, sizeof(bytes));
 		}
 
 		bool DetourWriteCall(JumpTrampolineHeader *Header)
@@ -195,9 +221,10 @@ namespace Detours
 			AsmGen gen(Header->CodeOffset, ASMGEN_32);
 
 			// Call to trampoline (from hooked function)
-			gen.AddCode("call 0x%X", Header->TrampolineOffset);
-
-			return DetourAtomicCopy4X8(Header->CodeOffset, gen.GetStream(), gen.GetStreamLength());
+			uint8_t bytes[CALL_LENGTH_32];
+			return gen.AddCode("call 0x%X", Header->TrampolineOffset) &&
+				ExactBranch(gen, Header->CodeOffset, Header->TrampolineOffset, 0xE8, bytes) &&
+				DetourAtomicCopy4X8(Header->CodeOffset, bytes, sizeof(bytes));
 		}
 
 		bool DetourWriteEaxJump(JumpTrampolineHeader *Header)
@@ -205,8 +232,9 @@ namespace Detours
 			AsmGen gen(Header->CodeOffset, ASMGEN_32);
 
 			// Jump to trampoline with eax
-			gen.AddCode("mov eax, 0x%X", Header->TrampolineOffset);
-			gen.AddCode("jmp eax");
+			if (!gen.AddCode("mov eax, 0x%X", Header->TrampolineOffset) || !gen.AddCode("jmp eax") ||
+				gen.GetStreamLength() != JUMP_EAX_LENGTH_32)
+				return false;
 
 			return DetourAtomicCopy4X8(Header->CodeOffset, gen.GetStream(), gen.GetStreamLength());
 		}
@@ -216,7 +244,9 @@ namespace Detours
 			AsmGen gen(Header->CodeOffset, ASMGEN_32);
 
 			// Pointer jump to trampoline
-			gen.AddCode("jmp dword ptr ds:[0x%X]", &Header->TrampolineOffset);
+			if (!gen.AddCode("jmp dword ptr ds:[0x%X]", &Header->TrampolineOffset) ||
+				gen.GetStreamLength() != JUMP_PTR_LENGTH_32)
+				return false;
 
 			return DetourAtomicCopy4X8(Header->CodeOffset, gen.GetStream(), gen.GetStreamLength());
 		}
@@ -226,8 +256,9 @@ namespace Detours
 			AsmGen gen(Header->CodeOffset, ASMGEN_32);
 
 			// RET-Jump to trampoline
-			gen.AddCode("push 0x%X", Header->TrampolineOffset);
-			gen.AddCode("retn");
+			if (!gen.AddCode("push 0x%X", Header->TrampolineOffset) || !gen.AddCode("retn") ||
+				gen.GetStreamLength() != PUSH_RET_LENGTH_32)
+				return false;
 
 			return DetourAtomicCopy4X8(Header->CodeOffset, gen.GetStream(), gen.GetStreamLength());
 		}

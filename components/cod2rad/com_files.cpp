@@ -111,7 +111,7 @@ FILE* __cdecl FS_ImageRedirect(const char* filename, const char* mode)
 		char qpath[MAX_PATH];
 		_getcwd(qpath, MAX_PATH);
 
-		(char)strlastof(qpath, "\\/")[1] = 0;
+		const_cast<char*>(strlastof(qpath, "\\/"))[1] = 0;
 		strcat_s(qpath, "raw\\images\\");
 		strcat_s(qpath, strlastof(filename, "\\/") + 1);
 		h = FS_FileOpen(qpath, mode);

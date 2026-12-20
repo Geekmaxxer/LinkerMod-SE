@@ -1,4 +1,9 @@
 #include "stdafx.h"
+#include "../se_core/se_core.hpp"
+#include "../se_core/se_log.hpp"
+#include "../se_core/se_pools.hpp"
+#include "../se_core/se_zone_routing.hpp"
+#include <malloc.h>
 
 static_assert(GENERIC_READ == 0x80000000, "GENERIC_READ must have a value of 0x80000000");
 static_assert((FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING) == 0x60000000, "(FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING) must have a value of 0x60000000");
@@ -15,8 +20,60 @@ static const char* g_modZones[] = {
 	"mod4",
 	"mod5",
 	"mod6",
-	"mod7"
+	"mod7",
+	"mod8",
+	"mod9",
+	"mod10",
+	"mod11",
+	"mod12",
+	"mod13",
+	"mod14",
+	"mod15"
 };
+
+namespace {
+DB_LoadXAssets_t g_originalLoadXAssets = nullptr;
+
+void __cdecl DB_LoadXAssets_Hook(XZoneInfo* zones, unsigned int count, int sync)
+{
+	BG_RevertPatchedWeaponDefs();
+	if (g_originalLoadXAssets)
+		g_originalLoadXAssets(zones, count, sync);
+}
+
+void DB_TraceZoneLookup(const char* action, const char* zoneName, const char* filename,
+	const char* gameModDir, const char* homePath, bool opened, DWORD error)
+{
+	char tracePath[MAX_PATH]{};
+	const DWORD len = GetEnvironmentVariableA("LMSE_ZONE_TRACE", tracePath, ARRAYSIZE(tracePath));
+	if (len == 0 || len >= ARRAYSIZE(tracePath))
+		return;
+	HANDLE trace = CreateFileA(tracePath, FILE_APPEND_DATA,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (trace == INVALID_HANDLE_VALUE)
+		return;
+	char line[2048]{};
+	const int n = sprintf_s(line,
+		"action=%s zone=%s opened=%d error=%lu fs_game=%s fs_homepath=%s candidate=%s\r\n",
+		action ? action : "", zoneName ? zoneName : "", opened ? 1 : 0, error,
+		gameModDir ? gameModDir : "", homePath ? homePath : "", filename ? filename : "");
+	if (n > 0)
+	{
+		DWORD written = 0;
+		WriteFile(trace, line, static_cast<DWORD>(n), &written, nullptr);
+	}
+	CloseHandle(trace);
+}
+}
+
+void DB_InstallLoadXAssetsHook()
+{
+	if (g_originalLoadXAssets)
+		return;
+	g_originalLoadXAssets = (DB_LoadXAssets_t)Detours::X86::DetourFunction(
+		(PBYTE)0x00631B10, (PBYTE)DB_LoadXAssets_Hook);
+}
 
 XAssetEntry *DB_LinkXAssetEntry(XAssetEntry *newEntry, int allowOverride)
 {
@@ -118,6 +175,7 @@ void DB_LoadGraphicsAssetsForPC()
 	zoneInfo[zoneCount].freeFlags = DB_FLAG_NULL;
 	zoneCount++;
 
+	unsigned int modZonesQueued = 0;
 	for (int modIndex = 0; modIndex < ARRAYSIZE(g_modZones); modIndex++)
 	{
 		// Check if the corresponding mod file exists
@@ -125,12 +183,19 @@ void DB_LoadGraphicsAssetsForPC()
 		if (!DB_ModFileExists(modIndex))
 			break;
 
-		zoneInfo[zoneCount].name = g_modZones[modIndex];
+		const char* directory = fs_gameDirVar ? fs_gameDirVar->current.string : "";
+		zoneInfo[zoneCount].name = se::zone_routing::LogicalModZone(
+			modIndex, directory ? directory : "", se::GetConfig().enable_zone_routing);
 		zoneInfo[zoneCount].allocFlags = DB_ZONE_MOD;
 		zoneInfo[zoneCount].freeFlags = DB_FLAG_NULL;
-		zoneCount++;	
+		zoneCount++;
+		modZonesQueued++;
 	}
-	
+
+	se::log::Info("zones", "DB_LoadGraphicsAssetsForPC fs_game='%s' fs_homepath='%s' mod_zones_queued=%u",
+		(fs_gameDirVar && fs_gameDirVar->current.string) ? fs_gameDirVar->current.string : "",
+		(fs_homepath && fs_homepath->current.string) ? fs_homepath->current.string : "",
+		modZonesQueued);
 
 	DB_LoadXAssets(zoneInfo, zoneCount, 0);
 }
@@ -152,6 +217,23 @@ void DB_ModXFileHandle(HANDLE *zoneFile, char* zoneName, FF_DIR *zoneDir)
 {
 	char filename[MAX_PATH];
 	const char *gameModDir = (fs_gameDirVar) ? fs_gameDirVar->current.string : "";
+	const char *homePath = (fs_homepath) ? fs_homepath->current.string : "";
+
+	const auto physicalZone = se::zone_routing::PhysicalModZone(
+		zoneName ? zoneName : "", gameModDir ? gameModDir : "", se::GetConfig().enable_zone_routing);
+	if (!physicalZone.empty())
+	{
+		// Logical zone names avoid retail zone/Common/mod.ff shadowing the active mod.
+		sprintf_s(filename, "%s\\%s\\%s.ff", homePath, gameModDir, physicalZone.data());
+		*zoneFile = CreateFileA(filename, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+			FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED, nullptr);
+		const DWORD err = (*zoneFile == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
+		DB_TraceZoneLookup("active-mod-zone", zoneName, filename, gameModDir, homePath,
+			*zoneFile != INVALID_HANDLE_VALUE, err);
+		if (*zoneFile != INVALID_HANDLE_VALUE)
+			*zoneDir = FFD_MOD_DIR;
+		return;
+	}
 
 	// Try loading /mods/fs_game/mod.ff
 	if(strlen(gameModDir) > 0 && !strcmp(zoneName, "mod"))
@@ -196,8 +278,19 @@ void DB_ModXFileHandle(HANDLE *zoneFile, char* zoneName, FF_DIR *zoneDir)
 
 void* DB_ReallocXAssetPool(XAssetType type, unsigned int size)
 {
-	int assetSize = DB_GetXAssetTypeSize(type);
-	void* assetPool = malloc(size * assetSize + sizeof(void*));
+	const size_t allocBytes = se::pools::ComputePoolAllocationBytes(static_cast<int>(type), size);
+	void* assetPool = nullptr;
+	if (allocBytes > 0)
+	{
+		assetPool = _aligned_malloc(allocBytes, 16);
+		if (assetPool)
+			memset(assetPool, 0, allocBytes);
+	}
+	else
+	{
+		int assetSize = DB_GetXAssetTypeSize(type);
+		assetPool = malloc(size * assetSize + sizeof(void*));
+	}
 	DB_XAssetPool[type] = assetPool;
 	g_poolSize[type] = size;
 	

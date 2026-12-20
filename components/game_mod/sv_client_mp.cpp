@@ -57,7 +57,8 @@ int SV_ClientCommand(client_t *cl, msg_t *msg, int fromOldServer)
 	if (!_strnicmp("team ", s, 5) ||
 		!_strnicmp("score", s, 5) ||
 		!_strnicmp("mr ", s, 3) ||
-		!_strnicmp("act", s, 3))
+		!_strnicmp("act", s, 3) ||
+		!_strnicmp("_lmse ", s, 6))
 		floodprotect = false;
 
 	ASSERT(cl->nextReliableCount >= 0);

@@ -55,6 +55,7 @@ int __cdecl ConvertBSP_Post(FILE* h)
 
 	cod2map_fseek(h, 0, SEEK_SET);
 	cod2map_fwrite(buf, 1, len, h);
+	delete[] buf;
 
 	return cod2map_fclose(h);
 }

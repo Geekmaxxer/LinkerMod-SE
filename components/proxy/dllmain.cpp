@@ -5,20 +5,18 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD dwReason, LPVOID lpReserved)
 	switch (dwReason)
 	{
 	case DLL_PROCESS_ATTACH:
+		DisableThreadLibraryCalls(hInst);
+		// Always initialize real system winmm.dll FIRST before loading any mod DLLs
+		if (!WinmmProxy_Init())
+			return FALSE;
 		Proxy_Init(hInst, dwReason);
 		break;
 	case DLL_PROCESS_DETACH:
-		Proxy_Free(hInst, dwReason);
+		Proxy_Free(hInst, dwReason, lpReserved);
+		WinmmProxy_Shutdown(lpReserved != nullptr);
 		break;
-	case DLL_THREAD_ATTACH:
-	case DLL_THREAD_DETACH:
+	default:
 		break;
 	}
 	return TRUE;
-}
-
-__declspec(dllexport) int __stdcall GetString(char* dst, int size)
-{
-	strcpy_s(dst, (size_t) size, "Hello World!");
-	return 0;
 }

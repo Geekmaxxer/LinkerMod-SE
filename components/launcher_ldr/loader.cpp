@@ -17,23 +17,43 @@ HANDLE InjectDll(HANDLE ProcessHandle, const char *Path, const char *Module)
 
 	if (!memory)
 	{
-		printf("Failed to allocate remote process memory\n");
+		printf("Failed to allocate remote process memory (Win32 %lu)\n", GetLastError());
 		return nullptr;
 	}
 
 	// Write to the remote buffer
-	char dllBuffer[MAX_PATH];
-	sprintf_s(dllBuffer, "%s\\%s", Path, Module);
+	char dllBuffer[MAX_PATH * 2]{};
+	const bool isAbs = Module && ((Module[0] == '\\' && Module[1] == '\\') || (Module[0] != '\0' && Module[1] == ':'));
+	if (isAbs)
+		strcpy_s(dllBuffer, Module);
+	else
+		sprintf_s(dllBuffer, "%s\\%s", Path, Module);
 
-	DWORD bytesWritten = 0;
-	WriteProcessMemory(ProcessHandle, memory, (LPVOID)&dllBuffer, strlen(dllBuffer) + 1, &bytesWritten);
+	const SIZE_T writeLen = strlen(dllBuffer) + 1;
+	SIZE_T bytesWritten = 0;
+	if (!WriteProcessMemory(ProcessHandle, memory, (LPVOID)dllBuffer, writeLen, &bytesWritten) ||
+		bytesWritten != writeLen)
+	{
+		printf("Unable to write DLL path to child process (Win32 %lu)\n", GetLastError());
+		VirtualFreeEx(ProcessHandle, memory, 0, MEM_RELEASE);
+		return nullptr;
+	}
+
+	LPVOID loadLibrary = GetLoadLibraryAddr();
+	if (!loadLibrary)
+	{
+		printf("Unable to resolve LoadLibraryA (Win32 %lu)\n", GetLastError());
+		VirtualFreeEx(ProcessHandle, memory, 0, MEM_RELEASE);
+		return nullptr;
+	}
 
 	// Execute LoadLibrary (thread is suspended)
-	HANDLE remoteThread = CreateRemoteThread(ProcessHandle, nullptr, 0, (LPTHREAD_START_ROUTINE)GetLoadLibraryAddr(), memory, CREATE_SUSPENDED, nullptr);
+	HANDLE remoteThread = CreateRemoteThread(ProcessHandle, nullptr, 0, (LPTHREAD_START_ROUTINE)loadLibrary, memory, CREATE_SUSPENDED, nullptr);
 
 	if (!remoteThread)
 	{
-		printf("Unable to create remote thread\n");
+		printf("Unable to create remote thread (Win32 %lu)\n", GetLastError());
+		VirtualFreeEx(ProcessHandle, memory, 0, MEM_RELEASE);
 		return nullptr;
 	}
 

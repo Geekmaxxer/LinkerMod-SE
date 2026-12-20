@@ -1,0 +1,7 @@
+#pragma once
+
+#define LMSE_VERSION_MAJOR 1
+#define LMSE_VERSION_MINOR 0
+#define LMSE_VERSION_PATCH 0
+#define LMSE_VERSION_STRING "1.0.0"
+#define LMSE_API_VERSION 1

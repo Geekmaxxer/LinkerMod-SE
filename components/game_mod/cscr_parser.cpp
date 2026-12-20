@@ -97,7 +97,7 @@ char *Scr_ReadFile(scriptInstance_t inst, const char *filename, const char *extF
 	Scr_ReadFile_t func = nullptr;
 
 	if ((scr_useFastFileOnly && !scr_useFastFileOnly->current.integer) &&
-		(fs_gameDirVar && *fs_gameDirVar->current.string || com_developer->current.enabled))
+		(fs_gameDirVar && *fs_gameDirVar->current.string || (developer && developer->current.integer > 0)))
 	{
 		int file = 0;
 		if (FS_FOpenFileRead(extFilename, &file) < 0)
@@ -280,6 +280,8 @@ void RuntimeError(scriptInstance_t inst, const char *codePos, unsigned int index
 
 	ASSERT(Scr_IsInOpcodeMemory(inst, codePos));
 
+	bool abort_on_error = false;
+
 	if (gScrVmPub[inst].debugCode)
 	{
 		Com_Printf(24, "%s\n", msg);
@@ -291,7 +293,7 @@ void RuntimeError(scriptInstance_t inst, const char *codePos, unsigned int index
 	}
 
 	// Determine if user needs message box notification
-	bool abort_on_error = gScrVmPub[inst].abort_on_error || gScrVmPub[inst].terminal_error;
+	abort_on_error = gScrVmPub[inst].abort_on_error || gScrVmPub[inst].terminal_error;
 
 #if SCRIPT_DEBUGGER
 	if (Scr_IgnoreErrors(inst) && inst != SCRIPTINSTANCE_CLIENT)

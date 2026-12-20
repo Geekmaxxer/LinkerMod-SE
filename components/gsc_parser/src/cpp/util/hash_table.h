@@ -92,10 +92,11 @@ HashNode<T>::~HashNode()
 template <typename T>
 HashNode<T>& HashNode<T>::operator=(const HashNode& node)
 {
-	free(key);
+	free(const_cast<char*>(key));
 	
-	this->hash = node->hash;
+	this->hash = node.hash;
 	this->key = strdup(node.key);
+	return *this;
 }
 
 //

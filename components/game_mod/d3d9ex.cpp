@@ -1,8 +1,9 @@
 #include "stdafx.h"
+#include "../se_core/se_render_lifecycle.hpp"
 
 bool IsD3D9ExAvailable()
 {
-	return r_d3d9ex->current.enabled;
+	return r_d3d9ex && r_d3d9ex->current.enabled;
 }
 
 IDirect3D9 *D3DAPI hk_Direct3DCreate9(UINT SDKVersion)
@@ -22,7 +23,7 @@ IDirect3D9 *D3DAPI hk_Direct3DCreate9(UINT SDKVersion)
 	IDirect3D9Ex *d3dex		= nullptr;
 
 	// Check for Direct3DCreate9Ex first (user must manually enable dvar, autodetection disabled)
-	if (r_d3d9ex->current.enabled && pDirect3DCreate9Ex)
+	if (r_d3d9ex && r_d3d9ex->current.enabled && pDirect3DCreate9Ex)
 	{
 		if (SUCCEEDED(pDirect3DCreate9Ex(SDKVersion, &d3dex)))
 		{
@@ -36,12 +37,12 @@ IDirect3D9 *D3DAPI hk_Direct3DCreate9(UINT SDKVersion)
 	{
 		if (d3d = pDirect3DCreate9(SDKVersion))
 		{
-			r_d3d9ex->current.enabled = false;
+			if (r_d3d9ex) r_d3d9ex->current.enabled = false;
 			return d3d;
 		}
 	}
 
-	r_d3d9ex->current.enabled = false;
+	if (r_d3d9ex) r_d3d9ex->current.enabled = false;
 	return nullptr;
 }
 
@@ -49,7 +50,12 @@ HRESULT D3DAPI hk_CreateDevice(IDirect3D9 *This, UINT Adapter, D3DDEVTYPE Device
 {
 	// Short-circuit to the original call
 	if (!IsD3D9ExAvailable())
-		return This->CreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentationParameters, ppReturnedDeviceInterface);
+	{
+		HRESULT hr = This->CreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentationParameters, ppReturnedDeviceInterface);
+		if (SUCCEEDED(hr) && ppReturnedDeviceInterface && *ppReturnedDeviceInterface)
+			se::render::OnDeviceCreated(*ppReturnedDeviceInterface);
+		return hr;
+	}
 
 	// D3D requires a specific structure when in windowed mode
 	D3DDISPLAYMODEEX displayMode;
@@ -68,6 +74,9 @@ HRESULT D3DAPI hk_CreateDevice(IDirect3D9 *This, UINT Adapter, D3DDEVTYPE Device
 	if (FAILED(hr))
 		return hr;
 
+	if (ppReturnedDeviceInterface && *ppReturnedDeviceInterface)
+		se::render::OnDeviceCreated(*ppReturnedDeviceInterface);
+
 	printf("Using CreateDeviceEx for device creation\n");
 	return D3D_OK;
 }
@@ -80,11 +89,8 @@ HRESULT D3DAPI hk_GetSwapChain(IDirect3DDevice9 *This, UINT iSwapChain, IDirect3
 	if (FAILED(hr))
 		return hr;
 
-	if (!IsD3D9ExAvailable())
-		return D3D_OK;
-
-	// Get a handle to the IDirect3DSwapChain9Ex interface via COM GUID
-	return (*ppSwapChain)->QueryInterface(__uuidof(IDirect3DSwapChain9Ex), (void **)ppSwapChain);
+	se::render::WrapSwapChain(ppSwapChain);
+	return hr;
 }
 
 HRESULT D3DAPI hk_CreateAdditionalSwapChain(IDirect3DDevice9 *This, D3DPRESENT_PARAMETERS *pPresentationParameters, IDirect3DSwapChain9 **ppSwapChain)
@@ -95,11 +101,8 @@ HRESULT D3DAPI hk_CreateAdditionalSwapChain(IDirect3DDevice9 *This, D3DPRESENT_P
 	if (FAILED(hr))
 		return hr;
 
-	if (!IsD3D9ExAvailable())
-		return D3D_OK;
-
-	// Get a handle to the IDirect3DSwapChain9Ex interface via COM GUID
-	return (*ppSwapChain)->QueryInterface(__uuidof(IDirect3DSwapChain9Ex), (void **)ppSwapChain);
+	se::render::WrapSwapChain(ppSwapChain);
+	return hr;
 }
 
 HRESULT D3DAPI hk_CreateVertexBuffer(IDirect3DDevice9 *This, UINT Length, DWORD Usage, DWORD FVF, D3DPOOL Pool, IDirect3DVertexBuffer9** ppVertexBuffer, HANDLE* pSharedHandle)

@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "cg_servercmds_mp.h"
+#include "se_events.hpp"
 
 void __declspec(naked) mfh_CG_DeployServerCommand(void)
 {
@@ -44,6 +45,9 @@ void __declspec(naked) mfh_CG_DeployServerCommand(void)
 // [CLIENTSIDE]: Handle any custom commands from the server
 int __cdecl CG_DeployServerCommand_HandleCase(int cmd)
 {
+	if (SE_HandleServerCommand(cmd))
+		return 0;
+
 	Com_Printf(0, "[SERVER COMMAND]: %d\n", cmd);
 	return 1;
 }

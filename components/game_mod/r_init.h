@@ -176,6 +176,10 @@ const char *R_ErrorDescription(HRESULT hr);
 HWND WINAPI hk_CreateWindowExA(DWORD dwExStyle, LPCSTR lpClassName, LPCSTR lpWindowName, DWORD dwStyle, int x, int y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam);
 BOOL WINAPI hk_AdjustWindowRectEx(LPRECT lpRect, DWORD dwStyle, BOOL bMenu, DWORD dwExStyle);
 LONG WINAPI hk_SetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong);
+BOOL WINAPI hk_SetWindowPos(HWND hWnd, HWND hWndInsertAfter, int X, int Y, int cx, int cy, UINT uFlags);
+BOOL WINAPI hk_ScreenToClient(HWND hWnd, LPPOINT lpPoint);
+HWND R_GetGameWindow();
+void R_EnforceBorderlessFullPanel();
 void hk_R_StoreWindowSettings(void);
 
 void __cdecl R_RegisterCmds();

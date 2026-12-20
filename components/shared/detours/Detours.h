@@ -84,7 +84,7 @@ namespace Detours
 		// Removes a detoured virtual table index
 		bool		VTableRemove(uint8_t *Target, uint8_t *Function, uint32_t TableIndex);
 
-		void		DetourWriteStub(JumpTrampolineHeader *Header);
+		bool		DetourWriteStub(JumpTrampolineHeader *Header);
 		bool		DetourWriteJump(JumpTrampolineHeader *Header);
 		bool		DetourWriteCall(JumpTrampolineHeader *Header);
 		bool		DetourWriteEaxJump(JumpTrampolineHeader *Header);

@@ -22,7 +22,8 @@ AsmGen::~AsmGen()
 bool AsmGen::AddCode(char *Instruction)
 {
 	asmjit::ArchInfo::Type type = (m_X64Code) ?
-		asmjit::ArchInfo::kTypeX64 : asmjit::ArchInfo::kTypeX32;
+		// X32 is the obsolete x64/32-bit-pointer ABI, not the x86 ISA.
+		asmjit::ArchInfo::kTypeX64 : asmjit::ArchInfo::kTypeX86;
 
 	// Initialize CodeHolder with architecture
 	asmjit::CodeInfo ci;
@@ -50,6 +51,9 @@ bool AsmGen::AddCode(char *Instruction)
 
 	// Send each assembled byte to the stream
 	code.sync();
+	// A copied x86 stream has no relocation owner. Never publish placeholders.
+	if (!m_X64Code && code.hasRelocations())
+		return false;
 	asmjit::CodeBuffer& buffer = code.getSectionEntry(0)->getBuffer();
 
 	for (unsigned int i = 0; i < buffer.getLength(); i++)

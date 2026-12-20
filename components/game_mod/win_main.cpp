@@ -46,11 +46,45 @@ void Sys_OutOfMemErrorInternal(const char *filename, int line)
 
 void Sys_ResolveWorkingDirectory(char* lpBuffer, DWORD nBufferLength)
 {
-	GetModuleFileNameA(GetModuleHandleA(NULL), lpBuffer, nBufferLength);
+	if (!lpBuffer || nBufferLength == 0)
+		return;
 
-	char tmp[MAX_PATH];
-	FS_ReturnPath(lpBuffer, tmp); // Strip the module binary name
-	FS_ReturnPath(tmp, lpBuffer); // Go up 1 directory level
+	char modulePath[MAX_PATH] = {};
+	char exeDir[MAX_PATH] = {};
+	const DWORD modulePathLength = GetModuleFileNameA(GetModuleHandleA(NULL), modulePath, ARRAYSIZE(modulePath));
+	if (modulePathLength == 0 || modulePathLength >= ARRAYSIZE(modulePath) || FS_ReturnPath(modulePath, exeDir) == 0)
+	{
+		lpBuffer[0] = '\0';
+		return;
+	}
+
+	// Support both root-launched BlackOps.exe (<root>\zone exists) and legacy
+	// bin\GameMod.exe installs (<parent>\zone exists).
+	char zoneProbe[MAX_PATH] = {};
+	sprintf_s(zoneProbe, "%s\\zone", exeDir);
+	const DWORD attr = GetFileAttributesA(zoneProbe);
+	if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
+	{
+		if (strcpy_s(lpBuffer, nBufferLength, exeDir) != 0)
+			lpBuffer[0] = '\0';
+		return;
+	}
+
+	char parentDir[MAX_PATH] = {};
+	if (FS_ReturnPath(exeDir, parentDir) != 0)
+	{
+		sprintf_s(zoneProbe, "%s\\zone", parentDir);
+		const DWORD parentAttr = GetFileAttributesA(zoneProbe);
+		if (parentAttr != INVALID_FILE_ATTRIBUTES && (parentAttr & FILE_ATTRIBUTE_DIRECTORY))
+		{
+			if (strcpy_s(lpBuffer, nBufferLength, parentDir) != 0)
+				lpBuffer[0] = '\0';
+			return;
+		}
+	}
+
+	if (strcpy_s(lpBuffer, nBufferLength, exeDir) != 0)
+		lpBuffer[0] = '\0';
 }
 
 DWORD __stdcall Sys_GetModuleFileName(HMODULE hModule, LPSTR lpFilename, DWORD nSize)
@@ -58,10 +92,18 @@ DWORD __stdcall Sys_GetModuleFileName(HMODULE hModule, LPSTR lpFilename, DWORD n
 	if (hModule != GetModuleHandle(NULL))
 		return GetModuleFileNameA(hModule, lpFilename, nSize);
 
-	auto result = GetModuleFileNameA(hModule, lpFilename, nSize);
+	const DWORD directoryLength = GetCurrentDirectoryA(nSize, lpFilename);
+	if (directoryLength == 0 || directoryLength >= nSize)
+		return directoryLength;
 
-	GetCurrentDirectoryA(nSize, lpFilename);
-	strcat_s(lpFilename, nSize, "\\BlackOps.exe");
+	static const char executableSuffix[] = "\\BlackOps.exe";
+	const DWORD suffixLength = static_cast<DWORD>(sizeof(executableSuffix) - 1);
+	if (directoryLength + suffixLength + 1 > nSize)
+	{
+		SetLastError(ERROR_INSUFFICIENT_BUFFER);
+		return nSize;
+	}
 
-	return result;
+	memcpy(lpFilename + directoryLength, executableSuffix, sizeof(executableSuffix));
+	return directoryLength + suffixLength;
 }

@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https://github.com/Nukem9/LinkerMod) (`72ee05b`).
+
+## [1.0.0] - 2026-12-20
+
+### Added
+
+#### Script Extender Core (GSC & CSC)
+- Dynamic, unlimited server and client builtin/method registries exposing **212 server GSC functions**, **33 server methods**, **150 client CSC functions**, and **4 client methods** with stock-collision protection.
+- Runtime script function detouring: `ReplaceFunc`, chainable `HookFunc` / `CallOriginal` / `UnhookFunc`, and `SE_BypassNextDetour` on both GSC and CSC.
+- Self-declaring mod manifests (`mods/<active_mod>/lmse.json`) supporting `min_lmse_version` checks, bounded `pool_requests`, `autoload_scripts`, and mod-scoped `plugins`, plus automatic discovery of loose scripts in `scripts/zm/`, `scripts/sp/`, and `clientscripts/`.
+- 13-event typed callback bus (`SE_OnClientCommand`, `SE_OnChat`, `SE_OnDvarChanged`, `SE_OnKeyEvent`, `SE_OnMapShutdown`, `SE_OnPreMapRestart`, `SE_OnPerkChange`, `SE_OnActorSpawn`, `SE_OnWeaponFire`, `SE_OnMantleStart`, `SE_OnMantleEnd`, and mutable `SE_OnPlayerDamagePre` / `SE_OnActorDamagePre` returning modified damage or `0` to cancel before HP loss) with automatic cleanup on map unload.
+- Lossless `~`-escaped **Co-op Server <-> Client Network Message Bus** (`SE_SendToClient`, `SE_BroadcastToClients`, `SE_SendToServer`, `SE_OnServerMessage`, `SE_OnClientMessage`).
+- Live VM provenance diagnostics (`SE_DumpActiveThreads`, `se_dumpthreads`, `SE_PrintStackTrace`, `SE_GetVMStats`) resolving exact 1-based `file:line:col` script coordinates and feeding active call stacks into crash reports.
+
+#### Standard Library, Rendering, Input & Audio
+- Sandboxed 64-handle File I/O confined to `mods/<active_mod>/userdata/` with atomic temp-file + rename writes and strict traversal/reparse-point/executable-extension blocking.
+- Native RFC 8259 JSON codec (`JSON_Parse`, `JSON_Stringify`, `JSON_LoadFile`, `JSON_SaveFile`), off-VM `SE_Doc*` handle store, and cross-map/cross-restart persistent storage (`SE_Storage*`).
+- Extended string, regex, Base64, CRC32, SHA-256, bitwise, float-bit, math, real-world/high-res time, and independent seeded `Xoshiro256**` PRNG builtins on both GSC and CSC.
+- Runtime DVAR (`DVAR_EXTERNAL` / `DVAR_ARCHIVE`) and 64-slot custom console command registration (`SE_RegisterDvar*`, `SE_RegisterCommand`, `DvarExists`, `DvarReset`, `DvarGetType`, `GetClientDvar`).
+- Direct3D9 runtime 2D & 3D `GfxImage` texture swapping (`SE_LoadImage` / `SE_UnloadImage`, `Image_Release` & `R_ResetDevice` device-reset safe across `vid_restart`), custom `ps_3_0` HLSL post-process pixel shaders (`SE_LoadPostShader` / `SE_SetShaderParam`), clean MSAA-resolved pre-overlay and post-shader screenshots (`SE_CaptureScreenshot`), retained 2D overlays (`SE_Overlay*`), `SE_WorldToScreen`, 3D world primitives (`SE_WorldDrawBeam` / `Billboard` / `Box3D`), through-wall entity highlighting (`SE_SetEntityHighlight`), granular stock HUD suppression (`SE_SetStockHudHidden`), `SetTextUnlimited`, non-dev 3D debug draw, and toggleable in-game dev inspector (`se_devoverlay`).
+- Full custom input & cursor mode (`SE_SetCursorMode`, `SE_GetCursorPos`, `SE_GetMouseDelta`, `SE_GetMouseScroll`, `SE_IsKeyDown`, `SE_GetAxis`, `SE_ConsumeInput`, `player GetInputDevice()`).
+- Retail audio mixer controls (`SE_SetMasterMute`, `SE_SetMasterVolumeScale`, `SE_SetCinematicVolumeScale`, `SE_StopAllSounds`) without mutating user DVARs, plus a 32-voice external 2D & 3D spatialized audio engine supporting WAV, built-in Ogg Vorbis (`stb_vorbis`), MP3, and FLAC.
+
+#### Gameplay Physics, Gunplay, Camera/Viewmodel, Perks & AI
+- Opt-in client-predicted `BG_Pmove` movement physics and dynamic raycast ledge-mantling (`SE_SetMovePhysics`, `player SE_SetPlayerMovePhysics`) with zero-overhead pass-through when inactive and read-only live gameplay telemetry (`SE_GetGameplayStats`).
+- Deterministic shot-index weapon recoil spray patterns (`SE_SetWeaponSprayPattern`), custom ballistics (`SE_SetWeaponBallistics`), global auto-reverting weapon props (`SE_GetWeaponProp` / `SE_SetWeaponProp` / `SE_ResetWeaponDef`), co-op-safe per-player weapon stat and camo overrides (`player SE_SetPlayerWeaponMod`, `player SE_SetWeaponCamo`), and left/right dual-wield clip helpers (`GetWeaponClipAmmoHand` / `SetWeaponClipAmmoHand`).
+- Frame-rate native camera and viewmodel rig overrides with 7 eased lerp curves (`SE_SetCamera*`, `SE_LerpCamera`, `SE_SetViewmodel*`, `SE_LerpViewmodel`) and dynamic viewmodel part hiding and tag model attachments (`SE_ViewmodelHidePart` / `ShowPart` / `AttachModel` / `DetachModel`).
+- Unlimited script-registered custom perks (`SE_RegisterPerk`, `SE_SetPerkModifier`, `player GetPerks()`), per-actor brain freezing (`actor SetActorFrozen`), XAnim/move-mode inspection, bounding-box/tag queries, and bounds-checked dynamic pathnode linking (`SE_GetAllPathNodes`, `SE_ConnectPathNodes`, `SE_DisconnectPathNodes`).
+
+#### Engine Ceilings, Telemetry & Native Plugin SDK
+- Universal **64 MiB** script compiler debug arena (`32..128 MiB` configurable via `linkermod-se.ini` or `+set se_compiler_arena_mb`).
+- Relocated `g_assetEntryPool` from `32,767` to **`65,533`** usable entries and safely expanded **23 XAsset pools** (`rawfile`, `fx`, `xanim`, `xmodel`, `material`, `image`, `localize`, `stringtable`, `menu`, `menufile`, `ddl`, `techset`, `sound`, `lightdef`, and more).
+- Expanded mod zone support to **16 logical zones** (`mod.ff` .. `mod15.ff`) with OpenAssetTools (OAT) interoperability.
+- Live console telemetry commands: `se_poolstats`, `se_entstats`, `se_stringstats`, `se_memstats`, `se_dumpthreads`, `se_plugins`, and `se_onactive`.
+- Versioned **Native C/C++ Plugin SDK (`LMSE_API_VERSION = 1`)** under `sdk/include/lmse/` (9 C11/C++20 headers with explicit `structSize` versioning, MSVC SEH fault isolation, global & mod-scoped plugin discovery, and a standalone CMake + Visual Studio starter template in `sdk/templates/native_plugin_template/`).
+
+#### Authoring Tools & Configuration
+- Upgraded `linker_pc.dll` with pinned `linker_pc.exe` verification, active CSV & recent-file crash/error context, DbgHelp crash minidumps, and deduplicated missing-asset summaries.
+- Added `linkermod-se.ini` configuration loader and structured logging (`logs/linkermod-se.log`).
+- Modernized `LinkerMod-SE.sln` and all component `.vcxproj` projects to MSVC C++20 (`Win32`), including fixing `components/gsc_parser/parser.vcxproj` to build `gsc_parser.exe` cleanly.
+
+### Fixed
+- **Retail breakable-glass `map_restart` crash:** Discards stale pre-primed loopback snapshots before `CA_PRIMED` to prevent `CL_ParseServerMessage: Illegible server message 202`.
+- **Silent `zone/Common/mod.ff` shadowing:** Logical mod zone routing ensures `mods/<fs_game>/mod.ff` always takes precedence over unrelated global FastFiles.
+- **Upstream `com_developer` nullptr crashes:** Replaced broken `com_developer` dereferences with the verified retail `developer` DVAR across `common.cpp`, `cscr_parser.cpp`, `cscr_vm.cpp`, and `scr_cmds.cpp`.
+- **Upstream `scr_cmds.cpp` bugs:** Fixed missing `return;` statements after error/path-traversal checks, tightened traversal guards, fixed off-by-one handle bounds, and guarded `GScr_ChangeLevel`.
+- **Weapon definition persistence across map reloads:** Added `BG_RevertPatchedWeaponDefs()` on `BG_ClearWeaponDef()`, `Com_FreeWeaponInfoMemory()`, and `DB_LoadXAssets`.
+- **Upstream pool alignment & stride bugs:** Fixed `+4` vs `+8` pool header offset issues on `material` and `menu` pools and verified the 28-byte `ddl` stride.
+- **Borderless fullscreen & D3D9Ex leaks:** Fixed `(3, 22)` borderless window offsets with proper `ScreenToClient` scaling and fixed D3D9Ex swapchain `QueryInterface` COM leaks.
+- **Tooling & loader bugs:** Fixed `cod2map` `ConvertBSP_Post` heap buffer leak, hardened `Detours::X86` with exact modulo-32-bit `rel32` branch verification, updated `launcher_ldr.exe` to `AsInvoker` with injection timeout and Win32 error reporting, and fixed `proxy` (`winmm.dll`) filename copying, System32 forwarding, and clean opt-out (`LINKERMOD_SE_DISABLE=1`).
+- **Runtime safety & crash reports:** Added `se::PatchGuard` retail byte verification before patching (fail-closed on mismatch) and upgraded `win_exception.cpp` to emit minidumps and readable traces (including active GSC call stacks) to `logs/crashes/`.
