@@ -957,14 +957,14 @@ int __cdecl hk_CG_AddPlayerWeapon(int localClientNum, float* gunOrientation,
             unsigned int partBits[5]{};
             std::memcpy(partBits, vmInfo + 0x10u, sizeof(partBits));
             for (const auto& tag : vm.hiddenParts) {
-                const unsigned int sl = se::vm::SL_GetString(tag.c_str(), 0u, SCRIPTINSTANCE_CLIENT);
+                const unsigned int sl = se::vm::SL_GetString(tag.c_str(), 0u, SCRIPTINSTANCE_SERVER);
                 if (sl != 0u) {
                     unsigned char boneIdx = 0xFEu;
                     if (kDObjGetBoneIndex(vmDobj, static_cast<unsigned short>(sl), &boneIdx, -1) != 0 &&
                         boneIdx < 160u) {
                         partBits[boneIdx >> 5] |= (1u << (boneIdx & 31u));
                     }
-                    se::vm::SL_RemoveRefToString(SCRIPTINSTANCE_CLIENT, sl);
+                    se::vm::SL_RemoveRefToString(SCRIPTINSTANCE_SERVER, sl);
                 }
             }
             kDObjSetHidePartBits(vmDobj, partBits);
@@ -1007,7 +1007,7 @@ int __cdecl hk_CG_AddPlayerWeapon(int localClientNum, float* gunOrientation,
                 }
                 if (freeEntNum < 0) break;
 
-                XModel* xm = static_cast<XModel*>(kDB_FindXAssetHeader(ASSET_TYPE_XMODEL, att.modelName.c_str(), false, -1).data);
+                XModel* xm = static_cast<XModel*>(kDB_FindXAssetHeader(ASSET_TYPE_XMODEL, att.modelName.c_str(), false, 0).data);
                 if (!xm || xm->bad) continue;
 
                 auto& cached = g_attachDobjs[att.modelName];
@@ -1027,10 +1027,10 @@ int __cdecl hk_CG_AddPlayerWeapon(int localClientNum, float* gunOrientation,
                 float tagPos[3]{};
                 bool gotTag = false;
                 if (!att.tagName.empty()) {
-                    const unsigned int sl = se::vm::SL_GetString(att.tagName.c_str(), 0u, SCRIPTINSTANCE_CLIENT);
+                    const unsigned int sl = se::vm::SL_GetString(att.tagName.c_str(), 0u, SCRIPTINSTANCE_SERVER);
                     if (sl != 0u) {
                         gotTag = (kCG_DObjGetWorldTagMat(vmPose, vmDobj, static_cast<unsigned short>(sl), tagAxis, tagPos) != 0);
-                        se::vm::SL_RemoveRefToString(SCRIPTINSTANCE_CLIENT, sl);
+                        se::vm::SL_RemoveRefToString(SCRIPTINSTANCE_SERVER, sl);
                     }
                 }
                 if (!gotTag) {
@@ -1065,7 +1065,7 @@ int __cdecl hk_CG_AddPlayerWeapon(int localClientNum, float* gunOrientation,
 
                 kR_AddDObjToScene(reinterpret_cast<DObj*>(cached.dobjBuf), cached.poseBuf, freeEntNum,
                                   0x400003, lightingOrigin, 0.0f, 0.0f, 0.0f,
-                                  centRadius, -1, 0, nullptr, 0, 0.0f, 1.0f);
+                                  centRadius, -1, -1, nullptr, 0, 0.0f, 1.0f);
             }
         }
     }

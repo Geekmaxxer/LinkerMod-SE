@@ -330,7 +330,7 @@ void ProcessPendingImageSwaps(IDirect3DDevice9* device) {
             continue;
         }
 
-        XAssetHeader hdr = kDB_FindXAssetHeader(ASSET_TYPE_IMAGE, req.asset_name_lower.c_str(), false, -1);
+        XAssetHeader hdr = kDB_FindXAssetHeader(ASSET_TYPE_IMAGE, req.asset_name_lower.c_str(), false, 0);
         GfxImage* img = hdr.image;
         if (!img || !img->name || img->mapType != 3) { // MAPTYPE_2D == 3 in T5 (check fallback via mapType != 0)
             // Note: In T5 MAPTYPE_2D is 0x3; still allow any non-null GfxImage with valid texture
