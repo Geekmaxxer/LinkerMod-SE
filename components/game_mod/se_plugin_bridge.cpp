@@ -1070,6 +1070,10 @@ void SE_PluginDispatchD3D9Draw(void* d3d9Device, std::uint32_t vpWidth, std::uin
     info.viewportHeight = vpHeight;
     info.timeSec = timeSec;
     info.dtSec = dtSec;
+    info.connState = *reinterpret_cast<const std::int32_t*>(0x02910164u);
+    info.keyCatchers = *reinterpret_cast<const std::int32_t*>(0x02910160u);
+    dvar_s* clPaused = Dvar_FindVar("cl_paused");
+    info.isPaused = (clPaused && clPaused->current.integer != 0) ? 1 : 0;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::D3D9Draw)) {
         DWORD exc = 0;
         if (!SehCallRenderDraw(reinterpret_cast<LmseRenderDrawCb>(e.fn), &info, e.userData, &exc)) {

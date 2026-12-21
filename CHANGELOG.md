@@ -2,6 +2,16 @@
 
 All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https://github.com/Nukem9/LinkerMod) (`72ee05b`).
 
+## [Unreleased]
+
+### Added
+- **Plugin Render Context Fields (`LmseRenderDrawInfo`):** Appended backwards-compatible `connState`, `isPaused`, and `keyCatchers` fields (guarded by `structSize`) so native D3D9 render plugins can gate overlays cleanly across menu, loading, and pause transitions.
+
+### Fixed
+- **Graphical `CG_OwnerDraw` HUD Suppression:** Hooked retail graphical `CG_OwnerDraw` (`0x005ACCB0`) alongside `CG_OwnerDrawText` (`0x004CBF70`) and mapped graphical scorebar (`288`, `354`), action-slot (`290..297`), and compass (`150..159`, `170`, `180..188`) ownerDraw IDs so `SE_SetStockHudHidden` suppresses graphical widgets completely.
+- **`SE_OverlayText` Font Scaling:** Honored `font_scale` via a quantized, device-reset-safe `ID3DXFont` cache (`10..128px`) instead of drawing every text overlay at one fixed size.
+- **Active-Gameplay Overlay Gating:** Gated retained `SE_Overlay*` drawing on active unpaused gameplay (`CA_ACTIVE`, `cl_paused == 0`, `KEYCATCH_UI == 0`) so in-game overlays never bleed over main menus, loading screens, or the pause menu.
+
 ## [1.0.0] - 2026-12-20
 
 ### Added

@@ -15,6 +15,9 @@ typedef struct LmseRenderDrawInfo {
     uint32_t viewportHeight;
     float    timeSec;
     float    dtSec;
+    int32_t  connState;       /* Client connection state (10 == CA_ACTIVE) */
+    int32_t  isPaused;        /* Non-zero when cl_paused != 0 */
+    int32_t  keyCatchers;     /* Client UI key-catcher bitmask (0x10 == KEYCATCH_UI) */
 } LmseRenderDrawInfo;
 
 typedef void (LMSE_CALL* LmseRenderDrawCb)(const LmseRenderDrawInfo* info, void* userData);

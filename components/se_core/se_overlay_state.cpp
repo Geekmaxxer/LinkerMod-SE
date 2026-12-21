@@ -193,6 +193,14 @@ bool IsOwnerDrawHiddenByMask(int ownerDraw, std::uint32_t mask) {
     case 167:
     case 168:
     case 169:
+    case 290:
+    case 291:
+    case 292:
+    case 293:
+    case 294:
+    case 295:
+    case 296:
+    case 297:
     case 392:
     case 393:
     case 394:
@@ -204,12 +212,35 @@ bool IsOwnerDrawHiddenByMask(int ownerDraw, std::uint32_t mask) {
     case 123:
     case 144:
     case 145:
+    case 150:
+    case 151:
+    case 152:
+    case 153:
+    case 154:
+    case 155:
+    case 156:
+    case 157:
+    case 158:
+    case 159:
     case 160:
     case 161:
     case 162:
     case 163:
     case 164:
+    case 170:
+    case 180:
+    case 181:
+    case 182:
+    case 183:
+    case 184:
+    case 185:
+    case 186:
+    case 187:
+    case 188:
         return (mask & kHudCompass) != 0u;
+    case 288:
+    case 354:
+        return (mask & kHudScore) != 0u;
     case 311:
     case 356:
     case 364:

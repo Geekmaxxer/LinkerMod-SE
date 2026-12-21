@@ -51,11 +51,20 @@ using CG_OwnerDraw_t = int(__cdecl*)(
     uint32_t a21, uint32_t a22, uint32_t a23, uint32_t a24,
     uint32_t a25, uint32_t a26);
 
+using CG_OwnerDrawGraphic_t = int(__cdecl*)(
+    uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+    uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8,
+    uint32_t a9, uint32_t a10, uint32_t a11, uint32_t a12,
+    uint32_t a13, uint32_t a14, uint32_t a15, uint32_t a16,
+    uint32_t a17);
+
 const auto kDB_FindXAssetHeader = reinterpret_cast<DB_FindXAssetHeader_t>(0x00699370u);
 const auto kCL_AddDebugBox = reinterpret_cast<CL_AddDebugBox_t>(0x004384E0u);
 const auto kCL_AddDebugString = reinterpret_cast<CL_AddDebugString_t>(0x004AE490u);
 
+constexpr std::uintptr_t kClientKeyCatchersAddr = 0x02910160u;
 constexpr std::uintptr_t kClientConnStateAddr = 0x02910164u;
+constexpr std::uint32_t kKeyCatchUiMask = 0x10u;
 constexpr std::uintptr_t kCgArrayPtrAddr = 0x02FF5354u;
 constexpr std::size_t kCgRefdefOffset = 0x8C100u;
 constexpr std::uintptr_t kHudElemsAddr = 0x01A565A8u;
@@ -65,6 +74,7 @@ constexpr std::uintptr_t kDxDevicePtrAddr = 0x03963448u; // dx.device (IDirect3D
 Image_Release_t Image_Release_o = nullptr;
 R_ResetDevice_t R_ResetDevice_o = nullptr;
 CG_OwnerDraw_t CG_OwnerDraw_o = nullptr;
+CG_OwnerDrawGraphic_t CG_OwnerDrawGraphic_o = nullptr;
 CG_DrawCrosshair_t CG_DrawCrosshair_o = nullptr;
 const std::uintptr_t kCG_DrawHealthAddr = 0x00772540u;
 HECmd_t HECmd_Destroy_o = nullptr;
@@ -122,6 +132,7 @@ UINT g_postRtH = 0u;
 D3DFORMAT g_postRtFmt = D3DFMT_UNKNOWN;
 std::unordered_map<std::string, CompiledPostShader> g_compiledShaders;
 std::unordered_map<std::string, CachedOverlayTex> g_overlayTextures;
+std::unordered_map<int, ID3DXFont*> g_scaledFonts;
 
 std::chrono::steady_clock::time_point g_startTime = std::chrono::steady_clock::now();
 std::chrono::steady_clock::time_point g_lastFrameTime = std::chrono::steady_clock::now();
@@ -249,6 +260,11 @@ void ReleaseAllDeviceResources() {
         if (kv.second.tex) kv.second.tex->Release();
     }
     g_overlayTextures.clear();
+
+    for (auto& kv : g_scaledFonts) {
+        if (kv.second) kv.second->Release();
+    }
+    g_scaledFonts.clear();
 
     // Restore original GfxImage pointers before releasing custom textures
     std::lock_guard<std::mutex> lock(g_swapMapMutex);
@@ -684,7 +700,43 @@ void RenderWorldPrimitivesAndHighlights(IDirect3DDevice9* device, const se::over
     }
 }
 
+ID3DXFont* GetOrCreateScaledFont(IDirect3DDevice9* device, float vpH, float fontScale) {
+    if (!device) return g_font;
+    const float clampedScale = (std::max)(0.25f, (std::min)(8.0f, fontScale));
+    const float rawPx = 20.0f * (vpH / 1080.0f) * clampedScale;
+    int px = static_cast<int>(std::lround(rawPx));
+    px = (std::max)(10, (std::min)(128, px));
+    if (px == 20 && g_font) return g_font;
+    // Quantize to 2px buckets to keep cache compact while preserving smooth scaling
+    if (px > 12) px = (px + 1) & ~1;
+    auto it = g_scaledFonts.find(px);
+    if (it != g_scaledFonts.end()) return it->second ? it->second : g_font;
+    if (g_scaledFonts.size() >= 48u) return g_font;
+    ID3DXFont* created = nullptr;
+    const UINT weight = (px >= 28) ? FW_BOLD : FW_SEMIBOLD;
+    if (SUCCEEDED(D3DXCreateFontA(device, px, 0, weight, 1, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
+                                  "Arial", &created)) && created) {
+        g_scaledFonts.emplace(px, created);
+        return created;
+    }
+    return g_font;
+}
+
+bool IsActiveGameplayForOverlays() {
+    const int connState = *reinterpret_cast<const int*>(kClientConnStateAddr);
+    if (connState != 10) return false; // Require CA_ACTIVE
+    const std::uint32_t keyCatchers = *reinterpret_cast<const std::uint32_t*>(kClientKeyCatchersAddr);
+    if ((keyCatchers & kKeyCatchUiMask) != 0u) return false; // Hide during pause/menu UI
+    dvar_s* clPaused = Dvar_FindVar("cl_paused");
+    if (clPaused && clPaused->current.integer != 0) return false;
+    return true;
+}
+
 void RenderOverlaysAndUnlimitedHud(IDirect3DDevice9* device, float vpW, float vpH) {
+    if (!IsActiveGameplayForOverlays()) {
+        return;
+    }
     const auto items = se::overlay::SnapshotOverlaysSorted();
     for (const auto& item : items) {
         const float px = (item.x <= 1.0f && item.x >= 0.0f && item.w <= 1.0f && item.h <= 1.0f &&
@@ -709,24 +761,28 @@ void RenderOverlaysAndUnlimitedHud(IDirect3DDevice9* device, float vpW, float vp
                 DrawQuad2D(device, px, py, pw, ph, FloatRgbaToD3D(item.color), tex);
             }
         } else if (item.kind == se::overlay::OverlayKind::Text && g_font) {
+            ID3DXFont* drawFont = GetOrCreateScaledFont(device, vpH, item.font_scale);
             const float tx = (item.x >= 0.0f && item.x <= 1.0f) ? (item.x * vpW) : item.x;
             const float ty = (item.y >= 0.0f && item.y <= 1.0f) ? (item.y * vpH) : item.y;
+            const LONG boxH = static_cast<LONG>((std::max)(64.0f, 32.0f * (vpH / 1080.0f) * item.font_scale + 32.0f));
             DWORD fmt = DT_NOCLIP;
             RECT rc{};
             if (item.align == se::overlay::TextAlign::Center) {
                 fmt |= DT_CENTER;
                 rc = {static_cast<LONG>(tx - 400.0f), static_cast<LONG>(ty),
-                      static_cast<LONG>(tx + 400.0f), static_cast<LONG>(ty + 64.0f)};
+                      static_cast<LONG>(tx + 400.0f), static_cast<LONG>(ty + boxH)};
             } else if (item.align == se::overlay::TextAlign::Right) {
                 fmt |= DT_RIGHT;
                 rc = {static_cast<LONG>(tx - 800.0f), static_cast<LONG>(ty),
-                      static_cast<LONG>(tx), static_cast<LONG>(ty + 64.0f)};
+                      static_cast<LONG>(tx), static_cast<LONG>(ty + boxH)};
             } else {
                 fmt |= DT_LEFT;
                 rc = {static_cast<LONG>(tx), static_cast<LONG>(ty),
-                      static_cast<LONG>(tx + 800.0f), static_cast<LONG>(ty + 64.0f)};
+                      static_cast<LONG>(tx + 800.0f), static_cast<LONG>(ty + boxH)};
             }
-            g_font->DrawTextA(nullptr, item.text.c_str(), -1, &rc, fmt, FloatRgbaToD3D(item.color));
+            if (drawFont) {
+                drawFont->DrawTextA(nullptr, item.text.c_str(), -1, &rc, fmt, FloatRgbaToD3D(item.color));
+            }
         }
     }
 
@@ -951,6 +1007,21 @@ int __cdecl hk_CG_OwnerDraw(
     }
     return CG_OwnerDraw_o(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13,
                           a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26);
+}
+
+int __cdecl hk_CG_OwnerDrawGraphic(
+    uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+    uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8,
+    uint32_t a9, uint32_t a10, uint32_t a11, uint32_t a12,
+    uint32_t a13, uint32_t a14, uint32_t a15, uint32_t a16,
+    uint32_t a17) {
+    const std::uint32_t mask = se::overlay::GetHiddenHudMask();
+    if (mask != se::overlay::kHudNone &&
+        se::overlay::IsOwnerDrawHiddenByMask(static_cast<int>(a14), mask)) {
+        return 0;
+    }
+    return CG_OwnerDrawGraphic_o(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13,
+                                 a14, a15, a16, a17);
 }
 
 int __cdecl hk_CG_DrawCrosshair(int localClientNum) {
@@ -1664,6 +1735,10 @@ void SE_InstallRenderHooks() {
         0xA1, 0x14, 0x67, 0xFF, 0x02, 0x83, 0xEC, 0x18,
         0x80, 0x78, 0x18, 0x00, 0x0F, 0x84, 0xB3, 0x08
     };
+    static constexpr std::uint8_t kExpCgOwnerDrawGraphic[16] = {
+        0xA1, 0x14, 0x67, 0xFF, 0x02, 0x83, 0xEC, 0x18,
+        0x80, 0x78, 0x18, 0x00, 0x0F, 0x84, 0xA5, 0x08
+    };
     static constexpr std::uint8_t kExpCgDrawCrosshair[16] = {
         0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x55, 0x8B,
         0x2D, 0x54, 0x53, 0xFF, 0x02, 0x56, 0x8D, 0xB5
@@ -1694,6 +1769,9 @@ void SE_InstallRenderHooks() {
     const bool ok2 = guard.VerifyAndDetour("CG_OwnerDraw", 0x004CBF70u,
         kExpCgOwnerDraw, sizeof(kExpCgOwnerDraw),
         reinterpret_cast<void*>(&hk_CG_OwnerDraw), reinterpret_cast<void**>(&CG_OwnerDraw_o));
+    const bool ok2b = guard.VerifyAndDetour("CG_OwnerDrawGraphic", 0x005ACCB0u,
+        kExpCgOwnerDrawGraphic, sizeof(kExpCgOwnerDrawGraphic),
+        reinterpret_cast<void*>(&hk_CG_OwnerDrawGraphic), reinterpret_cast<void**>(&CG_OwnerDrawGraphic_o));
     const bool ok3 = guard.VerifyAndDetour("CG_DrawCrosshair", 0x004100F0u,
         kExpCgDrawCrosshair, sizeof(kExpCgDrawCrosshair),
         reinterpret_cast<void*>(&hk_CG_DrawCrosshair), reinterpret_cast<void**>(&CG_DrawCrosshair_o));
@@ -1714,8 +1792,8 @@ void SE_InstallRenderHooks() {
         reinterpret_cast<void*>(&hk_R_ResetDevice), reinterpret_cast<void**>(&R_ResetDevice_o));
 
     se::log::Info("render",
-        "render hooks installed img_rel=%d ownerdraw=%d crosshair=%d health=%d he_destroy=%d he_reset=%d he_settext=%d r_reset=%d",
-        ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0, ok5 ? 1 : 0, ok6 ? 1 : 0, ok7 ? 1 : 0, ok8 ? 1 : 0);
+        "render hooks installed img_rel=%d ownerdraw=%d ownerdraw_gfx=%d crosshair=%d health=%d he_destroy=%d he_reset=%d he_settext=%d r_reset=%d",
+        ok1 ? 1 : 0, ok2 ? 1 : 0, ok2b ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0, ok5 ? 1 : 0, ok6 ? 1 : 0, ok7 ? 1 : 0, ok8 ? 1 : 0);
 }
 
 void SE_RegisterRenderBuiltins() {
