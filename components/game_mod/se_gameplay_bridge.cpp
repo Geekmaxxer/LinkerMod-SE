@@ -962,7 +962,7 @@ int __cdecl hk_CG_AddPlayerWeapon(int localClientNum, float* gunOrientation,
                     unsigned char boneIdx = 0xFEu;
                     if (kDObjGetBoneIndex(vmDobj, static_cast<unsigned short>(sl), &boneIdx, -1) != 0 &&
                         boneIdx < 160u) {
-                        partBits[boneIdx >> 5] |= (1u << (boneIdx & 31u));
+                        partBits[boneIdx >> 5] |= (0x80000000u >> (boneIdx & 31u));
                     }
                     se::vm::SL_RemoveRefToString(SCRIPTINSTANCE_SERVER, sl);
                 }
