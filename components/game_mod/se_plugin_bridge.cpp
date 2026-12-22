@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -516,6 +517,89 @@ int LMSE_CALL Api_SetStockHudHidden(const char* component, int hidden) {
     return (component && se::overlay::SetStockHudHidden(component, hidden != 0)) ? 1 : 0;
 }
 
+int LMSE_CALL Api_GetEntityOrigin(int entNum, float outOrigin[3]) {
+    if (entNum < 0 || entNum >= 1024 || !outOrigin) return 0;
+    const std::int32_t connState = *reinterpret_cast<const std::int32_t*>(0x02910164u);
+    if (connState != 10) return 0;
+
+    // 1. Prefer client-interpolated centity_s::pose.origin (updated every render frame)
+    const auto* cgEnts = *reinterpret_cast<const std::uint8_t* const*>(0x02FF6684u);
+    if (cgEnts) {
+        const std::uint8_t* cent = cgEnts + static_cast<std::size_t>(entNum) * 0x31Cu;
+        if ((cent[0x310u] & 2u) != 0u) {
+            const auto* org = reinterpret_cast<const float*>(cent + 0x24u);
+            if (std::isfinite(org[0]) && std::isfinite(org[1]) && std::isfinite(org[2])) {
+                outOrigin[0] = org[0];
+                outOrigin[1] = org[1];
+                outOrigin[2] = org[2];
+                return 1;
+            }
+        }
+    }
+
+    // 2. Fallback to server g_entities[entNum].r.currentOrigin when entity is in use
+    const auto* gent = reinterpret_cast<const std::uint8_t*>(0x01A796F8u) + static_cast<std::size_t>(entNum) * 0x34Cu;
+    if (gent[0xDDu] != 0u) {
+        const auto* org = reinterpret_cast<const float*>(gent + 0x11Cu);
+        if (std::isfinite(org[0]) && std::isfinite(org[1]) && std::isfinite(org[2])) {
+            outOrigin[0] = org[0];
+            outOrigin[1] = org[1];
+            outOrigin[2] = org[2];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int LMSE_CALL Api_GetLocalPlayerViewState(float outViewOrg[3], float outViewFwd[3], int* outIsMeleeing) {
+    const std::int32_t connState = *reinterpret_cast<const std::int32_t*>(0x02910164u);
+    if (connState != 10) return 0;
+
+    const auto* cg = *reinterpret_cast<const std::uint8_t* const*>(0x02FF5354u);
+    if (!cg) return 0;
+
+    const std::uint8_t* refdef = cg + 0x8C100u;
+    const auto* rdOrg = reinterpret_cast<const float*>(refdef + 0x20u);
+    const auto* rdFwd = reinterpret_cast<const float*>(refdef + 0x34u);
+
+    float viewOrg[3] = {rdOrg[0], rdOrg[1], rdOrg[2]};
+    float viewFwd[3] = {rdFwd[0], rdFwd[1], rdFwd[2]};
+    const float fwdLenSq = viewFwd[0] * viewFwd[0] + viewFwd[1] * viewFwd[1] + viewFwd[2] * viewFwd[2];
+    if (!std::isfinite(viewOrg[0]) || !std::isfinite(viewOrg[1]) || !std::isfinite(viewOrg[2]) ||
+        !std::isfinite(fwdLenSq) || fwdLenSq < 1e-4f) {
+        const auto cam = se::overlay::GetCamera();
+        if (!cam.valid) return 0;
+        viewOrg[0] = cam.vieworg[0];
+        viewOrg[1] = cam.vieworg[1];
+        viewOrg[2] = cam.vieworg[2];
+        viewFwd[0] = cam.viewaxis[0][0];
+        viewFwd[1] = cam.viewaxis[0][1];
+        viewFwd[2] = cam.viewaxis[0][2];
+    }
+
+    const std::int32_t ws = *reinterpret_cast<const std::int32_t*>(cg + 0x8A4BCu);
+    const std::int32_t wsLeft = *reinterpret_cast<const std::int32_t*>(cg + 0x8A4C0u);
+    const auto isMeleeState = [](std::int32_t s) -> bool {
+        return s == 0x12 || s == 0x13 || s == 0x14; // WEAPON_MELEE_INIT / FIRE / END
+    };
+    const int isMeleeing = (isMeleeState(ws) || isMeleeState(wsLeft)) ? 1 : 0;
+
+    if (outViewOrg) {
+        outViewOrg[0] = viewOrg[0];
+        outViewOrg[1] = viewOrg[1];
+        outViewOrg[2] = viewOrg[2];
+    }
+    if (outViewFwd) {
+        outViewFwd[0] = viewFwd[0];
+        outViewFwd[1] = viewFwd[1];
+        outViewFwd[2] = viewFwd[2];
+    }
+    if (outIsMeleeing) {
+        *outIsMeleeing = isMeleeing;
+    }
+    return 1;
+}
+
 const LmseRenderApi g_renderApi = {
     sizeof(LmseRenderApi),
     &Api_RegisterDrawCb,
@@ -533,6 +617,8 @@ const LmseRenderApi g_renderApi = {
     &Api_SetEntityHighlight,
     &Api_ClearEntityHighlight,
     &Api_SetStockHudHidden,
+    &Api_GetEntityOrigin,
+    &Api_GetLocalPlayerViewState,
 };
 
 // =========================================================================

@@ -6,6 +6,7 @@ All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https:/
 
 ### Added
 - **Plugin Render Context Fields (`LmseRenderDrawInfo`):** Appended backwards-compatible `connState`, `isPaused`, and `keyCatchers` fields (guarded by `structSize`) so native D3D9 render plugins can gate overlays cleanly across menu, loading, and pause transitions.
+- **Per-Frame Entity & View State Queries (`LmseRenderApi`):** Appended backwards-compatible `GetEntityOrigin` (preferring client-interpolated `centity_s` `pose.origin` with `g_entities` fallback) and `GetLocalPlayerViewState` (live camera origin, forward vector, and melee `weaponstate` check) so native render plugins can track world-space entities and local player state at full render framerate.
 
 ### Fixed
 - **Graphical `CG_OwnerDraw` HUD Suppression:** Hooked retail graphical `CG_OwnerDraw` (`0x005ACCB0`) alongside `CG_OwnerDrawText` (`0x004CBF70`) and mapped graphical scorebar (`288`, `354`), action-slot (`290..297`), and compass (`150..159`, `170`, `180..188`) ownerDraw IDs so `SE_SetStockHudHidden` suppresses graphical widgets completely.

@@ -12,7 +12,7 @@ All 9 headers compile cleanly under both C11 (`-std=c11 -Wall -Wextra -Werror`) 
 | `lmse_plugin.h` | `LmsePluginInfo`, `LMSE_PluginQuery`, `LMSE_PluginLoad`, `LMSE_PluginUnload`, flags, `LMSE_CALL` / `LMSE_EXPORT` |
 | `lmse_script.h` | Register GSC/CSC builtins & methods, typed arg getters/return setters, `ExecThread` |
 | `lmse_events.h` | Lifecycle & gameplay hooks: `OnMapLoad`, `OnMapShutdown`, `OnPreMapRestart`, `OnServerFrame`, `OnClientFrame`, `OnPmovePre`/`Post`, `OnCalcView`, `OnCalcViewmodel`, `OnBulletFire`, `OnNetMessage` |
-| `lmse_render.h` | D3D9 draw callback, `WorldToScreen`, 2D/3D texture swaps, HLSL shaders, 2D overlays, 3D primitives, entity highlights, stock HUD suppression, screenshots |
+| `lmse_render.h` | D3D9 draw callback, `WorldToScreen`, `GetEntityOrigin`, `GetLocalPlayerViewState`, 2D/3D texture swaps, HLSL shaders, 2D overlays, 3D primitives, entity highlights, stock HUD suppression, screenshots |
 | `lmse_audio.h` | Retail mixer mute/volume scaling + external 2D & 3D spatialized audio playback |
 | `lmse_assets.h` | XAsset lookup, pool telemetry, and pre-load pool size requests |
 | `lmse_dvar.h` | Runtime DVAR & console command registration, DVAR getters/setters |

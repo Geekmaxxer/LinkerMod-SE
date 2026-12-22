@@ -45,6 +45,10 @@ typedef struct LmseRenderApi {
     int (LMSE_CALL* ClearEntityHighlight)(int entnum);
 
     int (LMSE_CALL* SetStockHudHidden)(const char* component, int hidden);
+
+    /* Read-only per-frame client entity and local-player view queries (tail-appended; check structSize). */
+    int (LMSE_CALL* GetEntityOrigin)(int entNum, float outOrigin[3]);
+    int (LMSE_CALL* GetLocalPlayerViewState)(float outViewOrg[3], float outViewFwd[3], int* outIsMeleeing);
 } LmseRenderApi;
 
 #ifdef __cplusplus
