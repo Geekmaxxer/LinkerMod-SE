@@ -54,5 +54,6 @@ std::string UnescapeNetPayload(std::string_view encoded);
 bool NormalizeAutoloadScriptPath(std::string_view raw, int expected_inst,
                                  std::string& out_stripped_path);
 bool IsSafeAutoDiscoveredClientScript(std::string_view rel_path);
+bool ShouldAutoloadScriptForMap(std::string_view stripped_path, std::string_view mapname);
 
 } // namespace se::events

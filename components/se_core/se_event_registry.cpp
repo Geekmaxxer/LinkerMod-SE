@@ -292,4 +292,47 @@ bool IsSafeAutoDiscoveredClientScript(std::string_view rel_path) {
     return true;
 }
 
+bool ShouldAutoloadScriptForMap(std::string_view stripped_path, std::string_view mapname) {
+    if (stripped_path.empty()) return false;
+
+    std::string baseMap;
+    baseMap.reserve(mapname.size());
+    for (char ch : mapname) {
+        if (ch == '\0') break;
+        baseMap.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch == '\\' ? '/' : ch))));
+    }
+    const std::size_t slash = baseMap.find_last_of('/');
+    if (slash != std::string::npos) {
+        baseMap.erase(0, slash + 1u);
+    }
+    if (baseMap.size() > 7u && baseMap.compare(baseMap.size() - 7u, 7u, ".d3dbsp") == 0) {
+        baseMap.erase(baseMap.size() - 7u);
+    }
+
+    // Never autoload gameplay scripts into the interactive frontend menu map
+    if (baseMap == "frontend" || baseMap == "so_narrative2_frontend") {
+        return false;
+    }
+
+    std::string normScript;
+    normScript.reserve(stripped_path.size());
+    for (char ch : stripped_path) {
+        normScript.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch == '\\' ? '/' : ch))));
+    }
+    while (normScript.size() >= 2u && normScript[0] == '.' && normScript[1] == '/') {
+        normScript.erase(0, 2u);
+    }
+
+    // scripts/zm/ scripts depend on Zombies fastfile assets (e.g. maps/_zombiemode*) -> Zombies maps only
+    if (normScript.rfind("scripts/zm/", 0) == 0) {
+        const bool isZombieMap =
+            (baseMap.rfind("zombie_", 0) == 0) ||
+            (baseMap.rfind("zm_", 0) == 0) ||
+            (baseMap.rfind("nazi_zombie_", 0) == 0);
+        return isZombieMap;
+    }
+
+    return true;
+}
+
 } // namespace se::events

@@ -87,7 +87,7 @@ void CollectDirectoryScripts(const std::filesystem::path& modRoot, const char* s
     }
 }
 
-void CompileAutoloadScripts(scriptInstance_t inst) {
+void CompileAutoloadScripts(scriptInstance_t inst, const char* mapname) {
     if (inst != SCRIPTINSTANCE_SERVER && inst != SCRIPTINSTANCE_CLIENT) return;
     g_autoloadEntries[static_cast<std::size_t>(inst)].clear();
 
@@ -95,6 +95,13 @@ void CompileAutoloadScripts(scriptInstance_t inst) {
     const std::filesystem::path modRoot = ResolveActiveModDir(fsGame);
     if (modRoot.empty()) {
         return; // Pure vanilla / no active mod -> zero overhead & zero change
+    }
+
+    std::string mapStr = (mapname && *mapname) ? std::string(mapname) : std::string();
+    if (mapStr.empty()) {
+        if (const char* dm = Dvar_GetString("mapname"); dm && *dm) {
+            mapStr = dm;
+        }
     }
 
     std::set<std::string> seen;
@@ -124,8 +131,28 @@ void CompileAutoloadScripts(scriptInstance_t inst) {
         return;
     }
 
-    auto& entries = g_autoloadEntries[static_cast<std::size_t>(inst)];
+    // 3. Filter scripts by map type (skip frontend menu map; restrict scripts/zm/ to Zombies maps)
+    std::vector<std::string> filtered;
+    filtered.reserve(scriptsToLoad.size());
+    std::size_t skippedCount = 0;
     for (const auto& stripped : scriptsToLoad) {
+        if (se::events::ShouldAutoloadScriptForMap(stripped, mapStr)) {
+            filtered.push_back(stripped);
+        } else {
+            ++skippedCount;
+        }
+    }
+    if (skippedCount > 0) {
+        se::log::Info("autoload", "skipped inst=%d map=%s count=%zu",
+            static_cast<int>(inst), mapStr.empty() ? "<unknown>" : mapStr.c_str(), skippedCount);
+    }
+    if (filtered.empty()) {
+        se::log::Flush();
+        return;
+    }
+
+    auto& entries = g_autoloadEntries[static_cast<std::size_t>(inst)];
+    for (const auto& stripped : filtered) {
         const unsigned int loaded = se::vm::LoadScript(inst, stripped.c_str());
         if (!loaded) {
             se::log::Warn("autoload", "failed to compile inst=%d script=%s", static_cast<int>(inst), stripped.c_str());
@@ -158,12 +185,12 @@ void RunAutoloadPhase(scriptInstance_t inst, bool runInit) {
 
 void __cdecl hk_GScr_LoadScripts(const char* mapname, void* funcList) {
     GScr_LoadScripts_o(mapname, funcList);
-    CompileAutoloadScripts(SCRIPTINSTANCE_SERVER);
+    CompileAutoloadScripts(SCRIPTINSTANCE_SERVER, mapname);
 }
 
 void __cdecl hk_CScr_LoadScripts_Actual(const char* mapname, void* funcList) {
     CScr_LoadScripts_Actual_o(mapname, funcList);
-    CompileAutoloadScripts(SCRIPTINSTANCE_CLIENT);
+    CompileAutoloadScripts(SCRIPTINSTANCE_CLIENT, mapname);
 }
 
 void __cdecl hk_Scr_LoadLevel() {
