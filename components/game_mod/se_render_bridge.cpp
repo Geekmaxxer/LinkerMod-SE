@@ -170,6 +170,29 @@ IDirect3DPixelShader9* g_psOutlineComposite = nullptr;
 bool g_outlineShadersFailed = false;
 bool g_outlineMaskDirty = false;
 
+struct OutlineDiagCounters {
+    std::atomic<std::uint32_t> staged{0u};
+    std::atomic<std::uint32_t> postRigid{0u};
+    std::atomic<std::uint32_t> postSkin{0u};
+    std::atomic<std::uint32_t> surfHits{0u};
+    std::atomic<std::uint32_t> distFails{0u};
+    std::atomic<std::uint32_t> cwSkips{0u};
+    std::atomic<std::uint32_t> rtSkips{0u};
+    std::atomic<std::uint32_t> tgtFails{0u};
+    std::atomic<std::uint32_t> maskDraws{0u};
+    std::atomic<std::uint32_t> composites{0u};
+    std::atomic<std::uint32_t> lastZFunc{0u};
+    std::atomic<std::uint32_t> lastRtW{0u};
+    std::atomic<std::uint32_t> lastRtH{0u};
+    std::atomic<std::uint32_t> lastRtFmt{0u};
+    std::atomic<std::uint32_t> lastRtMs{0u};
+    std::atomic<std::uint32_t> lastBbW{0u};
+    std::atomic<std::uint32_t> lastBbH{0u};
+    std::atomic<std::uint32_t> lastSetRtHr{0u};
+    std::atomic<std::uint32_t> framesWithHl{0u};
+};
+OutlineDiagCounters g_outlineDiag{};
+
 static const char* kOutlineMaskHlsl =
     "float4 u_color : register(c0);\n"
     "float4 main() : COLOR0 {\n"
@@ -200,10 +223,12 @@ static const char* kOutlineCompositeHlsl =
     "    };\n"
     "    [unroll]\n"
     "    for (int i = 0; i < 12; ++i) {\n"
-    "        float4 n1 = tex2D(s0, uv + dirs[i] * t * 1.15);\n"
+    "        float4 n1 = tex2D(s0, uv + dirs[i] * t * 1.20);\n"
     "        if (n1.a > maxA) { maxA = n1.a; bestCol = n1.rgb; }\n"
-    "        float4 n2 = tex2D(s0, uv + dirs[i] * t * 2.15);\n"
+    "        float4 n2 = tex2D(s0, uv + dirs[i] * t * 2.20);\n"
     "        if (n2.a > maxA) { maxA = n2.a; bestCol = n2.rgb; }\n"
+    "        float4 n3 = tex2D(s0, uv + dirs[i] * t * 3.20);\n"
+    "        if (n3.a > maxA) { maxA = n3.a; bestCol = n3.rgb; }\n"
     "    }\n"
     "    if (maxA < 0.25) {\n"
     "        return float4(0.0, 0.0, 0.0, 0.0);\n"
@@ -853,6 +878,7 @@ void RenderSilhouetteOutlineComposite(IDirect3DDevice9* device, float vpW, float
     device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
     device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
     device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, fsVerts, sizeof(QuadVertex));
+    g_outlineDiag.composites.fetch_add(1u, std::memory_order_relaxed);
     device->SetPixelShader(nullptr);
     device->SetTexture(0, nullptr);
 }
@@ -1127,6 +1153,27 @@ void OnPrePresent(IDirect3DDevice9* device) {
         device->EndScene();
     }
 
+    if (se::overlay::HasEntityHighlights()) {
+        const std::uint32_t f = g_outlineDiag.framesWithHl.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (f == 15u) {
+            std::uint32_t activeCnt = 0u;
+            {
+                std::lock_guard<std::mutex> lock(g_outlineListMutex);
+                activeCnt = static_cast<std::uint32_t>(g_activeOutlineInsts.size());
+            }
+            se::log::Info(
+                "render",
+                "silhouette_outline active=%u surf_hits=%u mask_draws=%u composites=%u rt=%ux%u(ms=%u)",
+                activeCnt,
+                g_outlineDiag.surfHits.load(std::memory_order_relaxed),
+                g_outlineDiag.maskDraws.load(std::memory_order_relaxed),
+                g_outlineDiag.composites.load(std::memory_order_relaxed),
+                g_outlineDiag.lastRtW.load(std::memory_order_relaxed),
+                g_outlineDiag.lastRtH.load(std::memory_order_relaxed),
+                g_outlineDiag.lastRtMs.load(std::memory_order_relaxed));
+        }
+    }
+
     if (g_stateBlock) g_stateBlock->Apply();
 }
 
@@ -1284,6 +1331,7 @@ char __cdecl hk_R_AddDObjToScene(DObj* obj, void* cpose, int entnum, int renderF
                 std::lock_guard<std::mutex> lock(g_outlineListMutex);
                 if (g_stagingOutlineInsts.size() < se::overlay::kMaxEntityHighlights) {
                     g_stagingOutlineInsts.push_back(std::move(inst));
+                    g_outlineDiag.staged.fetch_add(1u, std::memory_order_relaxed);
                 }
             }
         }
@@ -1307,11 +1355,18 @@ void __cdecl hk_R_RenderScene(refdef_s* refdef, int frameTime) {
             }
         }
 
-        if (se::overlay::HasEntityHighlights() || g_hasActiveOutlineDraws.load(std::memory_order_relaxed)) {
+        const bool hasHl = se::overlay::HasEntityHighlights();
+        if (hasHl || g_hasActiveOutlineDraws.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(g_outlineListMutex);
-            g_activeOutlineInsts = std::move(g_stagingOutlineInsts);
-            g_stagingOutlineInsts.clear();
-            g_hasActiveOutlineDraws.store(!g_activeOutlineInsts.empty(), std::memory_order_release);
+            if (!hasHl) {
+                g_stagingOutlineInsts.clear();
+                g_activeOutlineInsts.clear();
+                g_hasActiveOutlineDraws.store(false, std::memory_order_release);
+            } else if (!g_stagingOutlineInsts.empty()) {
+                g_activeOutlineInsts = std::move(g_stagingOutlineInsts);
+                g_stagingOutlineInsts.clear();
+                g_hasActiveOutlineDraws.store(!g_activeOutlineInsts.empty(), std::memory_order_release);
+            }
         }
     }
     R_RenderScene_o(refdef, frameTime);
@@ -2169,17 +2224,27 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
     if (!g_hasActiveOutlineDraws.load(std::memory_order_acquire)) return;
     if (!xsurf || !context.source || !context.state) return;
 
+    if (isSkinned) g_outlineDiag.postSkin.fetch_add(1u, std::memory_order_relaxed);
+    else g_outlineDiag.postRigid.fetch_add(1u, std::memory_order_relaxed);
+
     IDirect3DDevice9* dev = context.state->prim.device;
     if (!dev) return;
 
     // 1. Match xsurf and world position against active highlighted entities
+    // Exact retail BlackOps.exe (0x0074AAA6 / 0x0074AB41) offsets on GfxCmdBufSourceState:
+    //   +0x0030 = matrices.matrix[0].m[3][0..2] (modelOrigin - eyeOffset)
+    //   +0x19F0 = eyeOffset[0..2]
+    const auto* srcBytes = reinterpret_cast<const std::uint8_t*>(context.source);
+    const auto* realEye = reinterpret_cast<const float*>(srcBytes + 0x19F0u);
+    const auto* realM3  = reinterpret_cast<const float*>(srcBytes + 0x0030u);
     float drawPos[3] = {
-        context.source->eyeOffset[0] + context.source->matrices.matrix[0].m[3][0],
-        context.source->eyeOffset[1] + context.source->matrices.matrix[0].m[3][1],
-        context.source->eyeOffset[2] + context.source->matrices.matrix[0].m[3][2]
+        realEye[0] + realM3[0],
+        realEye[1] + realM3[1],
+        realEye[2] + realM3[2]
     };
 
     bool matched = false;
+    bool sawSurfMatch = false;
     float hlColor[4]{1.0f, 1.0f, 1.0f, 1.0f};
     bool throughWalls = false;
     float bestDistSq = 1e30f;
@@ -2195,6 +2260,7 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
                 }
             }
             if (!hasSurf) continue;
+            sawSurfMatch = true;
 
             const float dx = drawPos[0] - inst.origin[0];
             const float dy = drawPos[1] - inst.origin[1];
@@ -2205,9 +2271,9 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
                 if (distSq > maxR * maxR) continue;
             } else {
                 // Skinned world-space vertices may have identity world matrix (drawPos ~= eyeOffset)
-                const bool zeroMtx = (std::fabs(context.source->matrices.matrix[0].m[3][0]) < 0.01f &&
-                                      std::fabs(context.source->matrices.matrix[0].m[3][1]) < 0.01f &&
-                                      std::fabs(context.source->matrices.matrix[0].m[3][2]) < 0.01f);
+                const bool zeroMtx = (std::fabs(realM3[0]) < 0.01f &&
+                                      std::fabs(realM3[1]) < 0.01f &&
+                                      std::fabs(realM3[2]) < 0.01f);
                 if (!zeroMtx && distSq > (maxR + 48.0f) * (maxR + 48.0f)) continue;
             }
             if (distSq < bestDistSq) {
@@ -2218,12 +2284,19 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
             }
         }
     }
-    if (!matched) return;
+    if (!matched) {
+        if (sawSurfMatch) g_outlineDiag.distFails.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    g_outlineDiag.surfHits.fetch_add(1u, std::memory_order_relaxed);
 
     // 2. Skip non-main passes (shadow maps, depth prepass, reflection probes)
     DWORD stColorWrite = 0xF;
     dev->GetRenderState(D3DRS_COLORWRITEENABLE, &stColorWrite);
-    if ((stColorWrite & 0x7u) == 0u) return;
+    if ((stColorWrite & 0x7u) == 0u) {
+        g_outlineDiag.cwSkips.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
 
     IDirect3DSurface9* origRt = nullptr;
     IDirect3DSurface9* origDs = nullptr;
@@ -2235,24 +2308,34 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
 
     D3DSURFACE_DESC rtDesc{};
     origRt->GetDesc(&rtDesc);
+    D3DSURFACE_DESC dsDesc{};
+    origDs->GetDesc(&dsDesc);
     IDirect3DSurface9* bb = nullptr;
     D3DSURFACE_DESC bbDesc{};
     bool isMainRt = false;
     if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
         bb->GetDesc(&bbDesc);
         bb->Release();
-        isMainRt = (rtDesc.Width == bbDesc.Width && rtDesc.Height == bbDesc.Height &&
+        g_outlineDiag.lastRtW.store(rtDesc.Width, std::memory_order_relaxed);
+        g_outlineDiag.lastRtH.store(rtDesc.Height, std::memory_order_relaxed);
+        g_outlineDiag.lastRtFmt.store(static_cast<std::uint32_t>(rtDesc.Format), std::memory_order_relaxed);
+        g_outlineDiag.lastRtMs.store(static_cast<std::uint32_t>(dsDesc.MultiSampleType), std::memory_order_relaxed);
+        g_outlineDiag.lastBbW.store(bbDesc.Width, std::memory_order_relaxed);
+        g_outlineDiag.lastBbH.store(bbDesc.Height, std::memory_order_relaxed);
+        isMainRt = (rtDesc.Width >= (bbDesc.Width / 2u) && rtDesc.Height >= (bbDesc.Height / 2u) &&
                     rtDesc.Format != D3DFMT_R32F && rtDesc.Format != D3DFMT_D24S8 &&
                     rtDesc.Format != D3DFMT_D24X8);
     }
     if (!isMainRt) {
+        g_outlineDiag.rtSkips.fetch_add(1u, std::memory_order_relaxed);
         origDs->Release();
         origRt->Release();
         return;
     }
 
     if (!EnsureOutlineShaders(dev) ||
-        !EnsureOutlineTargets(dev, rtDesc.Width, rtDesc.Height, rtDesc.MultiSampleType, rtDesc.MultiSampleQuality)) {
+        !EnsureOutlineTargets(dev, rtDesc.Width, rtDesc.Height, dsDesc.MultiSampleType, dsDesc.MultiSampleQuality)) {
+        g_outlineDiag.tgtFails.fetch_add(1u, std::memory_order_relaxed);
         origDs->Release();
         origRt->Release();
         return;
@@ -2288,18 +2371,28 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
     dev->GetPixelShaderConstantF(0, origC0, 1);
 
     DWORD stAlphaBlend = 0, stAlphaTest = 0, stZEnable = 0, stZWrite = 0, stZFunc = 0;
-    DWORD stScissor = 0;
+    DWORD stScissor = 0, stStencil = 0;
     dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &stAlphaBlend);
     dev->GetRenderState(D3DRS_ALPHATESTENABLE, &stAlphaTest);
     dev->GetRenderState(D3DRS_ZENABLE, &stZEnable);
     dev->GetRenderState(D3DRS_ZWRITEENABLE, &stZWrite);
     dev->GetRenderState(D3DRS_ZFUNC, &stZFunc);
     dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &stScissor);
+    dev->GetRenderState(D3DRS_STENCILENABLE, &stStencil);
+    g_outlineDiag.lastZFunc.store(static_cast<std::uint32_t>(stZFunc), std::memory_order_relaxed);
+
+    IDirect3DSurface9* origRt1 = nullptr;
+    dev->GetRenderTarget(1, &origRt1);
+    if (origRt1) {
+        dev->SetRenderTarget(1, nullptr);
+    }
 
     D3DVIEWPORT9 origVp{};
     const bool hasOrigVp = SUCCEEDED(dev->GetViewport(&origVp));
 
-    if (SUCCEEDED(dev->SetRenderTarget(0, g_outlineMaskSurf))) {
+    const HRESULT hrSetRt = dev->SetRenderTarget(0, g_outlineMaskSurf);
+    g_outlineDiag.lastSetRtHr.store(static_cast<std::uint32_t>(hrSetRt), std::memory_order_relaxed);
+    if (SUCCEEDED(hrSetRt)) {
         if (!g_outlineMaskDirty) {
             dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0x00000000u, 1.0f, 0);
             g_outlineMaskDirty = true;
@@ -2314,21 +2407,32 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
         dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
         dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xFu);
         dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
         dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
         if (throughWalls) {
             dev->SetRenderState(D3DRS_ZENABLE, FALSE);
         } else {
+            const DWORD zCmp = (stZFunc == D3DCMP_GREATER || stZFunc == D3DCMP_GREATEREQUAL)
+                ? D3DCMP_GREATEREQUAL : D3DCMP_LESSEQUAL;
             dev->SetRenderState(D3DRS_ZENABLE, TRUE);
-            dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+            dev->SetRenderState(D3DRS_ZFUNC, zCmp);
         }
 
         dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, vertCount, 0, triCount);
         se::overlay::RecordOutlineDraw();
+        g_outlineDiag.maskDraws.fetch_add(1u, std::memory_order_relaxed);
 
         dev->SetRenderTarget(0, origRt);
         if (hasOrigVp) {
             dev->SetViewport(&origVp);
         }
+    } else {
+        g_outlineDiag.tgtFails.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    if (origRt1) {
+        dev->SetRenderTarget(1, origRt1);
+        origRt1->Release();
     }
 
     dev->SetPixelShader(origPs);
@@ -2340,6 +2444,7 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
     dev->SetRenderState(D3DRS_ZFUNC, stZFunc);
     dev->SetRenderState(D3DRS_COLORWRITEENABLE, stColorWrite);
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, stScissor);
+    dev->SetRenderState(D3DRS_STENCILENABLE, stStencil);
 
     if (swappedIb) {
         dev->SetIndices(origIb);
