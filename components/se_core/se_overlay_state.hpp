@@ -16,6 +16,7 @@ namespace se::overlay {
 inline constexpr std::size_t kMaxOverlays = 512u;
 inline constexpr std::size_t kMaxWorldPrimitives = 256u;
 inline constexpr std::size_t kMaxEntityHighlights = 128u;
+inline constexpr std::size_t kMaxDynamicLights = 32u;
 inline constexpr std::size_t kMaxPostShaders = 16u;
 inline constexpr std::size_t kMaxImageSwaps = 128u;
 inline constexpr std::size_t kMaxUnlimitedHudText = 4096u;
@@ -104,6 +105,14 @@ struct EntityHighlight {
     bool through_walls = true;
 };
 
+struct DynamicLightItem {
+    float origin[3]{0.0f, 0.0f, 0.0f};
+    float rgb[3]{1.0f, 1.0f, 1.0f};
+    float radius = 128.0f;
+    float intensity = 1.0f;
+    std::uint64_t expire_ms = 0u;
+};
+
 struct PostShaderSpec {
     std::string name;
     std::string hlsl_source;
@@ -177,11 +186,20 @@ bool AddBox3D(const float center[3], const float mins[3], const float maxs[3],
 std::vector<WorldPrimitive> PruneAndSnapshotWorldPrimitives(std::uint64_t nowMs);
 void ClearWorldPrimitives();
 
-// Through-Wall Entity Highlights
+// 3D Silhouette / Through-Wall Entity Highlights
 bool SetEntityHighlight(int entNum, const float color[4], bool throughWalls);
 bool ClearEntityHighlight(int entNum);
 void ClearAllEntityHighlights();
+bool HasEntityHighlights();
+bool TryGetEntityHighlight(int entNum, EntityHighlight& outHighlight);
 std::vector<EntityHighlight> SnapshotEntityHighlights();
+
+// Native Per-Frame Dynamic World Point Lights
+bool AddDynamicLight(const float origin[3], const float rgb[3], float radius,
+                     float intensity, std::uint64_t nowMs, std::uint32_t durationMs);
+void ClearDynamicLights();
+bool HasDynamicLights();
+std::vector<DynamicLightItem> PruneAndSnapshotDynamicLights(std::uint64_t nowMs);
 
 // SetTextUnlimited bindings (keyed by game_hudelem_s index 0..1023)
 bool SetHudUnlimitedText(int elemIndex, std::string_view text);
@@ -223,10 +241,14 @@ std::string GetScreenshotStatus();
 void RecordPostShaderPass();
 void RecordOverlayPass();
 void RecordDeviceReset();
+void RecordOutlineDraw();
+void RecordDynamicLightSubmit();
 std::uint32_t GetPostShaderPassCount();
 std::uint32_t GetOverlayPassCount();
 std::uint32_t GetScreenshotsSavedCount();
 std::uint32_t GetDeviceResetCount();
+std::uint32_t GetOutlineDrawCount();
+std::uint32_t GetDynamicLightCount();
 
 // Fast-path render check & full map-shutdown reset
 bool HasAnyRenderWork();

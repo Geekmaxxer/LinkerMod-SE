@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_plugin_bridge.hpp"
+#include "se_render_bridge.hpp"
 #include "se_events.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
@@ -28,6 +29,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -600,6 +602,106 @@ int LMSE_CALL Api_GetLocalPlayerViewState(float outViewOrg[3], float outViewFwd[
     return 1;
 }
 
+using Com_GetClientDObj_t = DObj*(__cdecl*)(int handle, int localClientNum);
+using SL_FindLowercaseString_t = unsigned int(__cdecl*)(const char* str, int inst);
+using DObjGetBoneIndex_pfn_t = int(__cdecl*)(DObj* obj, unsigned short name, unsigned char* index, int modelIndex);
+
+const auto kCom_GetClientDObj = reinterpret_cast<Com_GetClientDObj_t>(0x00501850u);
+const auto kSL_FindLowercaseString = reinterpret_cast<SL_FindLowercaseString_t>(0x0055ABF0u);
+const auto kDObjGetBoneIndex = reinterpret_cast<DObjGetBoneIndex_pfn_t>(0x005F8A90u);
+
+struct DObjAnimMatRaw {
+    float quat[4];
+    float trans[3];
+    float transWeight;
+};
+
+std::mutex g_tagAtomCacheMutex;
+std::unordered_map<std::string, std::uint16_t> g_tagAtomCache;
+
+static int TryReadClientBoneOriginSeh(int entNum, std::uint16_t tagAtom, float outOrigin[3]) {
+    __try {
+        const auto* cgEnts = *reinterpret_cast<const std::uint8_t* const*>(0x02FF6684u);
+        if (!cgEnts) return 0;
+        const std::uint8_t* cent = cgEnts + static_cast<std::size_t>(entNum) * 0x31Cu;
+        if ((cent[0x310u] & 2u) == 0u) return 0;
+        const auto* entOrg = reinterpret_cast<const float*>(cent + 0x24u);
+        if (!std::isfinite(entOrg[0]) || !std::isfinite(entOrg[1]) || !std::isfinite(entOrg[2])) return 0;
+
+        DObj* dobj = kCom_GetClientDObj(entNum, 0);
+        if (!dobj || dobj->locked != 0) return 0;
+        const int numBones = static_cast<int>(static_cast<unsigned char>(dobj->numBones));
+        if (numBones <= 0 || numBones > 160) return 0;
+
+        unsigned char boneIdx = 0xFEu;
+        if (kDObjGetBoneIndex(dobj, tagAtom, &boneIdx, -1) == 0) return 0;
+        if (static_cast<int>(boneIdx) >= numBones) return 0;
+
+        const auto* mats = reinterpret_cast<const DObjAnimMatRaw*>(dobj->skel.mat);
+        if (!mats) return 0;
+
+        const float* t = mats[boneIdx].trans;
+        if (!std::isfinite(t[0]) || !std::isfinite(t[1]) || !std::isfinite(t[2])) return 0;
+
+        // Verify world-space transform is coherent with entity pose origin (reject uninitialized zero skels)
+        const float dx = t[0] - entOrg[0];
+        const float dy = t[1] - entOrg[1];
+        const float dz = t[2] - entOrg[2];
+        const float distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq <= 180.0f * 180.0f && (t[0] != 0.0f || t[1] != 0.0f || t[2] != 0.0f)) {
+            outOrigin[0] = t[0];
+            outOrigin[1] = t[1];
+            outOrigin[2] = t[2];
+            return 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return 0;
+}
+
+int LMSE_CALL Api_GetEntityTagOrigin(int entNum, const char* tagName, float outOrigin[3]) {
+    if (entNum < 0 || entNum >= 1024 || !outOrigin) return 0;
+    const std::int32_t connState = *reinterpret_cast<const std::int32_t*>(0x02910164u);
+    if (connState != 10) return 0;
+
+    if (tagName && tagName[0] != '\0') {
+        std::uint16_t tagAtom = 0u;
+        {
+            std::lock_guard<std::mutex> lock(g_tagAtomCacheMutex);
+            auto it = g_tagAtomCache.find(tagName);
+            if (it != g_tagAtomCache.end()) {
+                tagAtom = it->second;
+            }
+        }
+        if (tagAtom == 0u) {
+            const unsigned int found = kSL_FindLowercaseString(tagName, 0);
+            if (found != 0u && found <= 0xFFFFu) {
+                tagAtom = static_cast<std::uint16_t>(found);
+                std::lock_guard<std::mutex> lock(g_tagAtomCacheMutex);
+                if (g_tagAtomCache.size() < 256u) {
+                    g_tagAtomCache.emplace(tagName, tagAtom);
+                }
+            }
+        }
+        if (tagAtom != 0u && TryReadClientBoneOriginSeh(entNum, tagAtom, outOrigin) == 1) {
+            return 1;
+        }
+    }
+
+    return Api_GetEntityOrigin(entNum, outOrigin) ? 2 : 0;
+}
+
+int LMSE_CALL Api_AddDynamicLight(const float origin[3], const float rgb[3], float radius, float intensity, uint32_t durationMs) {
+    if (!origin || !rgb) return 0;
+    const std::uint32_t dur = (durationMs > 0u) ? durationMs : 100u;
+    return se::overlay::AddDynamicLight(origin, rgb, radius, intensity, NowSteadyMs(), dur) ? 1 : 0;
+}
+
+void LMSE_CALL Api_ClearDynamicLights() {
+    se::overlay::ClearDynamicLights();
+}
+
 const LmseRenderApi g_renderApi = {
     sizeof(LmseRenderApi),
     &Api_RegisterDrawCb,
@@ -619,6 +721,9 @@ const LmseRenderApi g_renderApi = {
     &Api_SetStockHudHidden,
     &Api_GetEntityOrigin,
     &Api_GetLocalPlayerViewState,
+    &Api_GetEntityTagOrigin,
+    &Api_AddDynamicLight,
+    &Api_ClearDynamicLights,
 };
 
 // =========================================================================
@@ -1188,4 +1293,9 @@ void SE_PluginDispatchD3D9DeviceReset(void* d3d9Device) {
             HandlePluginFault(e.pluginId, "OnD3D9Reset", exc);
         }
     }
+}
+
+void SE_ClearTagAtomCache() {
+    std::lock_guard<std::mutex> lock(g_tagAtomCacheMutex);
+    g_tagAtomCache.clear();
 }

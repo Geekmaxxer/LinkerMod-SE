@@ -30,6 +30,7 @@ std::mutex g_stateMutex;
 std::unordered_map<std::string, OverlayItem> g_overlays;
 std::vector<WorldPrimitive> g_worldPrims;
 std::unordered_map<int, EntityHighlight> g_entityHighlights;
+std::vector<DynamicLightItem> g_dynamicLights;
 std::unordered_map<int, std::string> g_unlimitedHudText;
 std::unordered_map<std::string, PostShaderSpec> g_postShaders;
 std::unordered_map<std::string, ImageSwapRequest> g_imageSwaps;
@@ -41,12 +42,18 @@ std::filesystem::path g_shotPath;
 std::string g_shotStatus = "idle";
 
 std::atomic<bool> g_hasRenderWork{false};
+std::atomic<bool> g_hasEntityHighlights{false};
+std::atomic<bool> g_hasDynamicLights{false};
 std::atomic<std::uint32_t> g_postShaderPasses{0u};
 std::atomic<std::uint32_t> g_overlayPasses{0u};
 std::atomic<std::uint32_t> g_screenshotsSaved{0u};
 std::atomic<std::uint32_t> g_deviceResets{0u};
+std::atomic<std::uint32_t> g_outlineDraws{0u};
+std::atomic<std::uint32_t> g_dynamicLightSubmits{0u};
 
 void RefreshHasWorkLocked() {
+    g_hasEntityHighlights.store(!g_entityHighlights.empty(), std::memory_order_release);
+    g_hasDynamicLights.store(!g_dynamicLights.empty(), std::memory_order_release);
     bool any = false;
     if (!g_worldPrims.empty() || !g_entityHighlights.empty() || !g_unlimitedHudText.empty()) {
         any = true;
@@ -544,6 +551,20 @@ void ClearAllEntityHighlights() {
     RefreshHasWorkLocked();
 }
 
+bool HasEntityHighlights() {
+    return g_hasEntityHighlights.load(std::memory_order_acquire);
+}
+
+bool TryGetEntityHighlight(int entNum, EntityHighlight& outHighlight) {
+    if (!g_hasEntityHighlights.load(std::memory_order_acquire)) return false;
+    if (entNum < 0 || entNum >= 1024) return false;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    auto it = g_entityHighlights.find(entNum);
+    if (it == g_entityHighlights.end()) return false;
+    outHighlight = it->second;
+    return true;
+}
+
 std::vector<EntityHighlight> SnapshotEntityHighlights() {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     std::vector<EntityHighlight> out;
@@ -552,6 +573,54 @@ std::vector<EntityHighlight> SnapshotEntityHighlights() {
         out.push_back(kv.second);
     }
     return out;
+}
+
+bool AddDynamicLight(const float origin[3], const float rgb[3], float radius,
+                     float intensity, std::uint64_t nowMs, std::uint32_t durationMs) {
+    if (!origin || !rgb) return false;
+    if (!std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2])) return false;
+    if (!std::isfinite(rgb[0]) || !std::isfinite(rgb[1]) || !std::isfinite(rgb[2])) return false;
+    if (!std::isfinite(radius) || radius <= 0.0f) return false;
+
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    g_dynamicLights.erase(
+        std::remove_if(g_dynamicLights.begin(), g_dynamicLights.end(),
+                       [nowMs](const DynamicLightItem& l) { return nowMs >= l.expire_ms; }),
+        g_dynamicLights.end());
+    if (g_dynamicLights.size() >= kMaxDynamicLights) {
+        g_dynamicLights.erase(g_dynamicLights.begin());
+    }
+
+    DynamicLightItem item{};
+    std::memcpy(item.origin, origin, sizeof(item.origin));
+    for (int i = 0; i < 3; ++i) item.rgb[i] = Clamp01(rgb[i]);
+    item.radius = std::max(8.0f, std::min(1024.0f, radius));
+    item.intensity = std::isfinite(intensity) ? std::max(0.05f, std::min(8.0f, intensity)) : 1.0f;
+    const std::uint32_t clampedDur = std::max<std::uint32_t>(16u, std::min<std::uint32_t>(60000u, durationMs));
+    item.expire_ms = nowMs + clampedDur;
+    g_dynamicLights.push_back(item);
+    RefreshHasWorkLocked();
+    return true;
+}
+
+void ClearDynamicLights() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    g_dynamicLights.clear();
+    RefreshHasWorkLocked();
+}
+
+bool HasDynamicLights() {
+    return g_hasDynamicLights.load(std::memory_order_acquire);
+}
+
+std::vector<DynamicLightItem> PruneAndSnapshotDynamicLights(std::uint64_t nowMs) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    g_dynamicLights.erase(
+        std::remove_if(g_dynamicLights.begin(), g_dynamicLights.end(),
+                       [nowMs](const DynamicLightItem& l) { return nowMs >= l.expire_ms; }),
+        g_dynamicLights.end());
+    RefreshHasWorkLocked();
+    return g_dynamicLights;
 }
 
 bool SetHudUnlimitedText(int elemIndex, std::string_view text) {
@@ -812,6 +881,14 @@ void RecordDeviceReset() {
     g_deviceResets.fetch_add(1u, std::memory_order_relaxed);
 }
 
+void RecordOutlineDraw() {
+    g_outlineDraws.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void RecordDynamicLightSubmit() {
+    g_dynamicLightSubmits.fetch_add(1u, std::memory_order_relaxed);
+}
+
 std::uint32_t GetPostShaderPassCount() {
     return g_postShaderPasses.load(std::memory_order_relaxed);
 }
@@ -828,6 +905,14 @@ std::uint32_t GetDeviceResetCount() {
     return g_deviceResets.load(std::memory_order_relaxed);
 }
 
+std::uint32_t GetOutlineDrawCount() {
+    return g_outlineDraws.load(std::memory_order_relaxed);
+}
+
+std::uint32_t GetDynamicLightCount() {
+    return g_dynamicLightSubmits.load(std::memory_order_relaxed);
+}
+
 bool HasAnyRenderWork() {
     return g_hasRenderWork.load(std::memory_order_acquire);
 }
@@ -839,12 +924,15 @@ void ResetForMapShutdown() {
         g_overlays.clear();
         g_worldPrims.clear();
         g_entityHighlights.clear();
+        g_dynamicLights.clear();
         g_unlimitedHudText.clear();
         g_postShaders.clear();
         for (auto& kv : g_imageSwaps) {
             kv.second.unload_requested = true;
             kv.second.dirty = true;
         }
+        g_hasEntityHighlights.store(false, std::memory_order_release);
+        g_hasDynamicLights.store(false, std::memory_order_release);
         g_hasRenderWork.store(false, std::memory_order_release);
     }
     {
@@ -855,6 +943,8 @@ void ResetForMapShutdown() {
         g_shotStatus = "idle";
     }
     g_deviceResets.store(0u, std::memory_order_relaxed);
+    g_outlineDraws.store(0u, std::memory_order_relaxed);
+    g_dynamicLightSubmits.store(0u, std::memory_order_relaxed);
 }
 
 } // namespace se::overlay

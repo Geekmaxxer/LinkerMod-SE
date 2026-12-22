@@ -1,5 +1,6 @@
 #pragma once
 #include "stdafx.h"
+#include "se_render_bridge.hpp"
 
 void* R_DrawXModelSkinnedCached_o = nullptr;
 void* R_DrawXModelSkinnedUncached_o = nullptr;
@@ -51,6 +52,15 @@ void __cdecl R_DrawXModelSkinnedCached(GfxCmdBufContext context, struct GfxModel
 		add esp, 8
 	}
 
+	if (SE_HasActiveOutlineDraws() && modelSurf)
+	{
+		const XSurface* surf = *reinterpret_cast<XSurface* const*>(reinterpret_cast<const unsigned char*>(modelSurf) + 4);
+		if (surf)
+		{
+			SE_OnPostDrawXModelSurf(context, surf, true, false);
+		}
+	}
+
 	if (r_showTess->current.enabled)
 	{
 		GfxMatrix* mtx = R_GetActiveWorldMatrix(context.source);
@@ -87,6 +97,11 @@ void __cdecl R_DrawXModelSkinnedUncached(GfxCmdBufContext context, XSurface *xsu
 		mov eax, xsurf
 		call R_DrawXModelSkinnedUncached_o
 		add esp, 12
+	}
+
+	if (SE_HasActiveOutlineDraws() && xsurf)
+	{
+		SE_OnPostDrawXModelSurf(context, xsurf, true, true);
 	}
 
 	if (r_showTess->current.enabled)
@@ -132,6 +147,11 @@ void __cdecl R_DrawXModelRigidModelSurf(GfxCmdBufContext context, XSurface *xsur
 {
 	DBG_ASSERT(R_DrawXModelRigidModelSurf_o);
 	R_DrawXModelRigidModelSurf_o(xsurf, context);
+
+	if (SE_HasActiveOutlineDraws() && xsurf)
+	{
+		SE_OnPostDrawXModelSurf(context, xsurf, false, false);
+	}
 
 	if (r_showTess->current.enabled)
 	if (r_showTess && r_showTess->current.enabled)

@@ -198,9 +198,11 @@ All runtime media reads (`SE_LoadImage`, `SE_LoadPostShader`, `SE_OverlayImage`)
 - `SE_WorldDrawBeam(startPos, endPos, width, rgbVec, alpha, durationMs)` -> bool
 - `SE_WorldDrawBillboard(pos, w, h, rgbVec, alpha, durationMs, [label])` -> bool
 - `SE_WorldDrawBox3D(pos, mins, maxs, rgbVec, alpha, durationMs)` -> bool
-- `SE_SetEntityHighlight(ent, rgbVec, alpha, throughWalls)` / `ent SetEntityHighlight(rgbVec, alpha, throughWalls)` -> bool
+- `SE_SetEntityHighlight(ent, rgbVec, alpha, throughWalls)` / `ent SetEntityHighlight(rgbVec, alpha, throughWalls)` -> bool (renders a GPU 3D silhouette rim outline matching the entity's exact XModel geometry; depth-tested when `throughWalls == 0`, visible through walls when `throughWalls == 1`)
 - `SE_ClearEntityHighlight(ent)` / `ent ClearEntityHighlight()` -> bool
 - `SE_ClearAllEntityHighlights()` -> bool
+- `SE_AddDynamicLight(origin, rgbVec, radius, [intensity, durationMs])` -> bool (submits a native per-frame dynamic omni point light into the 3D scene)
+- `SE_ClearDynamicLights()` -> bool
 - `SE_SetStockHudHidden(component, hiddenBool)` -> bool (`"ammo"`, `"crosshair"`, `"hitmarker"`, `"compass"`, `"stance"`, `"health"`, `"round"`, `"score"`, `"all"`)
 - `SE_IsStockHudHidden(component)` -> bool
 - `SE_ResetStockHud()` -> bool

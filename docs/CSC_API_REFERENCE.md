@@ -67,7 +67,7 @@ on_srv_msg(channel, payload)
 - **HLSL Shaders:** `SE_LoadPostShader`, `SE_UnloadPostShader`, `SE_SetShaderParam`, `SE_SetShaderEnabled`, `SE_GetPostShaderError`
 - **Screenshots & Stats:** `SE_CaptureScreenshot`, `SE_GetScreenshotStatus`, `SE_GetRenderStats`
 - **Retained 2D Overlays:** `SE_OverlayRect`, `SE_OverlayBar`, `SE_OverlayText`, `SE_OverlayImage`, `SE_OverlaySetVisible`, `SE_OverlayRemove`, `SE_OverlayClear`
-- **3D Projection, Primitives & Highlights:** `SE_WorldToScreen`, `SE_WorldDrawBeam`, `SE_WorldDrawBillboard`, `SE_WorldDrawBox3D`, `SE_SetEntityHighlight`, `SE_ClearEntityHighlight`, `SE_ClearAllEntityHighlights`
+- **3D Projection, Primitives, Highlights & Dynamic Lights:** `SE_WorldToScreen`, `SE_WorldDrawBeam`, `SE_WorldDrawBillboard`, `SE_WorldDrawBox3D`, `SE_SetEntityHighlight`, `SE_ClearEntityHighlight`, `SE_ClearAllEntityHighlights`, `SE_AddDynamicLight`, `SE_ClearDynamicLights`
 - **Stock HUD & Debug Draw:** `SE_SetStockHudHidden`, `SE_IsStockHudHidden`, `SE_ResetStockHud`, `SE_DebugLine`, `SE_DebugBox`, `SE_DebugSphere`, `SE_DebugPrint3D`, `Sphere`
 
 ### Custom Input, Audio, Camera & Viewmodel Rig

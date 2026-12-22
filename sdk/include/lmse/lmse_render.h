@@ -49,6 +49,15 @@ typedef struct LmseRenderApi {
     /* Read-only per-frame client entity and local-player view queries (tail-appended; check structSize). */
     int (LMSE_CALL* GetEntityOrigin)(int entNum, float outOrigin[3]);
     int (LMSE_CALL* GetLocalPlayerViewState)(float outViewOrg[3], float outViewFwd[3], int* outIsMeleeing);
+
+    /* Client bone/tag world-position query and per-frame native dynamic omni point lights (tail-appended; check structSize).
+     * GetEntityTagOrigin returns:
+     *   1 if the exact animated bone/tag world position was resolved,
+     *   2 if the DObj/tag was unavailable and it fell back cleanly to GetEntityOrigin,
+     *   0 on invalid entity / inactive game state. */
+    int  (LMSE_CALL* GetEntityTagOrigin)(int entNum, const char* tagName, float outOrigin[3]);
+    int  (LMSE_CALL* AddDynamicLight)(const float origin[3], const float rgb[3], float radius, float intensity, uint32_t durationMs);
+    void (LMSE_CALL* ClearDynamicLights)(void);
 } LmseRenderApi;
 
 #ifdef __cplusplus

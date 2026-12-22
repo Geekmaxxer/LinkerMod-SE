@@ -41,6 +41,12 @@ using CG_DrawCrosshair_t = int(__cdecl*)(int localClientNum);
 using HECmd_t = void(__cdecl*)(unsigned int entref);
 using CL_AddDebugBox_t = void(__cdecl*)(const float* origin, const float* mins, const float* maxs, const float* color, int depthTest, int duration);
 using CL_AddDebugString_t = void(__cdecl*)(const float* origin, const float* color, float scale, const char* text, int duration);
+using R_AddOmniLightToScene_t = void(__cdecl*)(float* origin, int defUnused, float radius, float r, float g, float b);
+using R_RenderScene_fn_t = void(__cdecl*)(refdef_s* refdef, int frameTime);
+using R_AddDObjToScene_fn_t = char(__cdecl*)(DObj* obj, void* cpose, int entnum, int renderFxFlags,
+                                             float* lightingOrigin, float a6, float a7, float a8,
+                                             float radius, char a10, int customMat, void* a12,
+                                             int a13, float a14, float a15);
 
 using CG_OwnerDraw_t = int(__cdecl*)(
     uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
@@ -61,6 +67,7 @@ using CG_OwnerDrawGraphic_t = int(__cdecl*)(
 const auto kDB_FindXAssetHeader = reinterpret_cast<DB_FindXAssetHeader_t>(0x00699370u);
 const auto kCL_AddDebugBox = reinterpret_cast<CL_AddDebugBox_t>(0x004384E0u);
 const auto kCL_AddDebugString = reinterpret_cast<CL_AddDebugString_t>(0x004AE490u);
+const auto kR_AddOmniLightToScene = reinterpret_cast<R_AddOmniLightToScene_t>(0x006C02A0u);
 
 constexpr std::uintptr_t kClientKeyCatchersAddr = 0x02910160u;
 constexpr std::uintptr_t kClientConnStateAddr = 0x02910164u;
@@ -80,6 +87,8 @@ const std::uintptr_t kCG_DrawHealthAddr = 0x00772540u;
 HECmd_t HECmd_Destroy_o = nullptr;
 HECmd_t HECmd_Reset_o = nullptr;
 HECmd_t HECmd_SetText_o = nullptr;
+R_RenderScene_fn_t R_RenderScene_o = nullptr;
+R_AddDObjToScene_fn_t R_AddDObjToScene_o = nullptr;
 
 bool g_renderHooksInstalled = false;
 dvar_s* g_seDevOverlayDvar = nullptr;
@@ -134,6 +143,74 @@ std::unordered_map<std::string, CompiledPostShader> g_compiledShaders;
 std::unordered_map<std::string, CachedOverlayTex> g_overlayTextures;
 std::unordered_map<int, ID3DXFont*> g_scaledFonts;
 
+// GPU 3D Silhouette Entity Outline Resources & Per-Frame Instance Tracking
+struct HighlightInstance {
+    int ent_num = -1;
+    float origin[3]{0.0f, 0.0f, 0.0f};
+    float radius = 32.0f;
+    float color[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    bool through_walls = false;
+    std::vector<const XSurface*> surfs;
+};
+
+std::mutex g_outlineListMutex;
+std::vector<HighlightInstance> g_stagingOutlineInsts;
+std::vector<HighlightInstance> g_activeOutlineInsts;
+std::atomic<bool> g_hasActiveOutlineDraws{false};
+
+IDirect3DSurface9* g_outlineMaskSurf = nullptr;
+IDirect3DTexture9* g_outlineMaskTex = nullptr;
+IDirect3DSurface9* g_outlineMaskTexSurf = nullptr;
+UINT g_outlineMaskW = 0u;
+UINT g_outlineMaskH = 0u;
+D3DMULTISAMPLE_TYPE g_outlineMaskMsType = D3DMULTISAMPLE_NONE;
+DWORD g_outlineMaskMsQual = 0u;
+IDirect3DPixelShader9* g_psOutlineMask = nullptr;
+IDirect3DPixelShader9* g_psOutlineComposite = nullptr;
+bool g_outlineShadersFailed = false;
+bool g_outlineMaskDirty = false;
+
+static const char* kOutlineMaskHlsl =
+    "float4 u_color : register(c0);\n"
+    "float4 main() : COLOR0 {\n"
+    "    return u_color;\n"
+    "}\n";
+
+static const char* kOutlineCompositeHlsl =
+    "sampler2D s0 : register(s0);\n"
+    "float4 u_texel : register(c0);\n"
+    "float4 main(float2 uv : TEXCOORD0) : COLOR0 {\n"
+    "    float4 c = tex2D(s0, uv);\n"
+    "    if (c.a >= 0.25) {\n"
+    "        if (c.a < 0.75) {\n"
+    "            return float4(c.rgb, 0.14);\n"
+    "        }\n"
+    "        return float4(0.0, 0.0, 0.0, 0.0);\n"
+    "    }\n"
+    "    float2 t = u_texel.xy * u_texel.z;\n"
+    "    float maxA = 0.0;\n"
+    "    float3 bestCol = float3(0.0, 0.0, 0.0);\n"
+    "    float2 dirs[12] = {\n"
+    "        float2( 1.000,  0.000), float2(-1.000,  0.000),\n"
+    "        float2( 0.000,  1.000), float2( 0.000, -1.000),\n"
+    "        float2( 0.866,  0.500), float2(-0.866,  0.500),\n"
+    "        float2( 0.866, -0.500), float2(-0.866, -0.500),\n"
+    "        float2( 0.500,  0.866), float2(-0.500,  0.866),\n"
+    "        float2( 0.500, -0.866), float2(-0.500, -0.866)\n"
+    "    };\n"
+    "    [unroll]\n"
+    "    for (int i = 0; i < 12; ++i) {\n"
+    "        float4 n1 = tex2D(s0, uv + dirs[i] * t * 1.15);\n"
+    "        if (n1.a > maxA) { maxA = n1.a; bestCol = n1.rgb; }\n"
+    "        float4 n2 = tex2D(s0, uv + dirs[i] * t * 2.15);\n"
+    "        if (n2.a > maxA) { maxA = n2.a; bestCol = n2.rgb; }\n"
+    "    }\n"
+    "    if (maxA < 0.25) {\n"
+    "        return float4(0.0, 0.0, 0.0, 0.0);\n"
+    "    }\n"
+    "    return float4(bestCol, 1.0);\n"
+    "}\n";
+
 std::chrono::steady_clock::time_point g_startTime = std::chrono::steady_clock::now();
 std::chrono::steady_clock::time_point g_lastFrameTime = std::chrono::steady_clock::now();
 float g_smoothedFps = 60.0f;
@@ -141,7 +218,7 @@ float g_smoothedFps = 60.0f;
 std::uint64_t NowMs() {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - g_startTime).count());
+            std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 D3DCOLOR FloatRgbaToD3D(const float c[4]) {
@@ -265,6 +342,18 @@ void ReleaseAllDeviceResources() {
         if (kv.second) kv.second->Release();
     }
     g_scaledFonts.clear();
+
+    if (g_outlineMaskSurf) { g_outlineMaskSurf->Release(); g_outlineMaskSurf = nullptr; }
+    if (g_outlineMaskTexSurf) { g_outlineMaskTexSurf->Release(); g_outlineMaskTexSurf = nullptr; }
+    if (g_outlineMaskTex) { g_outlineMaskTex->Release(); g_outlineMaskTex = nullptr; }
+    if (g_psOutlineMask) { g_psOutlineMask->Release(); g_psOutlineMask = nullptr; }
+    if (g_psOutlineComposite) { g_psOutlineComposite->Release(); g_psOutlineComposite = nullptr; }
+    g_outlineMaskW = 0u;
+    g_outlineMaskH = 0u;
+    g_outlineMaskMsType = D3DMULTISAMPLE_NONE;
+    g_outlineMaskMsQual = 0u;
+    g_outlineShadersFailed = false;
+    g_outlineMaskDirty = false;
 
     // Restore original GfxImage pointers before releasing custom textures
     std::lock_guard<std::mutex> lock(g_swapMapMutex);
@@ -638,6 +727,136 @@ void DrawProjectedBox3D(const se::overlay::CameraSnapshot& cam,
     g_line->End();
 }
 
+bool EnsureOutlineShaders(IDirect3DDevice9* device) {
+    if (g_psOutlineMask && g_psOutlineComposite) return true;
+    if (g_outlineShadersFailed || !device) return false;
+
+    auto compilePs = [&](const char* src, IDirect3DPixelShader9** outPs, const char* label) -> bool {
+        ID3DXBuffer* code = nullptr;
+        ID3DXBuffer* errs = nullptr;
+        const HRESULT hr = D3DXCompileShader(
+            src, static_cast<UINT>(std::strlen(src)),
+            nullptr, nullptr, "main", "ps_3_0", 0, &code, &errs, nullptr);
+        if (FAILED(hr) || !code) {
+            std::string errMsg = "compile_failed";
+            if (errs && errs->GetBufferPointer()) {
+                errMsg.assign(static_cast<const char*>(errs->GetBufferPointer()), errs->GetBufferSize());
+            }
+            se::log::Warn("render", "GPU silhouette shader '%s' failed: %s", label, errMsg.c_str());
+            if (code) code->Release();
+            if (errs) errs->Release();
+            return false;
+        }
+        const HRESULT hrPs = device->CreatePixelShader(
+            static_cast<const DWORD*>(code->GetBufferPointer()), outPs);
+        code->Release();
+        if (errs) errs->Release();
+        return SUCCEEDED(hrPs) && (*outPs != nullptr);
+    };
+
+    if (!compilePs(kOutlineMaskHlsl, &g_psOutlineMask, "outline_mask") ||
+        !compilePs(kOutlineCompositeHlsl, &g_psOutlineComposite, "outline_composite")) {
+        if (g_psOutlineMask) { g_psOutlineMask->Release(); g_psOutlineMask = nullptr; }
+        if (g_psOutlineComposite) { g_psOutlineComposite->Release(); g_psOutlineComposite = nullptr; }
+        g_outlineShadersFailed = true;
+        return false;
+    }
+    return true;
+}
+
+bool EnsureOutlineTargets(IDirect3DDevice9* device, UINT w, UINT h,
+                          D3DMULTISAMPLE_TYPE msType, DWORD msQual) {
+    if (!device || w == 0u || h == 0u) return false;
+    if (g_outlineMaskSurf && g_outlineMaskTex && g_outlineMaskTexSurf &&
+        g_outlineMaskW == w && g_outlineMaskH == h &&
+        g_outlineMaskMsType == msType && g_outlineMaskMsQual == msQual) {
+        return true;
+    }
+
+    if (g_outlineMaskSurf) { g_outlineMaskSurf->Release(); g_outlineMaskSurf = nullptr; }
+    if (g_outlineMaskTexSurf) { g_outlineMaskTexSurf->Release(); g_outlineMaskTexSurf = nullptr; }
+    if (g_outlineMaskTex) { g_outlineMaskTex->Release(); g_outlineMaskTex = nullptr; }
+
+    HRESULT hr = device->CreateTexture(
+        w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+        &g_outlineMaskTex, nullptr);
+    if (FAILED(hr) || !g_outlineMaskTex) return false;
+
+    hr = g_outlineMaskTex->GetSurfaceLevel(0, &g_outlineMaskTexSurf);
+    if (FAILED(hr) || !g_outlineMaskTexSurf) {
+        g_outlineMaskTex->Release();
+        g_outlineMaskTex = nullptr;
+        return false;
+    }
+
+    if (msType != D3DMULTISAMPLE_NONE) {
+        hr = device->CreateRenderTarget(
+            w, h, D3DFMT_A8R8G8B8, msType, msQual, FALSE, &g_outlineMaskSurf, nullptr);
+        if (FAILED(hr) || !g_outlineMaskSurf) {
+            g_outlineMaskTexSurf->Release(); g_outlineMaskTexSurf = nullptr;
+            g_outlineMaskTex->Release(); g_outlineMaskTex = nullptr;
+            return false;
+        }
+    } else {
+        g_outlineMaskSurf = g_outlineMaskTexSurf;
+        g_outlineMaskSurf->AddRef();
+    }
+
+    g_outlineMaskW = w;
+    g_outlineMaskH = h;
+    g_outlineMaskMsType = msType;
+    g_outlineMaskMsQual = msQual;
+    return true;
+}
+
+void RenderSilhouetteOutlineComposite(IDirect3DDevice9* device, float vpW, float vpH) {
+    if (!g_outlineMaskDirty) return;
+    g_outlineMaskDirty = false;
+    if (!device || !g_outlineMaskSurf || !g_outlineMaskTex || !g_outlineMaskTexSurf) return;
+    if (!EnsureOutlineShaders(device)) return;
+
+    if (g_outlineMaskSurf != g_outlineMaskTexSurf) {
+        if (FAILED(device->StretchRect(g_outlineMaskSurf, nullptr, g_outlineMaskTexSurf, nullptr, D3DTEXF_NONE))) {
+            return;
+        }
+    }
+
+    const QuadVertex fsVerts[4] = {
+        {-0.5f,       -0.5f,       0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+        {vpW - 0.5f,  -0.5f,       0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+        {-0.5f,       vpH - 0.5f,  0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+        {vpW - 0.5f,  vpH - 0.5f,  0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+    };
+    const float scale = (std::max)(0.80f, (std::min)(2.0f, vpH / 1080.0f));
+    const float c0[4] = {
+        1.0f / static_cast<float>((std::max)(1u, g_outlineMaskW)),
+        1.0f / static_cast<float>((std::max)(1u, g_outlineMaskH)),
+        scale,
+        0.0f
+    };
+
+    device->SetVertexShader(nullptr);
+    device->SetPixelShader(g_psOutlineComposite);
+    device->SetPixelShaderConstantF(0, c0, 1);
+    device->SetFVF(kQuadFvf);
+    device->SetTexture(0, g_outlineMaskTex);
+    device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    device->SetRenderState(D3DRS_ZENABLE, FALSE);
+    device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, fsVerts, sizeof(QuadVertex));
+    device->SetPixelShader(nullptr);
+    device->SetTexture(0, nullptr);
+}
+
 void RenderWorldPrimitivesAndHighlights(IDirect3DDevice9* device, const se::overlay::CameraSnapshot& cam,
                                         std::uint64_t nowMs) {
     if (!cam.valid) return;
@@ -668,34 +887,6 @@ void RenderWorldPrimitivesAndHighlights(IDirect3DDevice9* device, const se::over
             }
         } else if (p.kind == se::overlay::WorldPrimKind::Box3D) {
             DrawProjectedBox3D(cam, p.p0, p.p1, p.p2, col, 2.0f);
-        }
-    }
-
-    const auto highlights = se::overlay::SnapshotEntityHighlights();
-    if (!highlights.empty() && *reinterpret_cast<const int*>(kClientConnStateAddr) == 10) {
-        for (const auto& h : highlights) {
-            if (h.ent_num < 0 || h.ent_num >= MAX_GENTITIES) continue;
-            const std::uint8_t* ent = reinterpret_cast<const std::uint8_t*>(&g_entities[h.ent_num]);
-            const std::uint8_t inuse = *(ent + 0xDDu);
-            if (!inuse) continue;
-
-            float origin[3]{};
-            std::memcpy(origin, ent + 0x11Cu, sizeof(origin));
-
-            if (!h.through_walls) {
-                float target[3] = {origin[0], origin[1], origin[2] + 36.0f};
-                float zero[3] = {0.0f, 0.0f, 0.0f};
-                col_context_t ctx(0x00000001); // MASK_SOLID
-                trace_t tr{};
-                CG_TraceCapsule(&tr, cam.vieworg, zero, zero, target, 0, 0x00000001, &ctx);
-                if (tr.fraction < 0.95f) {
-                    continue;
-                }
-            }
-
-            const float mins[3] = {-16.0f, -16.0f, 0.0f};
-            const float maxs[3] = {16.0f, 16.0f, 72.0f};
-            DrawProjectedBox3D(cam, origin, mins, maxs, FloatRgbaToD3D(h.color), 2.5f);
         }
     }
 }
@@ -899,7 +1090,8 @@ void OnPrePresent(IDirect3DDevice9* device) {
     const bool devOverlayOn = (g_seDevOverlayDvar && g_seDevOverlayDvar->current.enabled);
     const bool pluginDrawOn = SE_PluginHasDrawCallbacks();
     const bool pendingPostShot = se::overlay::HasPendingPostShaderScreenshot();
-    if (!se::overlay::HasAnyRenderWork() && !devOverlayOn && !pluginDrawOn && !pendingPostShot) {
+    const bool hasOutlineComposite = g_outlineMaskDirty;
+    if (!se::overlay::HasAnyRenderWork() && !devOverlayOn && !pluginDrawOn && !pendingPostShot && !hasOutlineComposite) {
         return;
     }
 
@@ -914,6 +1106,7 @@ void OnPrePresent(IDirect3DDevice9* device) {
     if (g_stateBlock) g_stateBlock->Capture();
 
     if (SUCCEEDED(device->BeginScene())) {
+        RenderSilhouetteOutlineComposite(device, vpW, vpH);
         RenderPostShaders(device, vpW, vpH, timeSec, dtSec);
         if (pendingPostShot) {
             device->EndScene();
@@ -1058,6 +1251,70 @@ void __cdecl hk_HECmd_Reset(unsigned int entref) {
         se::overlay::ClearHudUnlimitedText(static_cast<int>(entref & 0xFFFFu));
     }
     HECmd_Reset_o(entref);
+}
+
+char __cdecl hk_R_AddDObjToScene(DObj* obj, void* cpose, int entnum, int renderFxFlags,
+                                 float* lightingOrigin, float a6, float a7, float a8,
+                                 float radius, char a10, int customMat, void* a12,
+                                 int a13, float a14, float a15) {
+    if (se::overlay::HasEntityHighlights() && obj && cpose && entnum >= 0 && entnum < MAX_GENTITIES) {
+        se::overlay::EntityHighlight hl{};
+        if (se::overlay::TryGetEntityHighlight(entnum, hl)) {
+            HighlightInstance inst{};
+            inst.ent_num = entnum;
+            const auto* poseBytes = reinterpret_cast<const std::uint8_t*>(cpose);
+            std::memcpy(inst.origin, poseBytes + 0x24u, sizeof(inst.origin));
+            inst.radius = (obj->radius > 1.0f && obj->radius < 512.0f) ? obj->radius : 32.0f;
+            std::memcpy(inst.color, hl.color, sizeof(inst.color));
+            inst.through_walls = hl.through_walls;
+
+            const int numModels = static_cast<int>(static_cast<unsigned char>(obj->numModels));
+            if (obj->models && numModels > 0 && numModels <= DOBJ_MAX_SUBMODELS) {
+                for (int mi = 0; mi < numModels; ++mi) {
+                    const XModel* xm = obj->models[mi];
+                    if (!xm || !xm->surfs) continue;
+                    const int numSurfs = static_cast<int>(static_cast<unsigned char>(xm->numsurfs));
+                    if (numSurfs <= 0 || numSurfs > 128) continue;
+                    for (int si = 0; si < numSurfs; ++si) {
+                        inst.surfs.push_back(&xm->surfs[si]);
+                    }
+                }
+            }
+            if (!inst.surfs.empty()) {
+                std::lock_guard<std::mutex> lock(g_outlineListMutex);
+                if (g_stagingOutlineInsts.size() < se::overlay::kMaxEntityHighlights) {
+                    g_stagingOutlineInsts.push_back(std::move(inst));
+                }
+            }
+        }
+    }
+    return R_AddDObjToScene_o(obj, cpose, entnum, renderFxFlags, lightingOrigin,
+                              a6, a7, a8, radius, a10, customMat, a12, a13, a14, a15);
+}
+
+void __cdecl hk_R_RenderScene(refdef_s* refdef, int frameTime) {
+    const bool isMainScene = (refdef && refdef->width >= 320u && refdef->height >= 240u);
+    if (isMainScene) {
+        if (se::overlay::HasDynamicLights()) {
+            const auto lights = se::overlay::PruneAndSnapshotDynamicLights(NowMs());
+            for (const auto& l : lights) {
+                float org[3] = {l.origin[0], l.origin[1], l.origin[2]};
+                kR_AddOmniLightToScene(org, 0, l.radius,
+                                       l.rgb[0] * l.intensity,
+                                       l.rgb[1] * l.intensity,
+                                       l.rgb[2] * l.intensity);
+                se::overlay::RecordDynamicLightSubmit();
+            }
+        }
+
+        if (se::overlay::HasEntityHighlights() || g_hasActiveOutlineDraws.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lock(g_outlineListMutex);
+            g_activeOutlineInsts = std::move(g_stagingOutlineInsts);
+            g_stagingOutlineInsts.clear();
+            g_hasActiveOutlineDraws.store(!g_activeOutlineInsts.empty(), std::memory_order_release);
+        }
+    }
+    R_RenderScene_o(refdef, frameTime);
 }
 
 void __cdecl hk_HECmd_SetText(unsigned int entref) {
@@ -1284,6 +1541,8 @@ void __cdecl Builtin_SE_GetRenderStats() {
     se::vm::AddArrayKeyInt("swapped_images", static_cast<int>(se::overlay::SwappedImageCount()), Inst);
     se::vm::AddArrayKeyInt("screenshots_saved", static_cast<int>(se::overlay::GetScreenshotsSavedCount()), Inst);
     se::vm::AddArrayKeyInt("device_resets", static_cast<int>(se::overlay::GetDeviceResetCount()), Inst);
+    se::vm::AddArrayKeyInt("outline_draws", static_cast<int>(se::overlay::GetOutlineDrawCount()), Inst);
+    se::vm::AddArrayKeyInt("dynamic_lights", static_cast<int>(se::overlay::GetDynamicLightCount()), Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1584,6 +1843,32 @@ void __cdecl Builtin_SE_ClearAllEntityHighlights() {
 }
 
 template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AddDynamicLight() {
+    if (se::vm::GetNumParam(Inst) < 3 ||
+        se::vm::GetType(0, Inst) != se::vm::kVarVector ||
+        se::vm::GetType(1, Inst) != se::vm::kVarVector) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    float origin[3]{}, rgb[3]{};
+    se::vm::GetVector(0, origin, Inst);
+    se::vm::GetVector(1, rgb, Inst);
+    const float radius = ReadNumArg(Inst, 2, 128.0f);
+    const float intensity = ReadNumArg(Inst, 3, 1.0f);
+    const int durMs = ReadIntArg(Inst, 4, 150);
+    const bool ok = se::overlay::AddDynamicLight(
+        origin, rgb, radius, intensity, NowMs(),
+        static_cast<std::uint32_t>((std::max)(16, durMs)));
+    se::vm::AddInt(ok ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_ClearDynamicLights() {
+    se::overlay::ClearDynamicLights();
+    se::vm::AddInt(1, Inst);
+}
+
+template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetStockHudHidden() {
     if (se::vm::GetNumParam(Inst) < 2) {
         se::vm::AddInt(0, Inst);
@@ -1762,6 +2047,14 @@ void SE_InstallRenderHooks() {
         0x83, 0xEC, 0x74, 0xA1, 0xD8, 0x60, 0x96, 0x03,
         0x8B, 0x15, 0x80, 0xFC, 0xB1, 0x03, 0x8B, 0x0D
     };
+    static constexpr std::uint8_t kExpRRenderScene[16] = {
+        0xB8, 0xE8, 0x14, 0x00, 0x00, 0xE8, 0x26, 0xD2,
+        0x29, 0x00, 0x80, 0x3D, 0x41, 0xA6, 0x96, 0x03
+    };
+    static constexpr std::uint8_t kExpRAddDObjToScene[16] = {
+        0x8B, 0x0D, 0xB8, 0xF7, 0xB1, 0x03, 0x8B, 0x54,
+        0x24, 0x0C, 0xB8, 0xFF, 0xFF, 0x00, 0x00, 0x83
+    };
 
     const bool ok1 = guard.VerifyAndDetour("Image_Release", 0x00709E10u,
         kExpImageRelease, sizeof(kExpImageRelease),
@@ -1790,10 +2083,16 @@ void SE_InstallRenderHooks() {
     const bool ok8 = guard.VerifyAndDetour("R_ResetDevice", 0x006B86C0u,
         kExpRResetDevice, sizeof(kExpRResetDevice),
         reinterpret_cast<void*>(&hk_R_ResetDevice), reinterpret_cast<void**>(&R_ResetDevice_o));
+    const bool ok9 = guard.VerifyAndDetour("R_RenderScene", 0x006C8CD0u,
+        kExpRRenderScene, sizeof(kExpRRenderScene),
+        reinterpret_cast<void*>(&hk_R_RenderScene), reinterpret_cast<void**>(&R_RenderScene_o));
+    const bool ok10 = guard.VerifyAndDetour("R_AddDObjToScene", 0x006BFDF0u,
+        kExpRAddDObjToScene, sizeof(kExpRAddDObjToScene),
+        reinterpret_cast<void*>(&hk_R_AddDObjToScene), reinterpret_cast<void**>(&R_AddDObjToScene_o));
 
     se::log::Info("render",
-        "render hooks installed img_rel=%d ownerdraw=%d ownerdraw_gfx=%d crosshair=%d health=%d he_destroy=%d he_reset=%d he_settext=%d r_reset=%d",
-        ok1 ? 1 : 0, ok2 ? 1 : 0, ok2b ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0, ok5 ? 1 : 0, ok6 ? 1 : 0, ok7 ? 1 : 0, ok8 ? 1 : 0);
+        "render hooks installed img_rel=%d ownerdraw=%d ownerdraw_gfx=%d crosshair=%d health=%d he_destroy=%d he_reset=%d he_settext=%d r_reset=%d r_scene=%d r_dobj=%d",
+        ok1 ? 1 : 0, ok2 ? 1 : 0, ok2b ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0, ok5 ? 1 : 0, ok6 ? 1 : 0, ok7 ? 1 : 0, ok8 ? 1 : 0, ok9 ? 1 : 0, ok10 ? 1 : 0);
 }
 
 void SE_RegisterRenderBuiltins() {
@@ -1836,6 +2135,8 @@ void SE_RegisterRenderBuiltins() {
     regBoth("se_setentityhighlight",      (void*)&Builtin_SE_SetEntityHighlight<SCRIPTINSTANCE_SERVER>,      (void*)&Builtin_SE_SetEntityHighlight<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_clearentityhighlight",    (void*)&Builtin_SE_ClearEntityHighlight<SCRIPTINSTANCE_SERVER>,    (void*)&Builtin_SE_ClearEntityHighlight<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_clearallentityhighlights",(void*)&Builtin_SE_ClearAllEntityHighlights<SCRIPTINSTANCE_SERVER>,(void*)&Builtin_SE_ClearAllEntityHighlights<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_adddynamiclight",         (void*)&Builtin_SE_AddDynamicLight<SCRIPTINSTANCE_SERVER>,         (void*)&Builtin_SE_AddDynamicLight<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_cleardynamiclights",      (void*)&Builtin_SE_ClearDynamicLights<SCRIPTINSTANCE_SERVER>,      (void*)&Builtin_SE_ClearDynamicLights<SCRIPTINSTANCE_CLIENT>);
 
     regBoth("se_setstockhudhidden",       (void*)&Builtin_SE_SetStockHudHidden<SCRIPTINSTANCE_SERVER>,       (void*)&Builtin_SE_SetStockHudHidden<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_isstockhudhidden",        (void*)&Builtin_SE_IsStockHudHidden<SCRIPTINSTANCE_SERVER>,        (void*)&Builtin_SE_IsStockHudHidden<SCRIPTINSTANCE_CLIENT>);
@@ -1860,8 +2161,205 @@ void SE_RegisterRenderBuiltins() {
     se::script_reg::RegisterFeature("debug_draw");
 }
 
+bool SE_HasActiveOutlineDraws() {
+    return g_hasActiveOutlineDraws.load(std::memory_order_acquire);
+}
+
+void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bool isSkinned, bool uncached) {
+    if (!g_hasActiveOutlineDraws.load(std::memory_order_acquire)) return;
+    if (!xsurf || !context.source || !context.state) return;
+
+    IDirect3DDevice9* dev = context.state->prim.device;
+    if (!dev) return;
+
+    // 1. Match xsurf and world position against active highlighted entities
+    float drawPos[3] = {
+        context.source->eyeOffset[0] + context.source->matrices.matrix[0].m[3][0],
+        context.source->eyeOffset[1] + context.source->matrices.matrix[0].m[3][1],
+        context.source->eyeOffset[2] + context.source->matrices.matrix[0].m[3][2]
+    };
+
+    bool matched = false;
+    float hlColor[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    bool throughWalls = false;
+    float bestDistSq = 1e30f;
+
+    {
+        std::lock_guard<std::mutex> lock(g_outlineListMutex);
+        for (const auto& inst : g_activeOutlineInsts) {
+            bool hasSurf = false;
+            for (const XSurface* s : inst.surfs) {
+                if (s == xsurf) {
+                    hasSurf = true;
+                    break;
+                }
+            }
+            if (!hasSurf) continue;
+
+            const float dx = drawPos[0] - inst.origin[0];
+            const float dy = drawPos[1] - inst.origin[1];
+            const float dz = drawPos[2] - inst.origin[2];
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            const float maxR = isSkinned ? (std::max)(56.0f, inst.radius * 2.0f) : (std::max)(24.0f, inst.radius * 1.5f);
+            if (!isSkinned) {
+                if (distSq > maxR * maxR) continue;
+            } else {
+                // Skinned world-space vertices may have identity world matrix (drawPos ~= eyeOffset)
+                const bool zeroMtx = (std::fabs(context.source->matrices.matrix[0].m[3][0]) < 0.01f &&
+                                      std::fabs(context.source->matrices.matrix[0].m[3][1]) < 0.01f &&
+                                      std::fabs(context.source->matrices.matrix[0].m[3][2]) < 0.01f);
+                if (!zeroMtx && distSq > (maxR + 48.0f) * (maxR + 48.0f)) continue;
+            }
+            if (distSq < bestDistSq) {
+                bestDistSq = distSq;
+                std::memcpy(hlColor, inst.color, sizeof(hlColor));
+                throughWalls = inst.through_walls;
+                matched = true;
+            }
+        }
+    }
+    if (!matched) return;
+
+    // 2. Skip non-main passes (shadow maps, depth prepass, reflection probes)
+    DWORD stColorWrite = 0xF;
+    dev->GetRenderState(D3DRS_COLORWRITEENABLE, &stColorWrite);
+    if ((stColorWrite & 0x7u) == 0u) return;
+
+    IDirect3DSurface9* origRt = nullptr;
+    IDirect3DSurface9* origDs = nullptr;
+    if (FAILED(dev->GetRenderTarget(0, &origRt)) || !origRt) return;
+    if (FAILED(dev->GetDepthStencilSurface(&origDs)) || !origDs) {
+        origRt->Release();
+        return;
+    }
+
+    D3DSURFACE_DESC rtDesc{};
+    origRt->GetDesc(&rtDesc);
+    IDirect3DSurface9* bb = nullptr;
+    D3DSURFACE_DESC bbDesc{};
+    bool isMainRt = false;
+    if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+        bb->GetDesc(&bbDesc);
+        bb->Release();
+        isMainRt = (rtDesc.Width == bbDesc.Width && rtDesc.Height == bbDesc.Height &&
+                    rtDesc.Format != D3DFMT_R32F && rtDesc.Format != D3DFMT_D24S8 &&
+                    rtDesc.Format != D3DFMT_D24X8);
+    }
+    if (!isMainRt) {
+        origDs->Release();
+        origRt->Release();
+        return;
+    }
+
+    if (!EnsureOutlineShaders(dev) ||
+        !EnsureOutlineTargets(dev, rtDesc.Width, rtDesc.Height, rtDesc.MultiSampleType, rtDesc.MultiSampleQuality)) {
+        origDs->Release();
+        origRt->Release();
+        return;
+    }
+
+    const auto* surfBytes = reinterpret_cast<const std::uint8_t*>(xsurf);
+    const UINT vertCount = static_cast<UINT>(*reinterpret_cast<const std::uint16_t*>(surfBytes + 4u));
+    const UINT triCount = static_cast<UINT>(*reinterpret_cast<const std::uint16_t*>(surfBytes + 6u));
+    if (vertCount == 0u || triCount == 0u) {
+        origDs->Release();
+        origRt->Release();
+        return;
+    }
+
+    IDirect3DIndexBuffer9* origIb = nullptr;
+    bool swappedIb = false;
+    if (uncached) {
+        auto* staticIb = *reinterpret_cast<IDirect3DIndexBuffer9* const*>(surfBytes + 44u);
+        if (!staticIb) {
+            origDs->Release();
+            origRt->Release();
+            return;
+        }
+        dev->GetIndices(&origIb);
+        dev->SetIndices(staticIb);
+        swappedIb = true;
+    }
+
+    // Save touched D3D9 states cleanly
+    IDirect3DPixelShader9* origPs = nullptr;
+    dev->GetPixelShader(&origPs);
+    float origC0[4]{};
+    dev->GetPixelShaderConstantF(0, origC0, 1);
+
+    DWORD stAlphaBlend = 0, stAlphaTest = 0, stZEnable = 0, stZWrite = 0, stZFunc = 0;
+    DWORD stScissor = 0;
+    dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &stAlphaBlend);
+    dev->GetRenderState(D3DRS_ALPHATESTENABLE, &stAlphaTest);
+    dev->GetRenderState(D3DRS_ZENABLE, &stZEnable);
+    dev->GetRenderState(D3DRS_ZWRITEENABLE, &stZWrite);
+    dev->GetRenderState(D3DRS_ZFUNC, &stZFunc);
+    dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &stScissor);
+
+    D3DVIEWPORT9 origVp{};
+    const bool hasOrigVp = SUCCEEDED(dev->GetViewport(&origVp));
+
+    if (SUCCEEDED(dev->SetRenderTarget(0, g_outlineMaskSurf))) {
+        if (!g_outlineMaskDirty) {
+            dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0x00000000u, 1.0f, 0);
+            g_outlineMaskDirty = true;
+        }
+        const float maskCol[4] = {
+            hlColor[0], hlColor[1], hlColor[2],
+            throughWalls ? 0.50f : 1.0f
+        };
+        dev->SetPixelShader(g_psOutlineMask);
+        dev->SetPixelShaderConstantF(0, maskCol, 1);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xFu);
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        if (throughWalls) {
+            dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+        } else {
+            dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+            dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        }
+
+        dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, vertCount, 0, triCount);
+        se::overlay::RecordOutlineDraw();
+
+        dev->SetRenderTarget(0, origRt);
+        if (hasOrigVp) {
+            dev->SetViewport(&origVp);
+        }
+    }
+
+    dev->SetPixelShader(origPs);
+    dev->SetPixelShaderConstantF(0, origC0, 1);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, stAlphaBlend);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, stAlphaTest);
+    dev->SetRenderState(D3DRS_ZENABLE, stZEnable);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, stZWrite);
+    dev->SetRenderState(D3DRS_ZFUNC, stZFunc);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, stColorWrite);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, stScissor);
+
+    if (swappedIb) {
+        dev->SetIndices(origIb);
+        if (origIb) origIb->Release();
+    }
+    if (origPs) origPs->Release();
+    origDs->Release();
+    origRt->Release();
+}
+
 void SE_ShutdownRender(scriptInstance_t inst) {
     if (inst != SCRIPTINSTANCE_SERVER) return;
     se::overlay::ResetForMapShutdown();
+    {
+        std::lock_guard<std::mutex> lock(g_outlineListMutex);
+        g_stagingOutlineInsts.clear();
+        g_activeOutlineInsts.clear();
+        g_hasActiveOutlineDraws.store(false, std::memory_order_release);
+    }
+    g_outlineMaskDirty = false;
+    SE_ClearTagAtomCache();
     RefreshHealthHiddenFlag();
 }
