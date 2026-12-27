@@ -32,6 +32,17 @@
 #include <unordered_map>
 #include <vector>
 
+// Wave 7/8/9/11 cross-module API providers and render v2 bridge helpers
+const LmseDebugApi* SE_GetDebugApi();
+const LmseUiApi*    SE_GetUiApi();
+const LmseNetApi*   SE_GetNetApi();
+
+bool SE_RenderIsDepthSamplingAvailable();
+bool SE_RenderSetEntityOutline(int entNum, float r, float g, float b, float a, float width, bool throughWalls);
+void SE_RenderClearEntityOutline(int entNum);
+void SE_RenderClearAllEntityOutlines();
+bool SE_RenderLoadPostShaderOrdered(const char* id, const char* relPath, int passOrder);
+
 namespace {
 
 // =========================================================================
@@ -702,6 +713,30 @@ void LMSE_CALL Api_ClearDynamicLights() {
     se::overlay::ClearDynamicLights();
 }
 
+int LMSE_CALL Api_LoadPostShaderOrdered(const char* id, const char* relPath, int32_t passOrder) {
+    if (!id || !id[0] || !relPath || !relPath[0]) return 0;
+    return SE_RenderLoadPostShaderOrdered(id, relPath, passOrder) ? 1 : 0;
+}
+
+int LMSE_CALL Api_IsDepthSamplingAvailable() {
+    return SE_RenderIsDepthSamplingAvailable() ? 1 : 0;
+}
+
+int LMSE_CALL Api_SetEntityOutline(int entNum, const float rgb[3], float alpha, float width, int throughWalls) {
+    if (entNum < 0 || entNum >= 1024 || !rgb) return 0;
+    return SE_RenderSetEntityOutline(entNum, rgb[0], rgb[1], rgb[2], alpha, width, throughWalls != 0) ? 1 : 0;
+}
+
+int LMSE_CALL Api_ClearEntityOutline(int entNum) {
+    if (entNum < 0 || entNum >= 1024) return 0;
+    SE_RenderClearEntityOutline(entNum);
+    return 1;
+}
+
+void LMSE_CALL Api_ClearAllEntityOutlines() {
+    SE_RenderClearAllEntityOutlines();
+}
+
 const LmseRenderApi g_renderApi = {
     sizeof(LmseRenderApi),
     &Api_RegisterDrawCb,
@@ -724,6 +759,11 @@ const LmseRenderApi g_renderApi = {
     &Api_GetEntityTagOrigin,
     &Api_AddDynamicLight,
     &Api_ClearDynamicLights,
+    &Api_LoadPostShaderOrdered,
+    &Api_IsDepthSamplingAvailable,
+    &Api_SetEntityOutline,
+    &Api_ClearEntityOutline,
+    &Api_ClearAllEntityOutlines,
 };
 
 // =========================================================================
@@ -766,6 +806,37 @@ int LMSE_CALL Api_AudioPause(int h) { return (h > 0 && se::audio::Engine().Pause
 int LMSE_CALL Api_AudioResume(int h) { return (h > 0 && se::audio::Engine().Resume(static_cast<std::uint32_t>(h))) ? 1 : 0; }
 int LMSE_CALL Api_AudioIsPlaying(int h) { return (h > 0 && se::audio::Engine().IsPlaying(static_cast<std::uint32_t>(h))) ? 1 : 0; }
 
+int LMSE_CALL Api_AudioSetFilter(int handleOrMaster, const char* type, float cutoffHz, float q) {
+    if (!type || !type[0]) return 0;
+    return se::audio::Engine().SetFilter(handleOrMaster, type, cutoffHz, q) ? 1 : 0;
+}
+
+int LMSE_CALL Api_AudioClearFilter(int handleOrMaster) {
+    return se::audio::Engine().ClearFilter(handleOrMaster) ? 1 : 0;
+}
+
+int LMSE_CALL Api_AudioSetReverb(float wetMix, float roomSize, float damping) {
+    return se::audio::Engine().SetReverb(wetMix, roomSize, damping) ? 1 : 0;
+}
+
+void LMSE_CALL Api_AudioClearReverb() {
+    se::audio::Engine().ClearReverb();
+}
+
+int LMSE_CALL Api_AudioFadeVolume(int handle, float targetVol, uint32_t durationMs, int stopAtEnd) {
+    if (handle <= 0) return 0;
+    return se::audio::Engine().FadeVolume(handle, targetVol, durationMs, stopAtEnd != 0) ? 1 : 0;
+}
+
+int LMSE_CALL Api_AudioFadePitch(int handle, float targetPitch, uint32_t durationMs) {
+    if (handle <= 0) return 0;
+    return se::audio::Engine().FadePitch(handle, targetPitch, durationMs) ? 1 : 0;
+}
+
+float LMSE_CALL Api_AudioGetPeakLevel(int handleOrMaster) {
+    return se::audio::Engine().GetPeakLevel(handleOrMaster);
+}
+
 const LmseAudioApi g_audioApi = {
     sizeof(LmseAudioApi),
     &Api_SetMasterMute,
@@ -781,6 +852,13 @@ const LmseAudioApi g_audioApi = {
     &Api_AudioPause,
     &Api_AudioResume,
     &Api_AudioIsPlaying,
+    &Api_AudioSetFilter,
+    &Api_AudioClearFilter,
+    &Api_AudioSetReverb,
+    &Api_AudioClearReverb,
+    &Api_AudioFadeVolume,
+    &Api_AudioFadePitch,
+    &Api_AudioGetPeakLevel,
 };
 
 // =========================================================================
@@ -959,8 +1037,29 @@ void LMSE_CALL Api_HostLog(int level, const char* subsystem, const char* msg) {
 
 std::string g_hostGameRootStr;
 std::string g_hostModDirStr;
-LmseHostApi g_hostApi{};
+LmseHostApi g_hostApiV1{};
+LmseHostApi g_hostApiV2{};
 bool g_pluginsLoaded = false;
+
+void PopulateHostApi(LmseHostApi& dst, std::uint32_t negotiatedApiVersion) {
+    dst.structSize = sizeof(LmseHostApi);
+    dst.apiVersion = negotiatedApiVersion;
+    dst.lmseVersionPacked = LMSE_VERSION_PACKED;
+    dst.lmseVersionString = LMSE_VERSION_STRING;
+    dst.gameRoot = g_hostGameRootStr.c_str();
+    dst.activeModDir = g_hostModDirStr.c_str();
+    dst.Log = &Api_HostLog;
+    dst.script = &g_scriptApi;
+    dst.events = &g_eventApi;
+    dst.render = &g_renderApi;
+    dst.audio = &g_audioApi;
+    dst.assets = &g_assetApi;
+    dst.dvar = &g_dvarApi;
+    dst.memory = &g_memoryApi;
+    dst.debug = SE_GetDebugApi();
+    dst.ui = SE_GetUiApi();
+    dst.net = SE_GetNetApi();
+}
 
 } // namespace
 
@@ -968,11 +1067,20 @@ bool g_pluginsLoaded = false;
 // Public Bridge Entry Points
 // =========================================================================
 
+const LmseHostApi* SE_GetPluginHostApiV1() {
+    return g_pluginsLoaded ? &g_hostApiV1 : nullptr;
+}
+
+const LmseHostApi* SE_GetPluginHostApiV2() {
+    return g_pluginsLoaded ? &g_hostApiV2 : nullptr;
+}
+
 void SE_LoadPlugins() {
     if (g_pluginsLoaded) return;
     g_pluginsLoaded = true;
 
     se::script_reg::RegisterFeature("native_plugins");
+    se::script_reg::RegisterFeature("native_plugins_v2");
 
     const std::filesystem::path gameRoot = se::GetGameRoot();
     const auto& manifest = se::manifest::GetActiveManifest();
@@ -984,20 +1092,8 @@ void SE_LoadPlugins() {
     g_hostGameRootStr = gameRoot.string();
     g_hostModDirStr = activeModDir.string();
 
-    g_hostApi.structSize = sizeof(LmseHostApi);
-    g_hostApi.apiVersion = LMSE_API_VERSION;
-    g_hostApi.lmseVersionPacked = LMSE_VERSION_PACKED;
-    g_hostApi.lmseVersionString = LMSE_VERSION_STRING;
-    g_hostApi.gameRoot = g_hostGameRootStr.c_str();
-    g_hostApi.activeModDir = g_hostModDirStr.c_str();
-    g_hostApi.Log = &Api_HostLog;
-    g_hostApi.script = &g_scriptApi;
-    g_hostApi.events = &g_eventApi;
-    g_hostApi.render = &g_renderApi;
-    g_hostApi.audio = &g_audioApi;
-    g_hostApi.assets = &g_assetApi;
-    g_hostApi.dvar = &g_dvarApi;
-    g_hostApi.memory = &g_memoryApi;
+    PopulateHostApi(g_hostApiV1, 1u);
+    PopulateHostApi(g_hostApiV2, LMSE_API_VERSION);
 
     const auto candidates = se::plugins::DiscoverPluginPaths(gameRoot, activeModDir, manifest.plugins);
     if (candidates.empty()) {
@@ -1073,7 +1169,8 @@ void SE_LoadPlugins() {
         se::plugins::SetCurrentLoadingPluginId(pluginId);
         int loadRet = 0;
         exc = 0;
-        const bool okSeh = SehCallLoad(loadFn, &g_hostApi, &loadRet, &exc);
+        const LmseHostApi* hostApiForPlugin = (info.apiVersion == 1u) ? &g_hostApiV1 : &g_hostApiV2;
+        const bool okSeh = SehCallLoad(loadFn, hostApiForPlugin, &loadRet, &exc);
         se::plugins::SetCurrentLoadingPluginId(0u);
 
         if (!okSeh) {

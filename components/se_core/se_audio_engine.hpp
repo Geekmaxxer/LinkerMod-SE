@@ -1,5 +1,7 @@
 #pragma once
 
+#include "se_audio_dsp.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -7,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -14,6 +17,7 @@ namespace se::audio {
 
 inline constexpr std::uint32_t kSampleRate = 48000u;
 inline constexpr std::size_t kMaxVoices = 32u;
+inline constexpr std::size_t kMixChunkFrames = 2048u;
 
 struct DecodedPcm {
     std::uint32_t sample_rate = kSampleRate;
@@ -104,13 +108,38 @@ public:
     bool SetPitch(std::uint32_t handle, float pitch);
     bool SeekMs(std::uint32_t handle, std::uint32_t ms);
     std::uint32_t GetPositionMs(std::uint32_t handle) const;
+    double GetVoiceFramePos(std::uint32_t handle) const;
     bool IsPlaying(std::uint32_t handle) const;
     std::size_t ActiveVoiceCount() const;
+
+    // Wave 11 DSP Engine v2 API (matches LmseAudioApi v2 tail + GSC/CSC builtins)
+    bool SetFilter(int handleOrMaster, const char* type, float cutoffHz, float q = 0.70710678f);
+    bool ClearFilter(int handleOrMaster);
+    bool SetReverb(float wetMix, float roomSize, float damping = 0.4f);
+    void ClearReverb();
+    bool AddReverbZone(std::string_view id, const float mins[3], const float maxs[3],
+                       float wet, float roomSize, float damping = 0.4f);
+    void ClearReverbZones();
+    bool FadeVolume(int handle, float targetVol, std::uint32_t durationMs, bool stopAtEnd = false);
+    bool FadePitch(int handle, float targetPitch, std::uint32_t durationMs);
+
+    // Synchronized multi-stem interactive music groups
+    std::uint32_t CreateMusicGroup(const std::vector<std::uint32_t>& voiceHandles, bool loop = true);
+    std::uint32_t CreateMusicGroupFromFiles(const std::vector<std::filesystem::path>& absPaths,
+                                            float initialVolume = 1.0f, bool loop = true);
+    bool SetMusicStemVolume(std::uint32_t groupId, std::size_t stemIdx, float volume, std::uint32_t fadeMs = 0u);
+    bool CrossfadeMusicGroup(std::uint32_t groupId, std::size_t activeStemIdx, std::uint32_t fadeMs = 500u);
+    bool StopMusicGroup(std::uint32_t groupId);
+    double GetMusicGroupFramePos(std::uint32_t groupId) const;
+
+    // Lock-free peak & RMS metering (handleOrMaster <= 0 -> master bus)
+    float GetPeakLevel(int handleOrMaster = 0) const;
+    float GetRmsLevel(int handleOrMaster = 0) const;
 
     void SetFocusPaused(bool paused);
     void Shutdown();
 
-    // Mixes frameCount interleaved stereo int16 samples into outInterleavedStereo.
+    // Mixes frameCount interleaved stereo int16 samples into outInterleavedStereo (zero heap allocs).
     void MixFrames(std::int16_t* outInterleavedStereo, std::size_t frameCount);
 
     // Pure math helper exposed for host tests: computes left/right gains for a 3D source.
@@ -126,6 +155,7 @@ private:
         bool loop = false;
         bool is_3d = false;
         std::uint32_t handle = 0u;
+        std::uint32_t music_group_id = 0u;
         std::shared_ptr<const DecodedPcm> pcm;
         double frame_pos = 0.0;
         float volume = 1.0f;
@@ -133,6 +163,10 @@ private:
         float pos[3]{0.0f, 0.0f, 0.0f};
         float min_dist = 64.0f;
         float max_dist = 1200.0f;
+        BiquadFilter filter{};
+        FadeEnvelope vol_fade{};
+        FadeEnvelope pitch_fade{};
+        LevelMeter meter{};
     };
 
     std::uint32_t AllocVoiceLocked(std::shared_ptr<const DecodedPcm> pcm,
@@ -141,15 +175,29 @@ private:
                                    bool loop, float pitch);
     Voice* FindVoiceLocked(std::uint32_t handle);
     const Voice* FindVoiceLocked(std::uint32_t handle) const;
+    MusicStemGroup* FindMusicGroupLocked(std::uint32_t groupId);
+    const MusicStemGroup* FindMusicGroupLocked(std::uint32_t groupId) const;
+    void MixChunkLocked(float* acc, std::size_t chunkFrames, float masterScale);
 
     void EnsureOutputStarted();
     void StopOutputThread();
 
     mutable std::mutex mutex_;
     Voice voices_[kMaxVoices]{};
+    MusicStemGroup music_groups_[kMaxMusicGroups]{};
+    ReverbZone reverb_zones_[kMaxReverbZones]{};
+    std::size_t reverb_zone_count_{0u};
+    BiquadFilter master_filter_{};
+    StereoReverb master_reverb_{};
+    LevelMeter master_meter_{};
     ListenerPose listener_{};
     std::uint32_t next_handle_{1u};
+    std::uint32_t next_group_id_{1u};
     std::atomic<bool> focus_paused_{false};
+
+    // Pre-allocated mixing scratch buffers (ZERO heap allocation in MixFrames)
+    float mix_acc_[kMixChunkFrames * 2u]{};
+    float voice_buf_[kMixChunkFrames * 2u]{};
 
     // Win32 waveOut worker state
     std::mutex output_mutex_;

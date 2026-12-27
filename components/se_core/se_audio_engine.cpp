@@ -587,6 +587,7 @@ std::uint32_t AudioEngine::AllocVoiceLocked(std::shared_ptr<const DecodedPcm> pc
     slot->loop = loop;
     slot->is_3d = is3D;
     slot->handle = handle;
+    slot->music_group_id = 0u;
     slot->pcm = std::move(pcm);
     slot->frame_pos = 0.0;
     slot->volume = ClampFloat(volume, 0.0f, 2.0f);
@@ -600,6 +601,11 @@ std::uint32_t AudioEngine::AllocVoiceLocked(std::shared_ptr<const DecodedPcm> pc
     }
     slot->min_dist = std::max(0.0f, minDist);
     slot->max_dist = std::max(slot->min_dist + 1.0f, maxDist);
+    slot->filter.Clear();
+    slot->filter.ResetState();
+    slot->vol_fade.Cancel();
+    slot->pitch_fade.Cancel();
+    slot->meter.Reset();
     return handle;
 }
 
@@ -615,6 +621,22 @@ const AudioEngine::Voice* AudioEngine::FindVoiceLocked(std::uint32_t handle) con
     if (handle == 0u) return nullptr;
     for (const auto& v : voices_) {
         if (v.active && v.handle == handle) return &v;
+    }
+    return nullptr;
+}
+
+MusicStemGroup* AudioEngine::FindMusicGroupLocked(std::uint32_t groupId) {
+    if (groupId == 0u) return nullptr;
+    for (auto& g : music_groups_) {
+        if (g.active && g.group_id == groupId) return &g;
+    }
+    return nullptr;
+}
+
+const MusicStemGroup* AudioEngine::FindMusicGroupLocked(std::uint32_t groupId) const {
+    if (groupId == 0u) return nullptr;
+    for (const auto& g : music_groups_) {
+        if (g.active && g.group_id == groupId) return &g;
     }
     return nullptr;
 }
@@ -694,7 +716,12 @@ bool AudioEngine::Stop(std::uint32_t handle) {
     Voice* v = FindVoiceLocked(handle);
     if (!v) return false;
     v->active = false;
+    v->music_group_id = 0u;
     v->pcm.reset();
+    v->filter.Clear();
+    v->vol_fade.Cancel();
+    v->pitch_fade.Cancel();
+    v->meter.Reset();
     return true;
 }
 
@@ -703,8 +730,24 @@ void AudioEngine::StopAll() {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& v : voices_) {
             v.active = false;
+            v.music_group_id = 0u;
             v.pcm.reset();
+            v.filter.Clear();
+            v.vol_fade.Cancel();
+            v.pitch_fade.Cancel();
+            v.meter.Reset();
         }
+        for (auto& g : music_groups_) {
+            g.Stop();
+        }
+        for (auto& z : reverb_zones_) {
+            z.active = false;
+        }
+        reverb_zone_count_ = 0u;
+        master_filter_.Clear();
+        master_filter_.ResetState();
+        master_reverb_.ResetImmediate();
+        master_meter_.Reset();
     }
     StopOutputThread();
 }
@@ -729,6 +772,7 @@ bool AudioEngine::SetVolume(std::uint32_t handle, float volume) {
     std::lock_guard<std::mutex> lock(mutex_);
     Voice* v = FindVoiceLocked(handle);
     if (!v) return false;
+    v->vol_fade.Cancel();
     v->volume = ClampFloat(volume, 0.0f, 2.0f);
     return true;
 }
@@ -737,6 +781,7 @@ bool AudioEngine::SetPitch(std::uint32_t handle, float pitch) {
     std::lock_guard<std::mutex> lock(mutex_);
     Voice* v = FindVoiceLocked(handle);
     if (!v) return false;
+    v->pitch_fade.Cancel();
     v->pitch = ClampFloat(pitch, 0.1f, 4.0f);
     return true;
 }
@@ -764,6 +809,13 @@ std::uint32_t AudioEngine::GetPositionMs(std::uint32_t handle) const {
     return static_cast<std::uint32_t>((v->frame_pos * 1000.0) / static_cast<double>(kSampleRate));
 }
 
+double AudioEngine::GetVoiceFramePos(std::uint32_t handle) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const Voice* v = FindVoiceLocked(handle);
+    if (!v || !v->pcm) return 0.0;
+    return v->frame_pos;
+}
+
 bool AudioEngine::IsPlaying(std::uint32_t handle) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const Voice* v = FindVoiceLocked(handle);
@@ -779,6 +831,271 @@ std::size_t AudioEngine::ActiveVoiceCount() const {
     return count;
 }
 
+bool AudioEngine::SetFilter(int handleOrMaster, const char* type, float cutoffHz, float q) {
+    if (!type || !type[0]) return false;
+    const FilterType ft = ParseFilterType(type);
+    if (ft == FilterType::None) {
+        // Explicit "none"/"off" clears the filter; unrecognized strings return false.
+        const std::string_view sv(type);
+        const bool explicitNone =
+            (sv == "none" || sv == "NONE" || sv == "off" || sv == "OFF" || sv == "bypass");
+        if (!explicitNone) return false;
+        return ClearFilter(handleOrMaster);
+    }
+    if (handleOrMaster <= 0) {
+        master_filter_.SetParams(ft, cutoffHz, q, kSampleRate);
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    Voice* v = FindVoiceLocked(static_cast<std::uint32_t>(handleOrMaster));
+    if (!v) return false;
+    v->filter.SetParams(ft, cutoffHz, q, kSampleRate);
+    return true;
+}
+
+bool AudioEngine::ClearFilter(int handleOrMaster) {
+    if (handleOrMaster <= 0) {
+        master_filter_.Clear();
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    Voice* v = FindVoiceLocked(static_cast<std::uint32_t>(handleOrMaster));
+    if (!v) return false;
+    v->filter.Clear();
+    return true;
+}
+
+bool AudioEngine::SetReverb(float wetMix, float roomSize, float damping) {
+    master_reverb_.SetParams(wetMix, roomSize, damping);
+    return true;
+}
+
+void AudioEngine::ClearReverb() {
+    master_reverb_.Clear();
+}
+
+bool AudioEngine::AddReverbZone(std::string_view id, const float mins[3], const float maxs[3],
+                                float wet, float roomSize, float damping) {
+    if (id.empty() || !mins || !maxs) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Update existing zone with matching id if present
+    for (std::size_t i = 0; i < reverb_zone_count_; ++i) {
+        if (reverb_zones_[i].active && std::string_view(reverb_zones_[i].id) == id) {
+            reverb_zones_[i].Set(id, mins, maxs, wet, roomSize, damping);
+            return true;
+        }
+    }
+    if (reverb_zone_count_ >= kMaxReverbZones) return false;
+    reverb_zones_[reverb_zone_count_].Set(id, mins, maxs, wet, roomSize, damping);
+    ++reverb_zone_count_;
+    return true;
+}
+
+void AudioEngine::ClearReverbZones() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& z : reverb_zones_) {
+        z.active = false;
+    }
+    reverb_zone_count_ = 0u;
+}
+
+bool AudioEngine::FadeVolume(int handle, float targetVol, std::uint32_t durationMs, bool stopAtEnd) {
+    if (handle <= 0) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    Voice* v = FindVoiceLocked(static_cast<std::uint32_t>(handle));
+    if (!v) return false;
+    const float clamped = ClampFloat(targetVol, 0.0f, 2.0f);
+    if (durationMs == 0u) {
+        v->vol_fade.Cancel();
+        v->volume = clamped;
+        if (stopAtEnd) {
+            v->active = false;
+            v->music_group_id = 0u;
+            v->pcm.reset();
+            v->meter.Reset();
+        }
+        return true;
+    }
+    v->vol_fade.Start(v->volume, clamped, durationMs, stopAtEnd, FadeCurve::Linear, kSampleRate);
+    return true;
+}
+
+bool AudioEngine::FadePitch(int handle, float targetPitch, std::uint32_t durationMs) {
+    if (handle <= 0) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    Voice* v = FindVoiceLocked(static_cast<std::uint32_t>(handle));
+    if (!v) return false;
+    const float clamped = ClampFloat(targetPitch, 0.1f, 4.0f);
+    if (durationMs == 0u) {
+        v->pitch_fade.Cancel();
+        v->pitch = clamped;
+        return true;
+    }
+    v->pitch_fade.Start(v->pitch, clamped, durationMs, false, FadeCurve::Linear, kSampleRate);
+    return true;
+}
+
+std::uint32_t AudioEngine::CreateMusicGroup(const std::vector<std::uint32_t>& voiceHandles, bool loop) {
+    if (voiceHandles.empty() || voiceHandles.size() > kMaxStemsPerGroup) return 0u;
+    std::lock_guard<std::mutex> lock(mutex_);
+    MusicStemGroup* slot = nullptr;
+    for (auto& g : music_groups_) {
+        if (!g.active) {
+            slot = &g;
+            break;
+        }
+    }
+    if (!slot) return 0u;
+
+    for (std::uint32_t h : voiceHandles) {
+        Voice* v = FindVoiceLocked(h);
+        if (!v || !v->pcm) return 0u;
+    }
+
+    const std::uint32_t gid = next_group_id_++;
+    if (next_group_id_ == 0u) next_group_id_ = 1u;
+
+    if (!slot->Init(gid, voiceHandles.data(), voiceHandles.size(), loop)) {
+        return 0u;
+    }
+    for (std::uint32_t h : voiceHandles) {
+        Voice* v = FindVoiceLocked(h);
+        if (v) {
+            v->music_group_id = gid;
+            v->loop = loop;
+            v->frame_pos = 0.0;
+        }
+    }
+    return gid;
+}
+
+std::uint32_t AudioEngine::CreateMusicGroupFromFiles(const std::vector<std::filesystem::path>& absPaths,
+                                                     float initialVolume, bool loop) {
+    if (absPaths.empty() || absPaths.size() > kMaxStemsPerGroup) return 0u;
+
+    std::vector<std::shared_ptr<const DecodedPcm>> decoded;
+    decoded.reserve(absPaths.size());
+    for (const auto& p : absPaths) {
+        auto pcm = std::make_shared<DecodedPcm>();
+        std::string err;
+        if (!DecodeAudioFile(p, *pcm, err)) {
+            return 0u;
+        }
+        decoded.push_back(std::move(pcm));
+    }
+
+    std::uint32_t gid = 0u;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        MusicStemGroup* slot = nullptr;
+        for (auto& g : music_groups_) {
+            if (!g.active) {
+                slot = &g;
+                break;
+            }
+        }
+        if (!slot) return 0u;
+
+        std::uint32_t handles[kMaxStemsPerGroup]{};
+        std::size_t allocated = 0u;
+        for (std::size_t i = 0; i < decoded.size(); ++i) {
+            const std::uint32_t h = AllocVoiceLocked(decoded[i], false, nullptr,
+                                                     initialVolume, 64.0f, 1200.0f, loop, 1.0f);
+            if (h == 0u) {
+                for (std::size_t j = 0; j < allocated; ++j) {
+                    if (Voice* v = FindVoiceLocked(handles[j])) {
+                        v->active = false;
+                        v->pcm.reset();
+                    }
+                }
+                return 0u;
+            }
+            handles[allocated++] = h;
+        }
+
+        gid = next_group_id_++;
+        if (next_group_id_ == 0u) next_group_id_ = 1u;
+        if (!slot->Init(gid, handles, allocated, loop)) {
+            for (std::size_t j = 0; j < allocated; ++j) {
+                if (Voice* v = FindVoiceLocked(handles[j])) {
+                    v->active = false;
+                    v->pcm.reset();
+                }
+            }
+            return 0u;
+        }
+        for (std::size_t j = 0; j < allocated; ++j) {
+            if (Voice* v = FindVoiceLocked(handles[j])) {
+                v->music_group_id = gid;
+            }
+        }
+    }
+
+    if (gid != 0u) {
+        EnsureOutputStarted();
+    }
+    return gid;
+}
+
+bool AudioEngine::SetMusicStemVolume(std::uint32_t groupId, std::size_t stemIdx,
+                                     float volume, std::uint32_t fadeMs) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    MusicStemGroup* g = FindMusicGroupLocked(groupId);
+    if (!g) return false;
+    return g->SetStemVolume(stemIdx, volume, fadeMs, kSampleRate);
+}
+
+bool AudioEngine::CrossfadeMusicGroup(std::uint32_t groupId, std::size_t activeStemIdx,
+                                      std::uint32_t fadeMs) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    MusicStemGroup* g = FindMusicGroupLocked(groupId);
+    if (!g) return false;
+    return g->Crossfade(activeStemIdx, fadeMs, kSampleRate);
+}
+
+bool AudioEngine::StopMusicGroup(std::uint32_t groupId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    MusicStemGroup* g = FindMusicGroupLocked(groupId);
+    if (!g) return false;
+    for (std::size_t i = 0; i < g->stem_count; ++i) {
+        if (Voice* v = FindVoiceLocked(g->stems[i].voice_handle)) {
+            v->active = false;
+            v->music_group_id = 0u;
+            v->pcm.reset();
+            v->filter.Clear();
+            v->vol_fade.Cancel();
+            v->pitch_fade.Cancel();
+            v->meter.Reset();
+        }
+    }
+    g->Stop();
+    return true;
+}
+
+double AudioEngine::GetMusicGroupFramePos(std::uint32_t groupId) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const MusicStemGroup* g = FindMusicGroupLocked(groupId);
+    return g ? g->shared_frame_pos : 0.0;
+}
+
+float AudioEngine::GetPeakLevel(int handleOrMaster) const {
+    if (handleOrMaster <= 0) {
+        return master_meter_.GetPeakLevel();
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const Voice* v = FindVoiceLocked(static_cast<std::uint32_t>(handleOrMaster));
+    return v ? v->meter.GetPeakLevel() : 0.0f;
+}
+
+float AudioEngine::GetRmsLevel(int handleOrMaster) const {
+    if (handleOrMaster <= 0) {
+        return master_meter_.GetRmsLevel();
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const Voice* v = FindVoiceLocked(static_cast<std::uint32_t>(handleOrMaster));
+    return v ? v->meter.GetRmsLevel() : 0.0f;
+}
+
 void AudioEngine::SetFocusPaused(bool paused) {
     focus_paused_.store(paused, std::memory_order_release);
 }
@@ -787,39 +1104,40 @@ void AudioEngine::Shutdown() {
     StopAll();
 }
 
-void AudioEngine::MixFrames(std::int16_t* outInterleavedStereo, std::size_t frameCount) {
-    if (!outInterleavedStereo || frameCount == 0u) return;
+void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float masterScale) {
+    std::memset(acc, 0, chunkFrames * 2u * sizeof(float));
 
-    std::vector<float> acc(frameCount * 2u, 0.0f);
-    const bool muted = Mixer().GetMasterMute();
-    const float masterScale = muted ? 0.0f : Mixer().GetMasterVolumeScale();
-    const bool focusPaused = focus_paused_.load(std::memory_order_acquire);
+    // 1. Standalone voices (not owned by a synchronized MusicStemGroup)
+    for (auto& v : voices_) {
+        if (!v.active || v.paused || !v.pcm || v.music_group_id != 0u) continue;
+        const std::size_t totalFrames = v.pcm->FrameCount();
+        if (totalFrames == 0u) {
+            v.active = false;
+            v.pcm.reset();
+            v.meter.Reset();
+            continue;
+        }
 
-    if (!focusPaused) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& v : voices_) {
-            if (!v.active || v.paused || !v.pcm) continue;
-            const std::size_t totalFrames = v.pcm->FrameCount();
-            if (totalFrames == 0u) {
-                v.active = false;
-                v.pcm.reset();
-                continue;
-            }
+        float spL = 1.0f;
+        float spR = 1.0f;
+        if (v.is_3d) {
+            ComputeSpatialGains(listener_, v.pos, v.min_dist, v.max_dist, spL, spR);
+        }
 
-            float gainL = v.volume * masterScale;
-            float gainR = v.volume * masterScale;
-            if (v.is_3d) {
-                float spL = 0.0f;
-                float spR = 0.0f;
-                ComputeSpatialGains(listener_, v.pos, v.min_dist, v.max_dist, spL, spR);
-                gainL *= spL;
-                gainR *= spR;
-            }
+        const float* src = v.pcm->stereo_samples.data();
+        const bool hasFilter = !v.filter.IsBypassed();
+        const bool hasFades = v.vol_fade.active || v.pitch_fade.active;
 
-            const float* src = v.pcm->stereo_samples.data();
+        float vPeak = 0.0f;
+        double vSumSq = 0.0;
+        std::size_t rendered = 0u;
+
+        if (!hasFilter && !hasFades) {
+            const float gainL = v.volume * spL * masterScale;
+            const float gainR = v.volume * spR * masterScale;
             const double step = static_cast<double>(v.pitch);
 
-            for (std::size_t i = 0; i < frameCount; ++i) {
+            for (std::size_t i = 0; i < chunkFrames; ++i) {
                 if (v.frame_pos >= static_cast<double>(totalFrames)) {
                     if (v.loop) {
                         v.frame_pos = std::fmod(v.frame_pos, static_cast<double>(totalFrames));
@@ -833,19 +1151,248 @@ void AudioEngine::MixFrames(std::int16_t* outInterleavedStereo, std::size_t fram
                 const std::size_t idx1 = (idx0 + 1u < totalFrames) ? (idx0 + 1u) : (v.loop ? 0u : idx0);
                 const float frac = static_cast<float>(v.frame_pos - static_cast<double>(idx0));
 
-                const float l = src[idx0 * 2u] + (src[idx1 * 2u] - src[idx0 * 2u]) * frac;
-                const float r = src[idx0 * 2u + 1u] + (src[idx1 * 2u + 1u] - src[idx0 * 2u + 1u]) * frac;
-                acc[i * 2u] += l * gainL;
-                acc[i * 2u + 1u] += r * gainR;
+                const float l = (src[idx0 * 2u] + (src[idx1 * 2u] - src[idx0 * 2u]) * frac) * gainL;
+                const float r = (src[idx0 * 2u + 1u] + (src[idx1 * 2u + 1u] - src[idx0 * 2u + 1u]) * frac) * gainR;
+                acc[i * 2u] += l;
+                acc[i * 2u + 1u] += r;
+                const float al = std::fabs(l);
+                const float ar = std::fabs(r);
+                if (al > vPeak) vPeak = al;
+                if (ar > vPeak) vPeak = ar;
+                vSumSq += static_cast<double>(l) * l + static_cast<double>(r) * r;
                 v.frame_pos += step;
+                ++rendered;
             }
+        } else {
+            for (std::size_t i = 0; i < chunkFrames; ++i) {
+                if (v.vol_fade.active) {
+                    bool stopNow = false;
+                    v.volume = ClampFloat(v.vol_fade.StepSample(stopNow), 0.0f, 2.0f);
+                    if (stopNow) {
+                        v.active = false;
+                        v.pcm.reset();
+                        break;
+                    }
+                }
+                if (v.pitch_fade.active) {
+                    bool unusedStop = false;
+                    v.pitch = ClampFloat(v.pitch_fade.StepSample(unusedStop), 0.1f, 4.0f);
+                }
+
+                if (v.frame_pos >= static_cast<double>(totalFrames)) {
+                    if (v.loop) {
+                        v.frame_pos = std::fmod(v.frame_pos, static_cast<double>(totalFrames));
+                    } else {
+                        v.active = false;
+                        v.pcm.reset();
+                        break;
+                    }
+                }
+                const std::size_t idx0 = static_cast<std::size_t>(v.frame_pos);
+                const std::size_t idx1 = (idx0 + 1u < totalFrames) ? (idx0 + 1u) : (v.loop ? 0u : idx0);
+                const float frac = static_cast<float>(v.frame_pos - static_cast<double>(idx0));
+
+                const float gainL = v.volume * spL * masterScale;
+                const float gainR = v.volume * spR * masterScale;
+                voice_buf_[i * 2u] = (src[idx0 * 2u] + (src[idx1 * 2u] - src[idx0 * 2u]) * frac) * gainL;
+                voice_buf_[i * 2u + 1u] = (src[idx0 * 2u + 1u] + (src[idx1 * 2u + 1u] - src[idx0 * 2u + 1u]) * frac) * gainR;
+                v.frame_pos += static_cast<double>(v.pitch);
+                ++rendered;
+            }
+
+            if (rendered > 0u) {
+                if (hasFilter) {
+                    v.filter.ProcessStereo(voice_buf_, rendered);
+                }
+                for (std::size_t i = 0; i < rendered; ++i) {
+                    const float l = voice_buf_[i * 2u];
+                    const float r = voice_buf_[i * 2u + 1u];
+                    acc[i * 2u] += l;
+                    acc[i * 2u + 1u] += r;
+                    const float al = std::fabs(l);
+                    const float ar = std::fabs(r);
+                    if (al > vPeak) vPeak = al;
+                    if (ar > vPeak) vPeak = ar;
+                    vSumSq += static_cast<double>(l) * l + static_cast<double>(r) * r;
+                }
+            }
+        }
+
+        if (v.active) {
+            v.meter.UpdateFromStats(vPeak, vSumSq, rendered * 2u);
+        } else {
+            v.meter.Reset();
         }
     }
 
-    for (std::size_t i = 0; i < frameCount * 2u; ++i) {
-        const float clamped = ClampFloat(acc[i], -1.0f, 1.0f);
-        outInterleavedStereo[i] = static_cast<std::int16_t>(clamped * 32767.0f);
+    // 2. Synchronized MusicStemGroups (all stems share one sample-accurate frame cursor)
+    for (auto& grp : music_groups_) {
+        if (!grp.active || grp.stem_count == 0u) continue;
+
+        const double startPos = grp.shared_frame_pos;
+        const double step = static_cast<double>(grp.master_pitch);
+        std::size_t minLoopFrames = 0u;
+        std::size_t maxStemFrames = 0u;
+        bool anyActiveStem = false;
+
+        for (std::size_t si = 0; si < grp.stem_count; ++si) {
+            auto& stem = grp.stems[si];
+            Voice* v = FindVoiceLocked(stem.voice_handle);
+            if (!v || !v->active || !v->pcm) {
+                stem.volume_fade.Advance(chunkFrames, stem.volume);
+                continue;
+            }
+            const std::size_t totalFrames = v->pcm->FrameCount();
+            if (totalFrames == 0u) continue;
+
+            anyActiveStem = true;
+            if (minLoopFrames == 0u || totalFrames < minLoopFrames) minLoopFrames = totalFrames;
+            if (totalFrames > maxStemFrames) maxStemFrames = totalFrames;
+
+            if (v->paused) {
+                stem.volume_fade.Advance(chunkFrames, stem.volume);
+                continue;
+            }
+
+            const float* src = v->pcm->stereo_samples.data();
+            const bool hasFilter = !v->filter.IsBypassed();
+            double pos = startPos;
+            std::size_t rendered = 0u;
+
+            for (std::size_t i = 0; i < chunkFrames; ++i) {
+                if (stem.volume_fade.active) {
+                    bool unusedStop = false;
+                    stem.volume = ClampFloat(stem.volume_fade.StepSample(unusedStop), 0.0f, 2.0f);
+                }
+                if (v->vol_fade.active) {
+                    bool stopNow = false;
+                    v->volume = ClampFloat(v->vol_fade.StepSample(stopNow), 0.0f, 2.0f);
+                    if (stopNow) {
+                        v->volume = 0.0f;
+                    }
+                }
+                if (pos >= static_cast<double>(totalFrames)) {
+                    if (grp.loop) {
+                        pos = std::fmod(pos, static_cast<double>(totalFrames));
+                    } else {
+                        break;
+                    }
+                }
+                const std::size_t idx0 = static_cast<std::size_t>(pos);
+                const std::size_t idx1 = (idx0 + 1u < totalFrames) ? (idx0 + 1u) : (grp.loop ? 0u : idx0);
+                const float frac = static_cast<float>(pos - static_cast<double>(idx0));
+
+                const float g = v->volume * stem.volume * masterScale;
+                voice_buf_[i * 2u] = (src[idx0 * 2u] + (src[idx1 * 2u] - src[idx0 * 2u]) * frac) * g;
+                voice_buf_[i * 2u + 1u] = (src[idx0 * 2u + 1u] + (src[idx1 * 2u + 1u] - src[idx0 * 2u + 1u]) * frac) * g;
+                pos += step;
+                ++rendered;
+            }
+
+            if (rendered > 0u) {
+                if (hasFilter) {
+                    v->filter.ProcessStereo(voice_buf_, rendered);
+                }
+                float vPeak = 0.0f;
+                double vSumSq = 0.0;
+                for (std::size_t i = 0; i < rendered; ++i) {
+                    const float l = voice_buf_[i * 2u];
+                    const float r = voice_buf_[i * 2u + 1u];
+                    acc[i * 2u] += l;
+                    acc[i * 2u + 1u] += r;
+                    const float al = std::fabs(l);
+                    const float ar = std::fabs(r);
+                    if (al > vPeak) vPeak = al;
+                    if (ar > vPeak) vPeak = ar;
+                    vSumSq += static_cast<double>(l) * l + static_cast<double>(r) * r;
+                }
+                v->meter.UpdateFromStats(vPeak, vSumSq, rendered * 2u);
+            }
+            v->frame_pos = pos;
+        }
+
+        if (!anyActiveStem) {
+            grp.Stop();
+            continue;
+        }
+
+        grp.shared_frame_pos = startPos + step * static_cast<double>(chunkFrames);
+        if (grp.loop && minLoopFrames > 0u && grp.shared_frame_pos >= static_cast<double>(minLoopFrames)) {
+            grp.shared_frame_pos = std::fmod(grp.shared_frame_pos, static_cast<double>(minLoopFrames));
+        } else if (!grp.loop && maxStemFrames > 0u && grp.shared_frame_pos >= static_cast<double>(maxStemFrames)) {
+            for (std::size_t si = 0; si < grp.stem_count; ++si) {
+                if (Voice* v = FindVoiceLocked(grp.stems[si].voice_handle)) {
+                    v->active = false;
+                    v->music_group_id = 0u;
+                    v->pcm.reset();
+                    v->meter.Reset();
+                }
+            }
+            grp.Stop();
+        }
     }
+
+    // 3. Master Biquad Filter (zero-cost bypass when FilterType::None)
+    if (!master_filter_.IsBypassed()) {
+        master_filter_.ProcessStereo(acc, chunkFrames);
+    }
+
+    // 4. Master Stereo Reverb (direct + spatial ReverbZones, zero-cost bypass when wet <= 0.0001)
+    float effWet = master_reverb_.GetWetMix();
+    float effRoom = master_reverb_.GetRoomSize();
+    float effDamp = master_reverb_.GetDamping();
+    if (reverb_zone_count_ > 0u && listener_.valid) {
+        float zoneWet = 0.0f;
+        float zoneRoom = 0.5f;
+        float zoneDamp = 0.4f;
+        if (EvaluateReverbZones(reverb_zones_, reverb_zone_count_, listener_.origin,
+                                zoneWet, zoneRoom, zoneDamp) && zoneWet > effWet) {
+            effWet = zoneWet;
+            effRoom = zoneRoom;
+            effDamp = zoneDamp;
+        }
+    }
+    if (effWet > 0.0001f) {
+        master_reverb_.ProcessStereoWithParams(acc, chunkFrames, effWet, effRoom, effDamp);
+    }
+}
+
+void AudioEngine::MixFrames(std::int16_t* outInterleavedStereo, std::size_t frameCount) {
+    if (!outInterleavedStereo || frameCount == 0u) return;
+
+    const bool muted = Mixer().GetMasterMute();
+    const float masterScale = muted ? 0.0f : Mixer().GetMasterVolumeScale();
+    const bool focusPaused = focus_paused_.load(std::memory_order_acquire);
+
+    if (focusPaused) {
+        std::memset(outInterleavedStereo, 0, frameCount * 2u * sizeof(std::int16_t));
+        master_meter_.UpdateFromStats(0.0f, 0.0, 0u);
+        return;
+    }
+
+    float masterPeak = 0.0f;
+    double masterSumSq = 0.0;
+    std::size_t offset = 0u;
+
+    while (offset < frameCount) {
+        const std::size_t chunk = std::min<std::size_t>(kMixChunkFrames, frameCount - offset);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            MixChunkLocked(mix_acc_, chunk, masterScale);
+        }
+
+        std::int16_t* dst = outInterleavedStereo + offset * 2u;
+        for (std::size_t i = 0; i < chunk * 2u; ++i) {
+            const float clamped = ClampFloat(mix_acc_[i], -1.0f, 1.0f);
+            const float a = std::fabs(clamped);
+            if (a > masterPeak) masterPeak = a;
+            masterSumSq += static_cast<double>(clamped) * clamped;
+            dst[i] = static_cast<std::int16_t>(clamped * 32767.0f);
+        }
+        offset += chunk;
+    }
+
+    master_meter_.UpdateFromStats(masterPeak, masterSumSq, frameCount * 2u);
 }
 
 void AudioEngine::EnsureOutputStarted() {

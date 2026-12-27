@@ -64,6 +64,7 @@ std::vector<PluginCandidate> DiscoverPluginPaths(
     const std::filesystem::path& activeModDir,
     const std::vector<std::string>& manifestPlugins);
 
+bool IsSupportedApiVersion(std::uint32_t apiVersion);
 bool ValidatePluginInfo(const LmsePluginInfo& info, std::string& outError);
 
 // Thread-safe global plugin & native callback registry
@@ -73,6 +74,8 @@ std::uint32_t RegisterLoadedPlugin(PluginRecord rec, std::string* outError = nul
 bool MarkPluginFaulted(std::uint32_t pluginId);
 bool IsPluginFaulted(std::uint32_t pluginId);
 std::string GetPluginNameById(std::uint32_t pluginId);
+std::uint32_t GetPluginApiVersionById(std::uint32_t pluginId);
+std::uint32_t GetPluginApiVersion(std::string_view name);
 bool HasPlugin(std::string_view name);
 std::vector<PluginRecord> ListPlugins();
 std::size_t GetPluginCount();

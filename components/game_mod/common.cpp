@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "se_debug_bridge.hpp"
 #include "se_plugin_bridge.hpp"
 #include "se_telemetry.hpp"
 #include "../se_core/se_core.hpp"
@@ -22,6 +23,7 @@ void hk_Com_Init(char *commandLine)
 	Com_Init(commandLine);
 
 	SE_RegisterTelemetryCommands();
+	SE_RegisterDebugCommands();
 	SE_FlushPluginCommands();
 	se::PostComInit(fs_gameDirVar ? fs_gameDirVar->current.string : "");
 }

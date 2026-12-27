@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_plugin_bridge.hpp"
+#include "se_debug_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
@@ -12,6 +13,7 @@
 #include "../se_core/se_render_lifecycle.hpp"
 #include "../se_core/se_sandbox_fs.hpp"
 #include "../se_core/se_script_registry.hpp"
+#include "../se_core/se_ui_state.hpp"
 #include "../se_core/se_version.hpp"
 
 #include <algorithm>
@@ -77,6 +79,28 @@ constexpr std::size_t kCgRefdefOffset = 0x8C100u;
 constexpr std::uintptr_t kHudElemsAddr = 0x01A565A8u;
 constexpr std::size_t kHudElemStride = 0x84u; // 132 bytes
 constexpr std::uintptr_t kDxDevicePtrAddr = 0x03963448u; // dx.device (IDirect3DDevice9*)
+constexpr std::uintptr_t kGfxRenderTargetFloatZAddr = 0x045EB274u; // gfxRenderTargets[FLOAT_Z].image (GfxImage*)
+constexpr std::uintptr_t kDxHasHardwareIntzAddr = 0x03963469u; // byte_3963469 == 1 when hardware INTZ active
+
+// Wave 11 decoupled UI & world light callbacks
+std::atomic<SeUiRenderFn> g_uiRenderCb{nullptr};
+std::atomic<SeUiDeviceEventFn> g_uiLostCb{nullptr};
+std::atomic<SeUiDeviceEventFn> g_uiResetCb{nullptr};
+std::atomic<SeWorldLightsFn> g_worldLightsCb{nullptr};
+std::atomic<bool> g_depthSamplingAvailable{false};
+
+bool QueryRetailFloatZTexture(IDirect3DTexture9*& outTex, bool& outIsIntz) {
+    outTex = nullptr;
+    outIsIntz = false;
+    auto* const* floatzSlot = reinterpret_cast<GfxImage* const*>(kGfxRenderTargetFloatZAddr);
+    GfxImage* floatzImg = floatzSlot ? *floatzSlot : nullptr;
+    if (!floatzImg) return false;
+    IDirect3DTexture9* tex = floatzImg->texture.map;
+    if (!tex) return false;
+    outTex = tex;
+    outIsIntz = (*reinterpret_cast<const std::uint8_t*>(kDxHasHardwareIntzAddr) != 0u);
+    return true;
+}
 
 Image_Release_t Image_Release_o = nullptr;
 R_ResetDevice_t R_ResetDevice_o = nullptr;
@@ -136,6 +160,7 @@ ID3DXFont* g_font = nullptr;
 ID3DXFont* g_devFont = nullptr;
 ID3DXLine* g_line = nullptr;
 IDirect3DTexture9* g_postRtTex = nullptr;
+IDirect3DTexture9* g_postRtTexB = nullptr;
 UINT g_postRtW = 0u;
 UINT g_postRtH = 0u;
 D3DFORMAT g_postRtFmt = D3DFMT_UNKNOWN;
@@ -150,6 +175,7 @@ struct HighlightInstance {
     float radius = 32.0f;
     float color[4]{1.0f, 1.0f, 1.0f, 1.0f};
     bool through_walls = false;
+    float width = 1.0f;
     std::vector<const XSurface*> surfs;
 };
 
@@ -157,6 +183,8 @@ std::mutex g_outlineListMutex;
 std::vector<HighlightInstance> g_stagingOutlineInsts;
 std::vector<HighlightInstance> g_activeOutlineInsts;
 std::atomic<bool> g_hasActiveOutlineDraws{false};
+std::atomic<std::uint32_t> g_totalPresentFrames{0u};
+std::atomic<std::uint32_t> g_fastpathSkipFrames{0u};
 
 IDirect3DSurface9* g_outlineMaskSurf = nullptr;
 IDirect3DTexture9* g_outlineMaskTex = nullptr;
@@ -169,6 +197,7 @@ IDirect3DPixelShader9* g_psOutlineMask = nullptr;
 IDirect3DPixelShader9* g_psOutlineComposite = nullptr;
 bool g_outlineShadersFailed = false;
 bool g_outlineMaskDirty = false;
+float g_activeOutlineWidth = 1.0f;
 
 struct OutlineDiagCounters {
     std::atomic<std::uint32_t> staged{0u};
@@ -262,14 +291,15 @@ struct QuadVertex {
 };
 constexpr DWORD kQuadFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 
-void DrawQuad2D(IDirect3DDevice9* device, float x, float y, float w, float h,
-                D3DCOLOR color, IDirect3DTexture9* tex = nullptr) {
+void DrawQuad2DUV(IDirect3DDevice9* device, float x, float y, float w, float h,
+                  D3DCOLOR color, IDirect3DTexture9* tex,
+                  float u0, float v0, float u1, float v1) {
     if (w <= 0.0f || h <= 0.0f) return;
     QuadVertex verts[4] = {
-        {x - 0.5f,     y - 0.5f,     0.0f, 1.0f, color, 0.0f, 0.0f},
-        {x + w - 0.5f, y - 0.5f,     0.0f, 1.0f, color, 1.0f, 0.0f},
-        {x - 0.5f,     y + h - 0.5f, 0.0f, 1.0f, color, 0.0f, 1.0f},
-        {x + w - 0.5f, y + h - 0.5f, 0.0f, 1.0f, color, 1.0f, 1.0f},
+        {x - 0.5f,     y - 0.5f,     0.0f, 1.0f, color, u0, v0},
+        {x + w - 0.5f, y - 0.5f,     0.0f, 1.0f, color, u1, v0},
+        {x - 0.5f,     y + h - 0.5f, 0.0f, 1.0f, color, u0, v1},
+        {x + w - 0.5f, y + h - 0.5f, 0.0f, 1.0f, color, u1, v1},
     };
     device->SetVertexShader(nullptr);
     device->SetPixelShader(nullptr);
@@ -282,6 +312,10 @@ void DrawQuad2D(IDirect3DDevice9* device, float x, float y, float w, float h,
     device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
     device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
     if (tex) {
+        device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
         device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
         device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
         device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
@@ -296,6 +330,11 @@ void DrawQuad2D(IDirect3DDevice9* device, float x, float y, float w, float h,
     }
     device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, verts, sizeof(QuadVertex));
     device->SetTexture(0, nullptr);
+}
+
+void DrawQuad2D(IDirect3DDevice9* device, float x, float y, float w, float h,
+                D3DCOLOR color, IDirect3DTexture9* tex = nullptr) {
+    DrawQuad2DUV(device, x, y, w, h, color, tex, 0.0f, 0.0f, 1.0f, 1.0f);
 }
 
 void RestoreSwappedImageRecordLocked(SwappedImageRecord& rec) {
@@ -349,6 +388,7 @@ void ReleaseAllDeviceResources() {
     if (g_devFont) { g_devFont->Release(); g_devFont = nullptr; }
     if (g_line) { g_line->Release(); g_line = nullptr; }
     if (g_postRtTex) { g_postRtTex->Release(); g_postRtTex = nullptr; }
+    if (g_postRtTexB) { g_postRtTexB->Release(); g_postRtTexB = nullptr; }
     g_postRtW = 0u;
     g_postRtH = 0u;
     g_postRtFmt = D3DFMT_UNKNOWN;
@@ -593,7 +633,8 @@ void RenderPostShaders(IDirect3DDevice9* device, float vpW, float vpH, float tim
         }
     }
 
-    bool anyEnabled = false;
+    std::vector<std::pair<const se::overlay::PostShaderSpec*, IDirect3DPixelShader9*>> activePasses;
+    activePasses.reserve(shaders.size());
     for (const auto& spec : shaders) {
         auto& comp = g_compiledShaders[spec.name];
         if (spec.dirty || comp.compiled_source != spec.hlsl_source) {
@@ -621,7 +662,8 @@ void RenderPostShaders(IDirect3DDevice9* device, float vpW, float vpH, float tim
                     static_cast<const DWORD*>(code->GetBufferPointer()), &comp.ps);
                 if (SUCCEEDED(hrPs) && comp.ps) {
                     se::overlay::SetPostShaderCompileResult(spec.name, true, "");
-                    se::log::Info("render", "SE_LoadPostShader '%s' compiled ps_3_0 OK", spec.name.c_str());
+                    se::log::Info("render", "SE_LoadPostShader '%s' compiled ps_3_0 OK (order=%d)",
+                                  spec.name.c_str(), spec.pass_order);
                 } else {
                     se::overlay::SetPostShaderCompileResult(spec.name, false, "CreatePixelShader failed");
                 }
@@ -630,11 +672,11 @@ void RenderPostShaders(IDirect3DDevice9* device, float vpW, float vpH, float tim
             if (errs) errs->Release();
         }
         if (spec.enabled && comp.ps) {
-            anyEnabled = true;
+            activePasses.emplace_back(&spec, comp.ps);
         }
     }
 
-    if (!anyEnabled) return;
+    if (activePasses.empty()) return;
 
     IDirect3DSurface9* bb = nullptr;
     if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) {
@@ -643,69 +685,147 @@ void RenderPostShaders(IDirect3DDevice9* device, float vpW, float vpH, float tim
     D3DSURFACE_DESC bbDesc{};
     bb->GetDesc(&bbDesc);
 
-    if (!g_postRtTex || g_postRtW != bbDesc.Width || g_postRtH != bbDesc.Height || g_postRtFmt != bbDesc.Format) {
-        if (g_postRtTex) {
-            g_postRtTex->Release();
-            g_postRtTex = nullptr;
+    auto createRtTex = [&](IDirect3DTexture9*& outTex) -> bool {
+        if (outTex) {
+            outTex->Release();
+            outTex = nullptr;
         }
         HRESULT hrRt = device->CreateTexture(
             bbDesc.Width, bbDesc.Height, 1, D3DUSAGE_RENDERTARGET,
-            bbDesc.Format, D3DPOOL_DEFAULT, &g_postRtTex, nullptr);
+            bbDesc.Format, D3DPOOL_DEFAULT, &outTex, nullptr);
         if (FAILED(hrRt)) {
             hrRt = device->CreateTexture(
                 bbDesc.Width, bbDesc.Height, 1, D3DUSAGE_RENDERTARGET,
-                D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_postRtTex, nullptr);
+                D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &outTex, nullptr);
         }
-        if (SUCCEEDED(hrRt) && g_postRtTex) {
+        return SUCCEEDED(hrRt) && outTex != nullptr;
+    };
+
+    const bool sizeChanged = (g_postRtW != bbDesc.Width || g_postRtH != bbDesc.Height || g_postRtFmt != bbDesc.Format);
+    if (!g_postRtTex || sizeChanged) {
+        if (g_postRtTexB) {
+            g_postRtTexB->Release();
+            g_postRtTexB = nullptr;
+        }
+        if (createRtTex(g_postRtTex)) {
             g_postRtW = bbDesc.Width;
             g_postRtH = bbDesc.Height;
             g_postRtFmt = bbDesc.Format;
         }
     }
-
     if (!g_postRtTex) {
         bb->Release();
         return;
     }
 
-    IDirect3DSurface9* rtSurf = nullptr;
-    if (FAILED(g_postRtTex->GetSurfaceLevel(0, &rtSurf)) || !rtSurf) {
+    const bool needPingPong = (activePasses.size() > 1u);
+    if (needPingPong && !g_postRtTexB) {
+        if (!createRtTex(g_postRtTexB)) {
+            bb->Release();
+            return;
+        }
+    }
+
+    IDirect3DSurface9* rtSurfA = nullptr;
+    if (FAILED(g_postRtTex->GetSurfaceLevel(0, &rtSurfA)) || !rtSurfA) {
+        bb->Release();
+        return;
+    }
+    IDirect3DSurface9* rtSurfB = nullptr;
+    if (needPingPong) {
+        if (FAILED(g_postRtTexB->GetSurfaceLevel(0, &rtSurfB)) || !rtSurfB) {
+            rtSurfA->Release();
+            bb->Release();
+            return;
+        }
+    }
+
+    // Seed RT_A from the current backbuffer once; subsequent passes ping-pong RT_A <-> RT_B
+    if (FAILED(device->StretchRect(bb, nullptr, rtSurfA, nullptr, D3DTEXF_NONE))) {
+        if (rtSurfB) rtSurfB->Release();
+        rtSurfA->Release();
         bb->Release();
         return;
     }
 
+    IDirect3DSurface9* origRt = nullptr;
+    device->GetRenderTarget(0, &origRt);
+    IDirect3DSurface9* origDs = nullptr;
+    device->GetDepthStencilSurface(&origDs);
+    D3DVIEWPORT9 origVp{};
+    const bool hasOrigVp = SUCCEEDED(device->GetViewport(&origVp));
+
+    // Detach depth-stencil while rendering to non-MSAA ping-pong targets (shader samples $floatz on s1)
+    if (needPingPong && origDs) {
+        device->SetDepthStencilSurface(nullptr);
+    }
+
+    IDirect3DTexture9* depthTex = nullptr;
+    bool isIntz = false;
+    const bool hasDepth = QueryRetailFloatZTexture(depthTex, isIntz);
+    g_depthSamplingAvailable.store(hasDepth, std::memory_order_release);
+
+    const float rtW = static_cast<float>(bbDesc.Width);
+    const float rtH = static_cast<float>(bbDesc.Height);
     const QuadVertex fsVerts[4] = {
         {-0.5f,       -0.5f,       0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
-        {vpW - 0.5f,  -0.5f,       0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
-        {-0.5f,       vpH - 0.5f,  0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
-        {vpW - 0.5f,  vpH - 0.5f,  0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+        {rtW - 0.5f,  -0.5f,       0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+        {-0.5f,       rtH - 0.5f,  0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+        {rtW - 0.5f,  rtH - 0.5f,  0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
     };
+    const D3DVIEWPORT9 fullVp{0u, 0u, bbDesc.Width, bbDesc.Height, 0.0f, 1.0f};
+    const std::size_t totalPasses = activePasses.size();
 
-    for (const auto& spec : shaders) {
-        if (!spec.enabled) continue;
-        auto it = g_compiledShaders.find(spec.name);
-        if (it == g_compiledShaders.end() || !it->second.ps) continue;
+    for (std::size_t passIdx = 0; passIdx < totalPasses; ++passIdx) {
+        const auto& spec = *activePasses[passIdx].first;
+        IDirect3DPixelShader9* ps = activePasses[passIdx].second;
 
-        if (FAILED(device->StretchRect(bb, nullptr, rtSurf, nullptr, D3DTEXF_NONE))) {
-            continue;
+        const bool isLastPass = (passIdx + 1u == totalPasses);
+        IDirect3DTexture9* srcTex = ((passIdx & 1u) == 0u) ? g_postRtTex : g_postRtTexB;
+        IDirect3DSurface9* dstSurf = isLastPass ? bb : (((passIdx & 1u) == 0u) ? rtSurfB : rtSurfA);
+
+        if (isLastPass && needPingPong && origDs) {
+            device->SetRenderTarget(0, dstSurf);
+            device->SetDepthStencilSurface(origDs);
+        } else {
+            device->SetRenderTarget(0, dstSurf);
         }
+        device->SetViewport(&fullVp);
 
         const float c0[4] = {vpW, vpH, timeSec, dtSec};
+        const float c15[4] = {
+            hasDepth ? 1.0f : 0.0f,
+            (hasDepth && isIntz) ? 1.0f : 0.0f,
+            static_cast<float>(passIdx),
+            static_cast<float>(totalPasses)
+        };
+
         device->SetVertexShader(nullptr);
-        device->SetPixelShader(it->second.ps);
+        device->SetPixelShader(ps);
         device->SetPixelShaderConstantF(0, c0, 1);
-        for (int slot = 1; slot <= 15; ++slot) {
+        for (int slot = 1; slot <= 14; ++slot) {
             device->SetPixelShaderConstantF(
                 static_cast<UINT>(slot),
                 spec.params[static_cast<std::size_t>(slot)].data(), 1);
         }
+        device->SetPixelShaderConstantF(15, c15, 1);
+
         device->SetFVF(kQuadFvf);
-        device->SetTexture(0, g_postRtTex);
+        device->SetTexture(0, srcTex);
         device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
         device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
         device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
         device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+
+        device->SetTexture(1, hasDepth ? depthTex : nullptr);
+        device->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        device->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        device->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        device->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        device->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+
         device->SetRenderState(D3DRS_ZENABLE, FALSE);
+        device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
         device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
         device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
         device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
@@ -715,7 +835,22 @@ void RenderPostShaders(IDirect3DDevice9* device, float vpW, float vpH, float tim
 
     device->SetPixelShader(nullptr);
     device->SetTexture(0, nullptr);
-    rtSurf->Release();
+    device->SetTexture(1, nullptr);
+    if (origRt) {
+        device->SetRenderTarget(0, origRt);
+        origRt->Release();
+    } else {
+        device->SetRenderTarget(0, bb);
+    }
+    if (origDs) {
+        device->SetDepthStencilSurface(origDs);
+        origDs->Release();
+    }
+    if (hasOrigVp) {
+        device->SetViewport(&origVp);
+    }
+    if (rtSurfB) rtSurfB->Release();
+    rtSurfA->Release();
     bb->Release();
 }
 
@@ -852,7 +987,8 @@ void RenderSilhouetteOutlineComposite(IDirect3DDevice9* device, float vpW, float
         {-0.5f,       vpH - 0.5f,  0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
         {vpW - 0.5f,  vpH - 0.5f,  0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
     };
-    const float scale = (std::max)(0.80f, (std::min)(2.0f, vpH / 1080.0f));
+    const float widthMul = (std::max)(0.25f, (std::min)(4.0f, g_activeOutlineWidth));
+    const float scale = (std::max)(0.80f, (std::min)(2.0f, vpH / 1080.0f)) * widthMul;
     const float c0[4] = {
         1.0f / static_cast<float>((std::max)(1u, g_outlineMaskW)),
         1.0f / static_cast<float>((std::max)(1u, g_outlineMaskH)),
@@ -975,7 +1111,28 @@ void RenderOverlaysAndUnlimitedHud(IDirect3DDevice9* device, float vpW, float vp
         } else if (item.kind == se::overlay::OverlayKind::Image) {
             IDirect3DTexture9* tex = GetOrCreateOverlayTexture(device, item.image_abs_path);
             if (tex) {
-                DrawQuad2D(device, px, py, pw, ph, FloatRgbaToD3D(item.color), tex);
+                if (item.has_custom_uv) {
+                    DrawQuad2DUV(device, px, py, pw, ph, FloatRgbaToD3D(item.color), tex,
+                                 item.u0, item.v0, item.u1, item.v1);
+                } else {
+                    DrawQuad2D(device, px, py, pw, ph, FloatRgbaToD3D(item.color), tex);
+                }
+            }
+        } else if (item.kind == se::overlay::OverlayKind::Sprite) {
+            IDirect3DTexture9* tex = GetOrCreateOverlayTexture(device, item.image_abs_path);
+            if (tex) {
+                float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+                if (item.has_custom_uv) {
+                    u0 = item.u0;
+                    v0 = item.v0;
+                    u1 = item.u1;
+                    v1 = item.v1;
+                } else {
+                    se::overlay::ComputeFlipbookUV(
+                        item.cols, item.rows, item.fps, item.loop, item.start_ms, NowMs(),
+                        u0, v0, u1, v1);
+                }
+                DrawQuad2DUV(device, px, py, pw, ph, FloatRgbaToD3D(item.color), tex, u0, v0, u1, v1);
             }
         } else if (item.kind == se::overlay::OverlayKind::Text && g_font) {
             ID3DXFont* drawFont = GetOrCreateScaledFont(device, vpH, item.font_scale);
@@ -1099,25 +1256,36 @@ void OnPrePresent(IDirect3DDevice9* device) {
     }
     g_boundDevice = device;
 
-    // 1. Update camera & 3D audio listener pose
+    // 1. Update camera, 3D audio listener pose & retail depth availability flag
     UpdateCameraAndAudioListener();
+    {
+        IDirect3DTexture9* depthTex = nullptr;
+        bool isIntz = false;
+        g_depthSamplingAvailable.store(QueryRetailFloatZTexture(depthTex, isIntz), std::memory_order_release);
+    }
 
     // 2. Apply pending 2D/3D GfxImage texture swaps / unloads on the render thread
     ProcessPendingImageSwaps(device);
 
-    // 3. Process pre-overlay / pre-shader clean screenshot BEFORE drawing post-shaders / overlays
+    // 3. Process pre-overlay / pre-shader clean screenshot BEFORE drawing post-shaders / UI / overlays
     ProcessPendingScreenshot(device, false);
 
-    // 3.5. Plugin frame tick
+    // 3.5. Plugin frame tick & live telemetry FPS sampling
+    g_totalPresentFrames.fetch_add(1u, std::memory_order_relaxed);
+    SE_DebugRecordFrameDelta(dtSec);
     SE_PluginDispatchFrameTick(dtSec);
 
-    // 4. Zero-cost fast-path exit when no render work, plugin draw callbacks, dev overlay, or post-shader screenshot is active
+    // 4. Zero-cost fast-path exit when no render work, active UI, plugin draw callbacks, dev overlay, or post-shader screenshot is active
     EnsureDevOverlayDvar();
     const bool devOverlayOn = (g_seDevOverlayDvar && g_seDevOverlayDvar->current.enabled);
     const bool pluginDrawOn = SE_PluginHasDrawCallbacks();
     const bool pendingPostShot = se::overlay::HasPendingPostShaderScreenshot();
     const bool hasOutlineComposite = g_outlineMaskDirty;
-    if (!se::overlay::HasAnyRenderWork() && !devOverlayOn && !pluginDrawOn && !pendingPostShot && !hasOutlineComposite) {
+    const SeUiRenderFn uiRenderCb = g_uiRenderCb.load(std::memory_order_acquire);
+    const bool uiActive = (uiRenderCb != nullptr && (devOverlayOn || se::ui::HasAnyActiveUi()));
+    if (!se::overlay::HasAnyRenderWork() && !devOverlayOn && !pluginDrawOn &&
+        !pendingPostShot && !hasOutlineComposite && !uiActive) {
+        g_fastpathSkipFrames.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
 
@@ -1134,23 +1302,20 @@ void OnPrePresent(IDirect3DDevice9* device) {
     if (SUCCEEDED(device->BeginScene())) {
         RenderSilhouetteOutlineComposite(device, vpW, vpH);
         RenderPostShaders(device, vpW, vpH, timeSec, dtSec);
-        if (pendingPostShot) {
-            device->EndScene();
-            ProcessPendingScreenshot(device, true);
-            if (FAILED(device->BeginScene())) {
-                if (g_stateBlock) g_stateBlock->Apply();
-                return;
-            }
-        }
         RenderWorldPrimitivesAndHighlights(device, se::overlay::GetCamera(), NowMs());
         RenderOverlaysAndUnlimitedHud(device, vpW, vpH);
         if (pluginDrawOn) {
             SE_PluginDispatchD3D9Draw(device, vp.Width, vp.Height, timeSec, dtSec);
         }
-        if (devOverlayOn) {
+        if (uiActive) {
+            uiRenderCb(device);
+        } else if (devOverlayOn) {
             RenderDevOverlay(device);
         }
         device->EndScene();
+        if (pendingPostShot) {
+            ProcessPendingScreenshot(device, true);
+        }
     }
 
     if (se::overlay::HasEntityHighlights()) {
@@ -1178,12 +1343,18 @@ void OnPrePresent(IDirect3DDevice9* device) {
 }
 
 void OnDeviceLost(IDirect3DDevice9* device) {
+    if (const SeUiDeviceEventFn lostCb = g_uiLostCb.load(std::memory_order_acquire)) {
+        lostCb();
+    }
     SE_PluginDispatchD3D9DeviceLost(device);
     ReleaseAllDeviceResources();
     g_boundDevice = nullptr;
 }
 
 void OnDeviceReset(IDirect3DDevice9* device) {
+    if (const SeUiDeviceEventFn resetCb = g_uiResetCb.load(std::memory_order_acquire)) {
+        resetCb();
+    }
     SE_PluginDispatchD3D9DeviceReset(device);
     se::overlay::MarkAllPostShadersDirty();
     se::overlay::RecordDeviceReset();
@@ -1314,6 +1485,7 @@ char __cdecl hk_R_AddDObjToScene(DObj* obj, void* cpose, int entnum, int renderF
             inst.radius = (obj->radius > 1.0f && obj->radius < 512.0f) ? obj->radius : 32.0f;
             std::memcpy(inst.color, hl.color, sizeof(inst.color));
             inst.through_walls = hl.through_walls;
+            inst.width = hl.width;
 
             const int numModels = static_cast<int>(static_cast<unsigned char>(obj->numModels));
             if (obj->models && numModels > 0 && numModels <= DOBJ_MAX_SUBMODELS) {
@@ -1353,6 +1525,9 @@ void __cdecl hk_R_RenderScene(refdef_s* refdef, int frameTime) {
                                        l.rgb[2] * l.intensity);
                 se::overlay::RecordDynamicLightSubmit();
             }
+        }
+        if (const SeWorldLightsFn worldLightsCb = g_worldLightsCb.load(std::memory_order_acquire)) {
+            worldLightsCb();
         }
 
         const bool hasHl = se::overlay::HasEntityHighlights();
@@ -1510,35 +1685,14 @@ void __cdecl Builtin_SE_FindLoadedImage() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_LoadPostShader() {
-    SE_EnsureSandboxRootConfigured();
     if (se::vm::GetNumParam(Inst) < 2) {
         se::vm::AddInt(0, Inst);
         return;
     }
     const char* name = se::vm::GetString(0, Inst);
     const char* relPath = se::vm::GetString(1, Inst);
-    if (!name || !*name || !relPath || !*relPath) {
-        se::vm::AddInt(0, Inst);
-        return;
-    }
-    std::filesystem::path absPath;
-    std::string reason;
-    if (!se::sfs::GlobalFs().ResolveReadableAsset(relPath, kShaderExts, absPath, &reason)) {
-        se::log::Warn("render", "SE_LoadPostShader rejected '%s': %s", relPath, reason.c_str());
-        se::vm::AddInt(0, Inst);
-        return;
-    }
-    std::ifstream ifs(absPath, std::ios::binary);
-    if (!ifs.is_open()) {
-        se::vm::AddInt(0, Inst);
-        return;
-    }
-    std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (src.empty() || src.size() > 262144u) {
-        se::vm::AddInt(0, Inst);
-        return;
-    }
-    se::vm::AddInt(se::overlay::RegisterPostShader(name, src, relPath) ? 1 : 0, Inst);
+    const int passOrder = ReadIntArg(Inst, 2, 0);
+    se::vm::AddInt(SE_RenderLoadPostShaderOrdered(name, relPath, passOrder) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1598,6 +1752,9 @@ void __cdecl Builtin_SE_GetRenderStats() {
     se::vm::AddArrayKeyInt("device_resets", static_cast<int>(se::overlay::GetDeviceResetCount()), Inst);
     se::vm::AddArrayKeyInt("outline_draws", static_cast<int>(se::overlay::GetOutlineDrawCount()), Inst);
     se::vm::AddArrayKeyInt("dynamic_lights", static_cast<int>(se::overlay::GetDynamicLightCount()), Inst);
+    se::vm::AddArrayKeyInt("depth_sampling_available", SE_RenderIsDepthSamplingAvailable() ? 1 : 0, Inst);
+    se::vm::AddArrayKeyInt("total_frames", static_cast<int>(g_totalPresentFrames.load(std::memory_order_relaxed)), Inst);
+    se::vm::AddArrayKeyInt("fastpath_skips", static_cast<int>(g_fastpathSkipFrames.load(std::memory_order_relaxed)), Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1721,6 +1878,52 @@ void __cdecl Builtin_SE_OverlayImage() {
         return;
     }
     se::vm::AddInt(se::overlay::UpsertImage(id, absPath, x, y, w, h, alpha, z) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_OverlaySprite() {
+    SE_EnsureSandboxRootConfigured();
+    if (se::vm::GetNumParam(Inst) < 10) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const char* id = se::vm::GetString(0, Inst);
+    const char* relPath = se::vm::GetString(1, Inst);
+    const float x = ReadNumArg(Inst, 2, 0.0f);
+    const float y = ReadNumArg(Inst, 3, 0.0f);
+    const float w = ReadNumArg(Inst, 4, 0.0f);
+    const float h = ReadNumArg(Inst, 5, 0.0f);
+    const int cols = ReadIntArg(Inst, 6, 1);
+    const int rows = ReadIntArg(Inst, 7, 1);
+    const float fps = ReadNumArg(Inst, 8, 12.0f);
+    const bool loop = ReadIntArg(Inst, 9, 1) != 0;
+    const float alpha = ReadNumArg(Inst, 10, 1.0f);
+    const int z = ReadIntArg(Inst, 11, 0);
+    if (!id || !relPath) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    std::filesystem::path absPath;
+    if (!se::sfs::GlobalFs().ResolveReadableAsset(relPath, kImageExts, absPath)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::overlay::UpsertSprite(
+        id, absPath, x, y, w, h, cols, rows, fps, loop, alpha, z, NowMs()) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_OverlaySetUV() {
+    if (se::vm::GetNumParam(Inst) < 5) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const char* id = se::vm::GetString(0, Inst);
+    const float u0 = ReadNumArg(Inst, 1, 0.0f);
+    const float v0 = ReadNumArg(Inst, 2, 0.0f);
+    const float u1 = ReadNumArg(Inst, 3, 1.0f);
+    const float v1 = ReadNumArg(Inst, 4, 1.0f);
+    se::vm::AddInt((id && se::overlay::SetOverlayUV(id, u0, v0, u1, v1)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1894,6 +2097,72 @@ void __cdecl Method_ClearEntityHighlight(scr_entref_t entref) {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ClearAllEntityHighlights() {
     se::overlay::ClearAllEntityHighlights();
+    se::vm::AddInt(1, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_SetEntityOutline() {
+    if (se::vm::GetNumParam(Inst) < 2) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    int entNum = -1;
+    if (se::vm::GetType(0, Inst) == se::vm::kVarInteger) {
+        entNum = se::vm::GetInt(0, Inst);
+    } else if (se::vm::GetType(0, Inst) == se::vm::kVarPointer) {
+        const auto ref = se::vm::GetEntityRef(0, Inst);
+        if (ref.classnum == 0u) entNum = ref.entnum;
+    }
+    float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    ReadColorVecAndAlpha(Inst, 1, 2, rgba);
+    const float width = ReadNumArg(Inst, 3, 1.0f);
+    const bool throughWalls = ReadIntArg(Inst, 4, 1) != 0;
+    se::vm::AddInt(SE_RenderSetEntityOutline(entNum, rgba[0], rgba[1], rgba[2], rgba[3], width, throughWalls) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Method_SE_SetEntityOutline(scr_entref_t entref) {
+    if (entref.classnum != 0u || se::vm::GetNumParam(Inst) < 1) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    ReadColorVecAndAlpha(Inst, 0, 1, rgba);
+    const float width = ReadNumArg(Inst, 2, 1.0f);
+    const bool throughWalls = ReadIntArg(Inst, 3, 1) != 0;
+    se::vm::AddInt(SE_RenderSetEntityOutline(entref.entnum, rgba[0], rgba[1], rgba[2], rgba[3], width, throughWalls) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_ClearEntityOutline() {
+    if (se::vm::GetNumParam(Inst) < 1) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    int entNum = -1;
+    if (se::vm::GetType(0, Inst) == se::vm::kVarInteger) {
+        entNum = se::vm::GetInt(0, Inst);
+    } else if (se::vm::GetType(0, Inst) == se::vm::kVarPointer) {
+        const auto ref = se::vm::GetEntityRef(0, Inst);
+        if (ref.classnum == 0u) entNum = ref.entnum;
+    }
+    SE_RenderClearEntityOutline(entNum);
+    se::vm::AddInt(1, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Method_SE_ClearEntityOutline(scr_entref_t entref) {
+    if (entref.classnum != 0u) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    SE_RenderClearEntityOutline(entref.entnum);
+    se::vm::AddInt(1, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_ClearAllEntityOutlines() {
+    SE_RenderClearAllEntityOutlines();
     se::vm::AddInt(1, Inst);
 }
 
@@ -2179,6 +2448,8 @@ void SE_RegisterRenderBuiltins() {
     regBoth("se_overlaytext",             (void*)&Builtin_SE_OverlayText<SCRIPTINSTANCE_SERVER>,             (void*)&Builtin_SE_OverlayText<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_overlaybar",              (void*)&Builtin_SE_OverlayBar<SCRIPTINSTANCE_SERVER>,              (void*)&Builtin_SE_OverlayBar<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_overlayimage",            (void*)&Builtin_SE_OverlayImage<SCRIPTINSTANCE_SERVER>,            (void*)&Builtin_SE_OverlayImage<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_overlaysprite",           (void*)&Builtin_SE_OverlaySprite<SCRIPTINSTANCE_SERVER>,           (void*)&Builtin_SE_OverlaySprite<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_overlaysetuv",            (void*)&Builtin_SE_OverlaySetUV<SCRIPTINSTANCE_SERVER>,            (void*)&Builtin_SE_OverlaySetUV<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_overlaysetvisible",       (void*)&Builtin_SE_OverlaySetVisible<SCRIPTINSTANCE_SERVER>,       (void*)&Builtin_SE_OverlaySetVisible<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_overlayremove",           (void*)&Builtin_SE_OverlayRemove<SCRIPTINSTANCE_SERVER>,           (void*)&Builtin_SE_OverlayRemove<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_overlayclear",            (void*)&Builtin_SE_OverlayClear<SCRIPTINSTANCE_SERVER>,            (void*)&Builtin_SE_OverlayClear<SCRIPTINSTANCE_CLIENT>);
@@ -2190,6 +2461,9 @@ void SE_RegisterRenderBuiltins() {
     regBoth("se_setentityhighlight",      (void*)&Builtin_SE_SetEntityHighlight<SCRIPTINSTANCE_SERVER>,      (void*)&Builtin_SE_SetEntityHighlight<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_clearentityhighlight",    (void*)&Builtin_SE_ClearEntityHighlight<SCRIPTINSTANCE_SERVER>,    (void*)&Builtin_SE_ClearEntityHighlight<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_clearallentityhighlights",(void*)&Builtin_SE_ClearAllEntityHighlights<SCRIPTINSTANCE_SERVER>,(void*)&Builtin_SE_ClearAllEntityHighlights<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_setentityoutline",        (void*)&Builtin_SE_SetEntityOutline<SCRIPTINSTANCE_SERVER>,        (void*)&Builtin_SE_SetEntityOutline<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_clearentityoutline",      (void*)&Builtin_SE_ClearEntityOutline<SCRIPTINSTANCE_SERVER>,      (void*)&Builtin_SE_ClearEntityOutline<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_clearallentityoutlines",  (void*)&Builtin_SE_ClearAllEntityOutlines<SCRIPTINSTANCE_SERVER>,  (void*)&Builtin_SE_ClearAllEntityOutlines<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_adddynamiclight",         (void*)&Builtin_SE_AddDynamicLight<SCRIPTINSTANCE_SERVER>,         (void*)&Builtin_SE_AddDynamicLight<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_cleardynamiclights",      (void*)&Builtin_SE_ClearDynamicLights<SCRIPTINSTANCE_SERVER>,      (void*)&Builtin_SE_ClearDynamicLights<SCRIPTINSTANCE_CLIENT>);
 
@@ -2208,9 +2482,17 @@ void SE_RegisterRenderBuiltins() {
     Register(Domain::ClientMethod, "setentityhighlight",   (void*)&Method_SetEntityHighlight<SCRIPTINSTANCE_CLIENT>);
     Register(Domain::ServerMethod, "clearentityhighlight", (void*)&Method_ClearEntityHighlight<SCRIPTINSTANCE_SERVER>);
     Register(Domain::ClientMethod, "clearentityhighlight", (void*)&Method_ClearEntityHighlight<SCRIPTINSTANCE_CLIENT>);
+    Register(Domain::ServerMethod, "se_setentityoutline",  (void*)&Method_SE_SetEntityOutline<SCRIPTINSTANCE_SERVER>);
+    Register(Domain::ClientMethod, "se_setentityoutline",  (void*)&Method_SE_SetEntityOutline<SCRIPTINSTANCE_CLIENT>);
+    Register(Domain::ServerMethod, "se_clearentityoutline",(void*)&Method_SE_ClearEntityOutline<SCRIPTINSTANCE_SERVER>);
+    Register(Domain::ClientMethod, "se_clearentityoutline",(void*)&Method_SE_ClearEntityOutline<SCRIPTINSTANCE_CLIENT>);
 
     se::script_reg::RegisterFeature("render_overlays");
     se::script_reg::RegisterFeature("post_shaders");
+    se::script_reg::RegisterFeature("multipass_post_shaders");
+    se::script_reg::RegisterFeature("depth_sampling");
+    se::script_reg::RegisterFeature("flipbook_sprites");
+    se::script_reg::RegisterFeature("entity_outlines");
     se::script_reg::RegisterFeature("image_swap");
     se::script_reg::RegisterFeature("stock_hud_control");
     se::script_reg::RegisterFeature("debug_draw");
@@ -2247,6 +2529,7 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
     bool sawSurfMatch = false;
     float hlColor[4]{1.0f, 1.0f, 1.0f, 1.0f};
     bool throughWalls = false;
+    float hlWidth = 1.0f;
     float bestDistSq = 1e30f;
 
     {
@@ -2280,6 +2563,7 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
                 bestDistSq = distSq;
                 std::memcpy(hlColor, inst.color, sizeof(hlColor));
                 throughWalls = inst.through_walls;
+                hlWidth = inst.width;
                 matched = true;
             }
         }
@@ -2396,6 +2680,9 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
         if (!g_outlineMaskDirty) {
             dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0x00000000u, 1.0f, 0);
             g_outlineMaskDirty = true;
+            g_activeOutlineWidth = hlWidth;
+        } else if (hlWidth > g_activeOutlineWidth) {
+            g_activeOutlineWidth = hlWidth;
         }
         const float maskCol[4] = {
             hlColor[0], hlColor[1], hlColor[2],
@@ -2465,6 +2752,71 @@ void SE_ShutdownRender(scriptInstance_t inst) {
         g_hasActiveOutlineDraws.store(false, std::memory_order_release);
     }
     g_outlineMaskDirty = false;
+    g_activeOutlineWidth = 1.0f;
     SE_ClearTagAtomCache();
     RefreshHealthHiddenFlag();
+}
+
+// =========================================================================
+// Wave 11 Exported Integration Hooks & C++ Helpers
+// =========================================================================
+
+void SE_RenderRegisterUiCallbacks(SeUiRenderFn onRender, SeUiDeviceEventFn onLost, SeUiDeviceEventFn onReset) {
+    g_uiRenderCb.store(onRender, std::memory_order_release);
+    g_uiLostCb.store(onLost, std::memory_order_release);
+    g_uiResetCb.store(onReset, std::memory_order_release);
+}
+
+void SE_RenderRegisterWorldLightsCallback(SeWorldLightsFn onSubmitLights) {
+    g_worldLightsCb.store(onSubmitLights, std::memory_order_release);
+}
+
+bool SE_RenderIsDepthSamplingAvailable() {
+    if (g_depthSamplingAvailable.load(std::memory_order_acquire)) {
+        return true;
+    }
+    IDirect3DTexture9* tex = nullptr;
+    bool isIntz = false;
+    const bool ok = QueryRetailFloatZTexture(tex, isIntz);
+    g_depthSamplingAvailable.store(ok, std::memory_order_release);
+    return ok;
+}
+
+bool SE_RenderSetEntityOutline(int entNum, float r, float g, float b, float a, float width, bool throughWalls) {
+    const float rgba[4] = {r, g, b, a};
+    return se::overlay::SetEntityHighlight(entNum, rgba, throughWalls, width);
+}
+
+void SE_RenderClearEntityOutline(int entNum) {
+    se::overlay::ClearEntityHighlight(entNum);
+}
+
+void SE_RenderClearAllEntityOutlines() {
+    se::overlay::ClearAllEntityHighlights();
+}
+
+bool SE_RenderLoadPostShaderOrdered(const char* id, const char* relPath, int passOrder) {
+    SE_EnsureSandboxRootConfigured();
+    if (!id || !*id || !relPath || !*relPath) {
+        return false;
+    }
+    std::filesystem::path absPath;
+    std::string reason;
+    if (!se::sfs::GlobalFs().ResolveReadableAsset(relPath, kShaderExts, absPath, &reason)) {
+        se::log::Warn("render", "SE_LoadPostShader rejected '%s': %s", relPath, reason.c_str());
+        return false;
+    }
+    std::ifstream ifs(absPath, std::ios::binary);
+    if (!ifs.is_open()) {
+        return false;
+    }
+    std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (src.empty() || src.size() > 262144u) {
+        return false;
+    }
+    return se::overlay::RegisterPostShader(id, src, relPath, passOrder);
+}
+
+std::uint64_t SE_GetTotalPresentFrames() {
+    return g_totalPresentFrames.load(std::memory_order_relaxed);
 }

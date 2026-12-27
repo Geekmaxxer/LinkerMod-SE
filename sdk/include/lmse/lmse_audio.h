@@ -25,6 +25,15 @@ typedef struct LmseAudioApi {
     int  (LMSE_CALL* Pause)(int handle);
     int  (LMSE_CALL* Resume)(int handle);
     int  (LMSE_CALL* IsPlaying)(int handle);
+
+    /* v2 DSP & interactive music helpers (tail-appended; check structSize) */
+    int   (LMSE_CALL* SetFilter)(int handleOrMaster, const char* type, float cutoffHz, float q);
+    int   (LMSE_CALL* ClearFilter)(int handleOrMaster);
+    int   (LMSE_CALL* SetReverb)(float wetMix, float roomSize, float damping);
+    void  (LMSE_CALL* ClearReverb)(void);
+    int   (LMSE_CALL* FadeVolume)(int handle, float targetVol, uint32_t durationMs, int stopAtEnd);
+    int   (LMSE_CALL* FadePitch)(int handle, float targetPitch, uint32_t durationMs);
+    float (LMSE_CALL* GetPeakLevel)(int handleOrMaster);
 } LmseAudioApi;
 
 #ifdef __cplusplus

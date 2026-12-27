@@ -2,10 +2,15 @@
 
 #include <cstdint>
 
+struct LmseHostApi;
+
 void SE_LoadPlugins();
 void SE_FlushPluginCommands();
 void SE_UnloadPlugins(bool processTerminating);
 void SE_PrintPluginsToConsole();
+
+const LmseHostApi* SE_GetPluginHostApiV1();
+const LmseHostApi* SE_GetPluginHostApiV2();
 
 // Fast-path native plugin event dispatchers (zero-overhead atomic check when no plugin subscribed)
 void SE_PluginDispatchMapLoad(const char* mapName);

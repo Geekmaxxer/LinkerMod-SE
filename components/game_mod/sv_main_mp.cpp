@@ -1,4 +1,7 @@
 #include "stdafx.h"
+#include "se_coop_bridge.hpp"
+#include "se_ui_bridge.hpp"
+#include "se_world_bridge.hpp"
 
 // /server_mp/sv_main_mp.cpp:542
 client_t *SV_FindClientByAddress(netadr_t from, int qport)
@@ -103,6 +106,9 @@ void SV_CheckTimeouts()
 void SV_PostFrame(bool FrameTimeout)
 {
 	RadiantRemoteUpdate();								//
+	SE_UiTickEvents();
+	SE_CoopTickTimeouts();
+	SE_TickWorldFrame();
 	// ((void(__cdecl *)(int))0x00000000)(0);			// Scr_UpdateDebugger
 	((void(__cdecl *)())0x004BC500)();					// SV_ProcessPendingSaves
 	SV_CheckTimeouts();									//

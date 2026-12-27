@@ -3,12 +3,16 @@
 #include "se_plugin_bridge.hpp"
 #include "se_audio_bridge.hpp"
 #include "se_autoload.hpp"
+#include "se_coop_bridge.hpp"
+#include "se_debug_bridge.hpp"
 #include "se_gameplay_bridge.hpp"
 #include "se_input_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
 #include "se_telemetry.hpp"
+#include "se_ui_bridge.hpp"
+#include "se_world_bridge.hpp"
 
 #include "../se_core/se_event_registry.hpp"
 #include "../se_core/se_gameplay_state.hpp"
@@ -141,9 +145,13 @@ void __cdecl hk_Scr_ShutdownSystem(scriptInstance_t inst, unsigned int sys, int 
         SE_ShutdownInput(inst);
         SE_ShutdownAudio(inst);
         SE_ShutdownGameplay(inst);
+        SE_ShutdownWorld(inst);
+        SE_ShutdownCoop(inst);
     }
 
     if (inst == SCRIPTINSTANCE_SERVER || inst == SCRIPTINSTANCE_CLIENT) {
+        SE_ShutdownDebug(inst);
+        SE_ShutdownUi(inst);
         SE_PluginDispatchMapShutdown(static_cast<int>(inst), static_cast<int>(sys));
         const auto detoursBefore = se::detours::ActiveDetourCount(static_cast<int>(inst));
         const auto listenersBefore = se::events::TotalListenerCount(static_cast<int>(inst));
@@ -204,6 +212,12 @@ void __cdecl hk_G_Damage(gentity_s* targ, gentity_s* inflictor, gentity_s* attac
                 return;
             }
         }
+    }
+
+    // Per-entity / per-hitloc damage multipliers (O(1) atomic fast-path when inactive)
+    damage = SE_WorldApplyHitlocDamageScale(*reinterpret_cast<const int*>(targ), hitLoc, damage);
+    if (damage <= 0) {
+        return;
     }
 
     if (!se::events::HasListeners(se::events::EventType::PlayerDamagePre) &&
@@ -364,6 +378,10 @@ void __cdecl hk_ClientCommand(int clientNum) {
             se::vm::SV_Cmd_ArgvBuffer(1, chanBuf, static_cast<int>(sizeof(chanBuf)));
             se::vm::SV_Cmd_ArgvBuffer(2, payloadBuf, static_cast<int>(sizeof(payloadBuf)));
             const std::string unescaped = se::events::UnescapeNetPayload(payloadBuf);
+
+            if (SE_CoopHandleServerCmd(clientNum, chanBuf, unescaped.c_str())) {
+                return;
+            }
 
             if (se::events::ValidateChannelName(chanBuf)) {
                 SE_PluginDispatchNetMessage(0, clientNum, chanBuf, unescaped.c_str());
@@ -567,6 +585,10 @@ bool SE_HandleServerCommand(int cmd) {
 
     const char* channel = argv[1] ? argv[1] : "";
     const std::string payload = (argc >= 3 && argv[2]) ? se::events::UnescapeNetPayload(argv[2]) : std::string{};
+
+    if (SE_CoopHandleClientCmd(channel, payload.c_str())) {
+        return true;
+    }
 
     if (se::events::ValidateChannelName(channel)) {
         SE_PluginDispatchNetMessage(1, 0, channel, payload.c_str());

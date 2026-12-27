@@ -58,6 +58,13 @@ typedef struct LmseRenderApi {
     int  (LMSE_CALL* GetEntityTagOrigin)(int entNum, const char* tagName, float outOrigin[3]);
     int  (LMSE_CALL* AddDynamicLight)(const float origin[3], const float rgb[3], float radius, float intensity, uint32_t durationMs);
     void (LMSE_CALL* ClearDynamicLights)(void);
+
+    /* v2 renderer peak helpers (tail-appended; check structSize) */
+    int  (LMSE_CALL* LoadPostShaderOrdered)(const char* id, const char* relPath, int32_t passOrder);
+    int  (LMSE_CALL* IsDepthSamplingAvailable)(void);
+    int  (LMSE_CALL* SetEntityOutline)(int entNum, const float rgb[3], float alpha, float width, int throughWalls);
+    int  (LMSE_CALL* ClearEntityOutline)(int entNum);
+    void (LMSE_CALL* ClearAllEntityOutlines)(void);
 } LmseRenderApi;
 
 #ifdef __cplusplus

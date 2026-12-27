@@ -147,6 +147,34 @@ void ProjectVirtual640x480(float x, float y, std::uint8_t /*alignOrg*/, std::uin
     }
 }
 
+void ComputeFlipbookUV(int cols, int rows, float fps, bool loop,
+                       std::uint64_t startMs, std::uint64_t nowMs,
+                       float& outU0, float& outV0, float& outU1, float& outV1) {
+    const int safeCols = (cols > 0) ? cols : 1;
+    const int safeRows = (rows > 0) ? rows : 1;
+    const int totalFrames = safeCols * safeRows;
+
+    int frameIdx = 0;
+    if (fps > 0.0f && totalFrames > 1) {
+        const std::uint64_t elapsedMs = (nowMs >= startMs) ? (nowMs - startMs) : 0u;
+        const double raw = (static_cast<double>(elapsedMs) * static_cast<double>(fps)) / 1000.0;
+        const auto rawFrame = static_cast<std::uint64_t>(raw >= 0.0 ? std::floor(raw) : 0.0);
+        if (loop) {
+            frameIdx = static_cast<int>(rawFrame % static_cast<std::uint64_t>(totalFrames));
+        } else {
+            const auto maxFrame = static_cast<std::uint64_t>(totalFrames - 1);
+            frameIdx = static_cast<int>(rawFrame < maxFrame ? rawFrame : maxFrame);
+        }
+    }
+
+    const int col = frameIdx % safeCols;
+    const int row = frameIdx / safeCols;
+    outU0 = static_cast<float>(col) / static_cast<float>(safeCols);
+    outU1 = static_cast<float>(col + 1) / static_cast<float>(safeCols);
+    outV0 = static_cast<float>(row) / static_cast<float>(safeRows);
+    outV1 = static_cast<float>(row + 1) / static_cast<float>(safeRows);
+}
+
 std::uint32_t ParseHudComponent(std::string_view name) {
     const std::string low = ToLowerAscii(name);
     if (low == "all") return kHudAll;
@@ -401,6 +429,55 @@ bool UpsertImage(std::string_view id, const std::filesystem::path& absPath,
     return true;
 }
 
+bool UpsertSprite(std::string_view id, const std::filesystem::path& absPath,
+                  float x, float y, float w, float h, int cols, int rows,
+                  float fps, bool loop, float alpha, int zOrder, std::uint64_t nowMs) {
+    if (id.empty() || absPath.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    std::string key(id);
+    if (g_overlays.find(key) == g_overlays.end() && g_overlays.size() >= kMaxOverlays) {
+        return false;
+    }
+    OverlayItem item{};
+    item.id = key;
+    item.kind = OverlayKind::Sprite;
+    item.x = x;
+    item.y = y;
+    item.w = w;
+    item.h = h;
+    item.color[0] = item.color[1] = item.color[2] = 1.0f;
+    item.color[3] = Clamp01(alpha);
+    item.image_abs_path = absPath;
+    item.z_order = zOrder;
+    item.visible = true;
+    item.cols = (cols > 0) ? cols : 1;
+    item.rows = (rows > 0) ? rows : 1;
+    item.fps = (fps > 0.0f) ? fps : 0.0f;
+    item.loop = loop;
+    item.start_ms = nowMs;
+    item.u0 = 0.0f;
+    item.v0 = 0.0f;
+    item.u1 = 1.0f;
+    item.v1 = 1.0f;
+    item.has_custom_uv = false;
+    g_overlays[key] = std::move(item);
+    RefreshHasWorkLocked();
+    return true;
+}
+
+bool SetOverlayUV(std::string_view id, float u0, float v0, float u1, float v1) {
+    if (id.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    auto it = g_overlays.find(std::string(id));
+    if (it == g_overlays.end()) return false;
+    it->second.u0 = Clamp01(u0);
+    it->second.v0 = Clamp01(v0);
+    it->second.u1 = Clamp01(u1);
+    it->second.v1 = Clamp01(v1);
+    it->second.has_custom_uv = true;
+    return true;
+}
+
 bool SetOverlayVisible(std::string_view id, bool visible) {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     auto it = g_overlays.find(std::string(id));
@@ -522,7 +599,7 @@ void ClearWorldPrimitives() {
     RefreshHasWorkLocked();
 }
 
-bool SetEntityHighlight(int entNum, const float color[4], bool throughWalls) {
+bool SetEntityHighlight(int entNum, const float color[4], bool throughWalls, float width) {
     if (entNum < 0 || entNum >= 1024 || !color) return false;
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (g_entityHighlights.find(entNum) == g_entityHighlights.end() &&
@@ -533,6 +610,7 @@ bool SetEntityHighlight(int entNum, const float color[4], bool throughWalls) {
     h.ent_num = entNum;
     for (int i = 0; i < 4; ++i) h.color[i] = Clamp01(color[i]);
     h.through_walls = throughWalls;
+    h.width = std::isfinite(width) ? std::max(0.25f, std::min(4.0f, width)) : 1.0f;
     g_entityHighlights[entNum] = h;
     RefreshHasWorkLocked();
     return true;
@@ -654,7 +732,8 @@ std::vector<UnlimitedHudEntry> SnapshotHudUnlimitedText() {
     return out;
 }
 
-bool RegisterPostShader(std::string_view name, std::string_view hlslSource, std::string_view relPath) {
+bool RegisterPostShader(std::string_view name, std::string_view hlslSource,
+                        std::string_view relPath, int passOrder) {
     if (name.empty() || hlslSource.empty()) return false;
     std::lock_guard<std::mutex> lock(g_stateMutex);
     const std::string key = ToLowerAscii(name);
@@ -665,6 +744,7 @@ bool RegisterPostShader(std::string_view name, std::string_view hlslSource, std:
     spec.name = key;
     spec.hlsl_source = std::string(hlslSource);
     spec.rel_path = std::string(relPath);
+    spec.pass_order = passOrder;
     spec.enabled = false;
     spec.dirty = true;
     spec.compiled_ok = false;
@@ -722,6 +802,7 @@ std::vector<PostShaderSpec> SnapshotPostShaders() {
         out.push_back(kv.second);
     }
     std::sort(out.begin(), out.end(), [](const PostShaderSpec& a, const PostShaderSpec& b) {
+        if (a.pass_order != b.pass_order) return a.pass_order < b.pass_order;
         return a.name < b.name;
     });
     return out;

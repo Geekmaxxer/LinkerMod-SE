@@ -202,7 +202,8 @@ void RemoveRefToObject(scriptInstance_t inst, unsigned int id) { kRemoveRefToObj
 bool ReadArrayOrStructChildren(scriptInstance_t inst, unsigned int parentId,
                                std::vector<ChildVarEntry>& outChildren) {
     outChildren.clear();
-    if (!IsVmActive(inst) || parentId == 0) return false;
+    if ((inst != SCRIPTINSTANCE_SERVER && inst != SCRIPTINSTANCE_CLIENT) ||
+        parentId == 0 || gScrVarPub[inst].programBuffer == nullptr) return false;
     const auto* varBase = *reinterpret_cast<const std::uint8_t* const*>(
         kScrVarGlobAddr + static_cast<std::size_t>(inst) * 0x80u);
     if (!varBase) return false;
@@ -222,6 +223,7 @@ bool ReadArrayOrStructChildren(scriptInstance_t inst, unsigned int parentId,
         const std::uint32_t name = word8 >> 8;
 
         ChildVarEntry entry{};
+        entry.rawName = name;
         entry.valueType = valType;
         std::memcpy(&entry.u, child + 0x04u, sizeof(VariableUnion));
 

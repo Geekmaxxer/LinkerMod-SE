@@ -7,8 +7,9 @@
 extern "C" {
 #endif
 
-#define LMSE_API_VERSION     1u
-#define LMSE_VERSION_MAJOR   1u
+#define LMSE_API_VERSION_MIN 1u
+#define LMSE_API_VERSION     2u
+#define LMSE_VERSION_MAJOR   2u
 #define LMSE_VERSION_MINOR   0u
 #define LMSE_VERSION_PATCH   0u
 #define LMSE_VERSION_PACKED  ((LMSE_VERSION_MAJOR << 16) | (LMSE_VERSION_MINOR << 8) | (LMSE_VERSION_PATCH))
@@ -28,10 +29,10 @@ struct LmseHostApi;
 
 typedef struct LmsePluginInfo {
     uint32_t    structSize;   /* Must be set to sizeof(LmsePluginInfo) */
-    uint32_t    apiVersion;   /* Must match LMSE_API_VERSION (1) */
+    uint32_t    apiVersion;   /* 1 (v1 compat shim) or LMSE_API_VERSION (2) */
     const char* name;         /* Unique ASCII identifier (required) */
     const char* author;       /* Optional author string */
-    const char* version;      /* Optional semver string, e.g. "1.0.0" */
+    const char* version;      /* Optional semver string, e.g. "2.0.0" */
     const char* description;  /* Optional short description */
     uint32_t    flags;        /* Bitmask of LMSE_PLUGIN_FLAG_* */
 } LmsePluginInfo;

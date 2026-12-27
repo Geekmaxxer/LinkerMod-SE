@@ -1,6 +1,6 @@
 # LinkerMod-SE GSC API Reference
 
-LinkerMod-SE exposes **211 server GSC functions** and **33 server entity/player/actor/HUD methods** without modifying stock BO1 `.gsc` scripts. All behavior-altering hooks remain dormant on vanilla and legacy mods until opted in.
+LinkerMod-SE exposes **277 server GSC functions** and **63 server entity/player/actor/HUD methods** without modifying stock BO1 `.gsc` scripts. All behavior-altering hooks remain dormant on vanilla and legacy mods until opted in.
 
 ## 1. Mod Manifest (`mods/<active_mod>/lmse.json`) & Loose Script Autoload
 
@@ -300,3 +300,97 @@ All hooks take a zero-overhead fast-path pass-through when inactive and reset to
 - **PathNode Functions:**
   - `SE_GetAllPathNodes()` -> array of all level pathnodes
   - `SE_ConnectPathNodes(nodeA, nodeB)` / `SE_DisconnectPathNodes(nodeA, nodeB)` (bounds-checked against retail `pathLinkInfoArray`)
+
+---
+
+## 12. Live Hot-Reload & VM Introspection
+
+- `SE_ReloadScript(relPath)` -> bool (live-recompiles a loose `.gsc` or `.csc` file under the active mod and rebinds live function entries and `ReplaceFunc`/`HookFunc` chains without `map_restart`; fails closed on compile errors while preserving running bytecode)
+- `SE_DebugGetThreadCount()` -> int (active server VM fiber count)
+- `SE_DebugInspectEntity(ent)` / `ent SE_DebugInspectEntity()` -> associative struct (`entnum`, `inuse`, `health`, `classname`, `origin`, `angles`, `script_field_count`, plus live entity script fields)
+
+---
+
+## 13. Native Dear ImGui Mod UI (`SE_UI_*`)
+
+All windows render after clean pre-overlay screenshots and post-process shaders, survive `vid_restart`, capture cursor cleanly when visible, and auto-clear on map unload.
+
+- **Windows & Themes:**
+  - `SE_UI_CreateWindow(id, title, x, y, w, h, [flags])` -> bool
+  - `SE_UI_DestroyWindow(id)` / `SE_UI_ClearAll()` -> bool
+  - `SE_UI_SetVisible(id, visibleBool)` / `SE_UI_SetRect(id, x, y, w, h)` / `SE_UI_SetTitle(id, title)` -> bool
+  - `SE_UI_SetTheme(themeNameOrStruct)` -> bool
+  - `SE_UI_OnEvent(winId, callback)` -> int handle (`callback(winId, widgetId, eventType, value)`)
+- **Widgets:**
+  - `SE_UI_AddText(winId, widgetId, text, [colorVec])`
+  - `SE_UI_AddButton(winId, widgetId, label)`
+  - `SE_UI_AddSlider(winId, widgetId, label, minVal, maxVal, initVal)`
+  - `SE_UI_AddCheckbox(winId, widgetId, label, initBool)`
+  - `SE_UI_AddCombo(winId, widgetId, label, itemsArray, initIdx)`
+  - `SE_UI_AddProgressBar(winId, widgetId, fraction, [overlayText])`
+  - `SE_UI_AddImage(winId, widgetId, imagePath, w, h)`
+  - `SE_UI_AddSeparator(winId, widgetId)`
+  - `SE_UI_AddTabBar(winId, barId)` / `SE_UI_AddTab(winId, barId, tabId, label)`
+  - `SE_UI_AddRadialWheel(winId, widgetId, labelsArray, [radiusPx])`
+  - `SE_UI_SetWidgetText(winId, widgetId, text)` / `SE_UI_SetWidgetValue(winId, widgetId, val)` / `SE_UI_GetWidgetValue(winId, widgetId)` / `SE_UI_RemoveWidget(winId, widgetId)`
+
+---
+
+## 14. Chunked 64 KiB Co-op NetBus & Per-Client Targeting
+
+- **Large Reliable Payloads (up to 64 KiB, CRC32-verified, ACK-paced):**
+  - `SE_SendToClientLarge(playerOrClientNum, channel, payload)` / `player SE_SendToClientLarge(channel, payload)` -> bool
+  - `SE_BroadcastToClientsLarge(channel, payload)` -> bool
+- **Session Queries:**
+  - `SE_GetClientCount()` / `SE_GetMaxClients()` -> int
+  - `SE_GetClientPing(playerOrClientNum)` -> int ms
+  - `SE_GetClientName(playerOrClientNum)` -> string
+  - `player SE_IsHost()` -> bool
+- **Per-Client Targeted Visual & UI Methods:**
+  - `player SE_OverlayRect(...)` / `player SE_OverlayText(...)` / `player SE_OverlayBar(...)` / `player SE_OverlayImage(...)` / `player SE_OverlayRemove(id)` / `player SE_OverlayClear()`
+  - `player SE_UI_CreateWindow(...)` / `player SE_UI_SetVisible(id, visibleBool)`
+  - `player SE_SetShaderEnabled(name, enabledBool)` / `player SE_SetShaderParam(name, slot, x, y, z, w)`
+  - `player SE_SetStockHudHidden(component, hiddenBool)`
+
+---
+
+## 15. AI/XAnim Blending, Projectiles, Per-Hitloc Damage, Swept Traces, Lights & Atmosphere
+
+- **AI & XAnim Blending:**
+  - `ent SE_PlayAnim(animName, [goalWeight, blendTime, rate])` / `ent SE_ClearAnim([blendTime])`
+  - `ent SE_SetAnimRate(rate)` / `ent SE_SetAnimTime(normTime)`
+  - `SE_GetAnimLength(animName)` / `ent SE_GetAnimLength(animName)` -> float seconds
+  - `actor SE_SetAISightRange(dist)` / `actor SE_GetAISightRange()` / `actor SE_SetAIGoalRadius(radius)`
+- **Custom Projectiles:**
+  - `SE_SpawnProjectile(weaponName, origin, velocity, [ownerEnt])` -> projectile entity
+  - `SE_OnProjectileSpawn(callback)` / `SE_OnProjectileExplode(callback)` -> int handle
+- **Per-Hitloc Damage Multipliers:**
+  - `ent SE_SetHitlocDamageScale(hitLoc, scale)` / `ent SE_GetHitlocDamageScale(hitLoc)` / `ent SE_ClearHitlocDamageScales()`
+- **Swept Volume & Multi-Entity Traces:**
+  - `SE_TraceBox(start, end, mins, maxs, [ignoreEnt, contentMask])` -> trace struct
+  - `SE_TraceSphere(start, end, radius, [ignoreEnt, contentMask])` -> trace struct
+  - `SE_TraceAllEntities(start, end, mins, maxs, [contentMask])` -> array of hit structs
+- **Dynamic Omni Lights & Animated Tag Queries:**
+  - `SE_AddDynamicLight(origin, radius, rgbVec, [intensity, ttlMs])` / `SE_ClearDynamicLights()`
+  - `ent SE_AttachDynamicLight(tagName, radius, rgbVec, [intensity])` / `ent SE_DetachDynamicLight([tagName])`
+  - `ent SE_GetTagOrigin(tagName)` -> vector
+- **Atmosphere & Smooth Timescale (Auto-Reverting on Map Unload):**
+  - `SE_SetFog(startDist, halfDist, rgbVec, [maxOpacity, transitionMs])` / `SE_ResetFog()`
+  - `SE_SetSunColor(rgbVec, [intensity])` / `SE_SetSunDirection(anglesVec)` / `SE_ResetSun()`
+  - `SE_SetTimescaleSmooth(targetScale, [durationMs])`
+
+---
+
+## 16. Audio DSP v2, Multi-Pass HLSL, Flipbook Sprites & 3D XModel Outlines
+
+- **Zero-Allocation Audio DSP (Biquad Filters, Spatial Reverb, Fades, Multi-Stem Music & Metering):**
+  - `SE_AudioSetFilter(handle, typeStr, cutoffHz, [qFactor])` (`"lpf"`, `"hpf"`, `"bpf"`) / `SE_AudioClearFilter(handle)`
+  - `SE_AudioSetReverb(handle, wetMix, [roomSize, damping])` / `SE_AudioClearReverb(handle)`
+  - `SE_AudioAddReverbZone(zoneId, origin, radius, wetMix, [roomSize, damping])` / `SE_AudioClearReverbZones()`
+  - `SE_AudioFadeVolume(handle, targetVol, durationMs)` / `SE_AudioFadePitch(handle, targetPitch, durationMs)`
+  - `SE_AudioMusicCreateGroup(groupId, filePathsArray, [loopBool])` / `SE_AudioMusicSetStemVolume(groupId, stemIdx, vol, [fadeMs])` / `SE_AudioMusicCrossfade(groupId, fromIdx, toIdx, durationMs)` / `SE_AudioMusicStop(groupId)`
+  - `SE_AudioGetPeakLevel([handle])` -> float `[0..1]`
+- **Multi-Pass HLSL, Depth Buffer, Animated Flipbooks & 3D XModel Outlines:**
+  - `SE_LoadPostShader(name, relHlslPath, [passOrder, needsDepthBool])` (chains active shaders in ascending `passOrder` via ping-pong render targets; binds `$floatz`/`INTZ` depth to `s1` when `needsDepthBool` is `1`)
+  - `SE_OverlaySprite(id, imagePath, x, y, w, h, cols, rows, fps, [alpha, zOrder])` / `SE_OverlaySetUV(id, u0, v0, u1, v1)`
+  - `SE_SetEntityOutline(ent, rgbVec, [alpha, thicknessPx, throughWalls])` / `SE_ClearEntityOutline(ent)` / `SE_ClearAllEntityOutlines()`

@@ -56,6 +56,7 @@ Every XAsset pool expansion in LinkerMod-SE is audited against retail Steam `Bla
 - **Active Entities (`G_Spawn`):** `1,024` (`gentity_s` array `g_entities`, stride `0x34C`)
 - **Configstrings:** `3,112` (`sv.configstrings`)
 - **Script Local Variable Stack:** `96` locals per GSC/CSC function (`LOCAL_VAR_STACK_SIZE`)
+- **Co-op Client Slots (`com_maxclients`):** `4` in retail SP Zombies (`g_clients` / `svs.clients` / snapshot masks are statically dimensioned for 4 players; LinkerMod-SE keeps the retail 4-player ceiling intact and adds chunked 64 KiB reliable messaging across BO1's 512-byte reliable command cap)
 
 ---
 
@@ -98,4 +99,5 @@ fx = 1024
 | `se_memstats` | `PMem` low/high/total usage, compiler debug arena size, and server/client VM variable & thread counts |
 | `se_dumpthreads` | Active GSC/CSC VM fibers with exact 1-based `file:line:col` provenance |
 | `se_plugins` | Loaded native plugins with version, API level, scope, SHA-256, and fault status |
-| `se_devoverlay [0\|1]` | Toggleable in-game developer inspector HUD (0% overhead when closed) |
+| `se_reloadscript <path>` | Live-recompiles a loose `.gsc` or `.csc` file mid-match with automatic detour rebinding and syntax-error rollback |
+| `se_devoverlay [0\|1]` | Toggleable 6-tab ImGui developer inspector (`Overview`, `Asset Pools`, `Entities`, `GSC Threads`, `DVAR Explorer`, `Plugins`; 0% overhead when closed) |

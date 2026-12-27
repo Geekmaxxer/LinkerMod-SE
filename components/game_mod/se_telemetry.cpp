@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_plugin_bridge.hpp"
+#include "se_render_bridge.hpp"
 #include "se_telemetry.hpp"
 #include "se_vm_provenance.hpp"
 
@@ -8,10 +9,15 @@
 #include "../se_core/se_pools.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -77,6 +83,116 @@ bool g_onActiveServerLoaded = false;
 std::uint64_t g_onActiveSinceMs = 0;
 constexpr std::uintptr_t kClsStateAddr = 0x02910164u;
 constexpr int kCaActive = 10;
+
+// Headless-only local Named Pipe command & heartbeat server (zero overhead when LINKERMOD_SE_HEADLESS != 1)
+std::atomic<bool> g_probePipeStarted{false};
+std::mutex g_pipeCmdMutex;
+std::deque<std::string> g_pipeCmdQueue;
+std::atomic<std::uint32_t> g_pipeCmdPending{0u};
+
+int ReadDvarIntSafe(const char* name) {
+	if (!name) return 0;
+	const dvar_s* d = Dvar_FindVar(name);
+	if (!d) return 0;
+	if (d->type == DVAR_TYPE_BOOL) return d->current.enabled ? 1 : 0;
+	if (d->type == DVAR_TYPE_INT) return d->current.integer;
+	return 0;
+}
+
+void ProbePipeServerThread() {
+	char pipeName[128]{};
+	std::snprintf(pipeName, sizeof(pipeName), "\\\\.\\pipe\\lmse_probe_cmd_%lu",
+	              static_cast<unsigned long>(GetCurrentProcessId()));
+	se::log::Info("telemetry", "headless probe command pipe listening: %s", pipeName);
+	se::log::Flush();
+
+	for (;;) {
+		HANDLE hPipe = CreateNamedPipeA(
+			pipeName,
+			PIPE_ACCESS_DUPLEX,
+			PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+			4,
+			4096,
+			4096,
+			1000,
+			nullptr);
+		if (hPipe == INVALID_HANDLE_VALUE) {
+			Sleep(100);
+			continue;
+		}
+
+		const BOOL connected = ConnectNamedPipe(hPipe, nullptr)
+			? TRUE
+			: (GetLastError() == ERROR_PIPE_CONNECTED);
+		if (connected) {
+			char reqBuf[1024]{};
+			DWORD bytesRead = 0;
+			if (ReadFile(hPipe, reqBuf, sizeof(reqBuf) - 1u, &bytesRead, nullptr) && bytesRead > 0) {
+				reqBuf[bytesRead] = '\0';
+				std::string req(reqBuf, bytesRead);
+				while (!req.empty() && (req.back() == '\r' || req.back() == '\n' || req.back() == ' ')) {
+					req.pop_back();
+				}
+
+				std::string resp = "ERR unknown\n";
+				if (req == "HEARTBEAT") {
+					const auto frames = SE_GetTotalPresentFrames();
+					const int clPaused = ReadDvarIntSafe("cl_paused");
+					const int svPaused = ReadDvarIntSafe("sv_paused");
+					const int conn = *reinterpret_cast<const int*>(kClsStateAddr);
+					char out[192]{};
+					std::snprintf(out, sizeof(out), "OK frames=%llu cl_paused=%d sv_paused=%d conn=%d\n",
+					              static_cast<unsigned long long>(frames), clPaused, svPaused, conn);
+					resp = out;
+				} else if (req == "DUMPTHREADS") {
+					{
+						std::lock_guard<std::mutex> lock(g_pipeCmdMutex);
+						g_pipeCmdQueue.emplace_back("se_dumpthreads");
+						g_pipeCmdPending.store(static_cast<std::uint32_t>(g_pipeCmdQueue.size()), std::memory_order_release);
+					}
+					resp = "OK\n";
+				} else if (req.size() > 5u && req.compare(0u, 5u, "EXEC ") == 0) {
+					std::string cmd = req.substr(5u);
+					if (!cmd.empty()) {
+						{
+							std::lock_guard<std::mutex> lock(g_pipeCmdMutex);
+							g_pipeCmdQueue.push_back(cmd);
+							g_pipeCmdPending.store(static_cast<std::uint32_t>(g_pipeCmdQueue.size()), std::memory_order_release);
+						}
+						se::log::Info("pipe", "queued cmd='%s'", cmd.c_str());
+						se::log::Flush();
+						resp = "OK\n";
+					} else {
+						resp = "ERR empty\n";
+					}
+				}
+
+				DWORD written = 0;
+				WriteFile(hPipe, resp.data(), static_cast<DWORD>(resp.size()), &written, nullptr);
+				FlushFileBuffers(hPipe);
+			}
+		}
+
+		DisconnectNamedPipe(hPipe);
+		CloseHandle(hPipe);
+	}
+}
+
+void StartHeadlessProbePipeIfEnabled() {
+	if (g_probePipeStarted.load(std::memory_order_acquire)) {
+		return;
+	}
+	char envBuf[16]{};
+	const DWORD len = GetEnvironmentVariableA("LINKERMOD_SE_HEADLESS", envBuf, sizeof(envBuf));
+	if (len == 0 || envBuf[0] != '1') {
+		return;
+	}
+	bool expected = false;
+	if (!g_probePipeStarted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+		return;
+	}
+	std::thread(ProbePipeServerThread).detach();
+}
 
 std::uint32_t CountPoolUsedSafe(int type, const se::pools::PoolSpec& spec, std::uint32_t cap) {
 	void* poolPtr = DB_XAssetPool[type];
@@ -393,6 +509,22 @@ void SE_OnActiveMarkServerShutdown() {
 }
 
 void SE_TickOnActiveQueue() {
+	// Drain event-driven headless probe pipe commands on main engine thread (1 atomic load when idle)
+	if (g_pipeCmdPending.load(std::memory_order_acquire) != 0u) {
+		std::deque<std::string> pending;
+		{
+			std::lock_guard<std::mutex> lock(g_pipeCmdMutex);
+			pending.swap(g_pipeCmdQueue);
+			g_pipeCmdPending.store(0u, std::memory_order_release);
+		}
+		for (auto& cmd : pending) {
+			se::log::Info("pipe", "exec cmd='%s'", cmd.c_str());
+			se::log::Flush();
+			cmd.push_back('\n');
+			Cbuf_AddText(0, cmd.c_str());
+		}
+	}
+
 	if (g_onActiveQueue.empty()) {
 		return;
 	}
@@ -439,4 +571,5 @@ void SE_RegisterTelemetryCommands() {
 	Cmd_AddCommandInternal("se_onactive", Cmd_SE_OnActive_f, &g_cmdOnActive);
 	Cmd_AddCommandInternal("se_plugins", Cmd_SE_Plugins_f, &g_cmdPlugins);
 	se::log::Info("telemetry", "registered console commands: se_poolstats, se_entstats, se_stringstats, se_memstats, se_dumpthreads, se_onactive, se_plugins");
+	StartHeadlessProbePipeIfEnabled();
 }

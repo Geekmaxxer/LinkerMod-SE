@@ -2,16 +2,45 @@
 
 All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https://github.com/Nukem9/LinkerMod) (`72ee05b`).
 
-## [Unreleased]
+## [2.0.0] - 2026-12-26
 
 ### Added
-- **Plugin Render Context Fields (`LmseRenderDrawInfo`):** Appended backwards-compatible `connState`, `isPaused`, and `keyCatchers` fields (guarded by `structSize`) so native D3D9 render plugins can gate overlays cleanly across menu, loading, and pause transitions.
-- **Per-Frame Entity & View State Queries (`LmseRenderApi`):** Appended backwards-compatible `GetEntityOrigin` (preferring client-interpolated `centity_s` `pose.origin` with `g_entities` fallback) and `GetLocalPlayerViewState` (live camera origin, forward vector, and melee `weaponstate` check) so native render plugins can track world-space entities and local player state at full render framerate.
+
+#### Live Script Hot-Reload & Zero-Overhead VM Debugger
+- **Live Loose-Script Hot-Reload (`se_reloadscript` / `SE_ReloadScript`):** Recompiles edited loose `.gsc` and `.csc` files mid-match into the expanded compiler arena and automatically rebinds live function entries and `ReplaceFunc` / `HookFunc` chains without restarting the map. Fails closed on syntax or compile errors with exact `file:line:col` diagnostics while leaving previously running bytecode intact.
+- **Zero-Overhead Live VM Debugger & Introspection:** Atomic fast-path (`0%` cost when detached) opcode hook with `file:line` breakpoints, `Continue` / `StepOver` / `StepInto` / `StepOut` stepping, safe paused Win32 message pump, live thread/stack/local-variable/entity-field readback (`SE_DebugGetThreadCount`, `SE_DebugInspectEntity`), and real-time console output tapping.
+- **Debugger SDK Contract (`sdk/include/lmse/lmse_debug.h`):** Exposes `LmseDebugApi` for external IDE and debugger bridge plugins (breakpoints, stepping, hot-reload, local/entity inspection, console output callbacks, and live telemetry snapshots).
+
+#### Native Dear ImGui Mod UI Framework (`SE_UI_*` & `LmseUiApi`)
+- Integrated **Dear ImGui v1.91.8** (D3D9 + Win32 backends) strictly after clean pre-overlay screenshots and post-process shaders, with full `R_ResetDevice` (`vid_restart`) device-reset safety and a zero-overhead fast path when all UI windows and inspectors are closed.
+- Added 23 declarative GSC & CSC UI builtins (`SE_UI_CreateWindow`, `DestroyWindow`, `SetVisible`, `SetRect`, `SetTitle`, `SetTheme`, `AddText`, `AddButton`, `AddSlider`, `AddCheckbox`, `AddCombo`, `AddProgressBar`, `AddImage`, `AddSeparator`, `AddTabBar`, `AddTab`, `AddRadialWheel`, `SetWidgetText`, `SetWidgetValue`, `GetWidgetValue`, `RemoveWidget`, `ClearAll`, `OnEvent`) with automatic cursor capture, ESC pause menu interoperability, and map-shutdown teardown.
+- Upgraded `se_devoverlay` to a 6-tab live ImGui **Dev Inspector** (`Overview`, `Asset Pools`, `Entities`, `GSC Threads`, `DVAR Explorer`, `Plugins`) and exposed shared ImGui context access to C++ plugins via `sdk/include/lmse/lmse_ui.h` (`LmseUiApi`).
+
+#### Next-Gen Co-op Networking & Per-Client Targeting
+- **Chunked Reliable 64 KiB Co-op NetBus (`SE_SendToClientLarge`, `SE_BroadcastToClientsLarge`, `SE_SendToServerLarge`):** Supports reliable payloads up to 64 KiB across BO1's 512-byte reliable command cap using sequence IDs, CRC32 validation, closed-loop client ACK pacing, per-client quotas, and timeout eviction.
+- **Per-Client UI, Overlay, Shader & HUD Targeting:** Added player methods (`player SE_Overlay*`, `player SE_UI_CreateWindow` / `SetVisible`, `player SE_SetShaderEnabled` / `SetShaderParam`, `player SE_SetStockHudHidden`) to route visual updates to individual co-op clients cleanly.
+- **Co-op Session Queries & `lmse_net.h`:** Added `SE_GetClientCount`, `SE_GetMaxClients`, `SE_GetClientPing`, `SE_GetClientName`, and `player SE_IsHost`, plus `sdk/include/lmse/lmse_net.h` (`LmseNetApi`) for native plugins.
+
+#### AI/XAnim Blending, Custom Projectiles, Per-Hitloc Damage, Swept Traces & Atmosphere
+- **AI & XAnim Control:** Added `SE_PlayAnim`, `SE_SetAnimRate`, `SE_SetAnimTime`, `SE_GetAnimLength`, `SE_ClearAnim`, `SE_SetAISightRange`, `SE_GetAISightRange`, and `SE_SetAIGoalRadius`.
+- **Custom Projectiles & Callbacks:** Added `SE_SpawnProjectile` with `SE_OnProjectileSpawn` and `SE_OnProjectileExplode` event hooks.
+- **Per-Hitloc Damage Scaling & Swept Volume Traces:** Added per-entity hitloc multipliers (`SE_SetHitlocDamageScale`, `SE_GetHitlocDamageScale`, `SE_ClearHitlocDamageScales`) integrated into `G_Damage`, plus swept `SE_TraceBox`, `SE_TraceSphere`, and `SE_TraceAllEntities`.
+- **Dynamic Omni Lights, Tag Origins & Atmosphere:** Exposed `SE_AddDynamicLight`, `SE_ClearDynamicLights`, `SE_AttachDynamicLight`, `SE_DetachDynamicLight`, and `SE_GetTagOrigin` to both GSC and CSC, alongside auto-reverting `SE_SetFog`/`ResetFog`, `SE_SetSunColor`/`Direction`/`ResetSun`, and `SE_SetTimescaleSmooth`.
+
+#### Real-Time Audio DSP v2 & Visual/Renderer Peak
+- **Zero-Allocation Audio DSP Pipeline:** Added lock-free biquad LPF/HPF/BPF filters (`SE_AudioSetFilter`/`ClearFilter`), Schroeder/FDN reverb and 3D spatial reverb zones (`SE_AudioSetReverb`/`ClearReverb`/`AddReverbZone`/`ClearReverbZones`), smooth volume and pitch fades (`SE_AudioFadeVolume`/`FadePitch`), sample-accurate synchronized multi-stem music crossfading (`SE_AudioMusicCreateGroup`/`SetStemVolume`/`Crossfade`/`Stop`), and live RMS/peak metering (`SE_AudioGetPeakLevel`).
+- **Multi-Pass HLSL, Depth Buffer, Flipbook Sprites & 3D XModel Outlines:** Added multi-pass ping-pong HLSL `ps_3_0` shader chaining with `passOrder` and optional depth-buffer (`$floatz`/`INTZ` bound to `s1`) sampling, animated flipbook sprite sheets (`SE_OverlaySprite`, `SE_OverlaySetUV`), and GSC/CSC 3D XModel silhouette outlines (`SE_SetEntityOutline`, `SE_ClearEntityOutline`, `SE_ClearAllEntityOutlines`).
+
+#### Plugin SDK v2 (`LMSE_API_VERSION = 2`) with Binary-Compatible `v1` Shim
+- Promoted the native C/C++ Plugin SDK to **`LMSE_API_VERSION = 2`** across **12 C11/C++20 headers** (`lmse_debug.h`, `lmse_ui.h`, `lmse_net.h` added; `lmse_render.h` and `lmse_audio.h` extended via `structSize`), while maintaining a full backwards-compatible **`LMSE_API_VERSION = 1` shim** so existing v1.0.x native plugins continue loading alongside v2 plugins without recompilation.
+- **Plugin Render Context & Per-Frame Entity Queries (`LmseRenderApi`):** Appended backwards-compatible `connState`, `isPaused`, and `keyCatchers` fields to `LmseRenderDrawInfo`, plus `GetEntityOrigin`, `GetEntityTagOrigin`, `GetLocalPlayerViewState`, `AddDynamicLight`, and `ClearDynamicLights`.
+- Expanded total registered builtins to **277 server GSC functions**, **63 server methods**, **200 client CSC functions**, and **9 client methods** (`549` total).
 
 ### Fixed
 - **Graphical `CG_OwnerDraw` HUD Suppression:** Hooked retail graphical `CG_OwnerDraw` (`0x005ACCB0`) alongside `CG_OwnerDrawText` (`0x004CBF70`) and mapped graphical scorebar (`288`, `354`), action-slot (`290..297`), and compass (`150..159`, `170`, `180..188`) ownerDraw IDs so `SE_SetStockHudHidden` suppresses graphical widgets completely.
 - **`SE_OverlayText` Font Scaling:** Honored `font_scale` via a quantized, device-reset-safe `ID3DXFont` cache (`10..128px`) instead of drawing every text overlay at one fixed size.
 - **Active-Gameplay Overlay Gating:** Gated retained `SE_Overlay*` drawing on active unpaused gameplay (`CA_ACTIVE`, `cl_paused == 0`, `KEYCATCH_UI == 0`) so in-game overlays never bleed over main menus, loading screens, or the pause menu.
+- **Map-Specific Autoload Filtering:** Added `ShouldAutoloadScriptForMap` so map-prefixed autoload scripts only compile when their target map is active.
 
 ## [1.0.0] - 2026-12-20
 

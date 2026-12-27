@@ -90,19 +90,23 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="se_audio_dsp.hpp" />
     <ClInclude Include="se_audio_engine.hpp" />
     <ClInclude Include="se_compiler_arena.hpp" />
     <ClInclude Include="se_config.hpp" />
     <ClInclude Include="se_core.hpp" />
     <ClInclude Include="se_crash_report.hpp" />
+    <ClInclude Include="se_debugger.hpp" />
     <ClInclude Include="se_event_registry.hpp" />
     <ClInclude Include="se_executable.hpp" />
     <ClInclude Include="se_gameplay_state.hpp" />
+    <ClInclude Include="se_hotreload.hpp" />
     <ClInclude Include="se_plugin_host.hpp" />
     <ClInclude Include="se_input_state.hpp" />
     <ClInclude Include="se_json.hpp" />
     <ClInclude Include="se_log.hpp" />
     <ClInclude Include="se_manifest.hpp" />
+    <ClInclude Include="se_net_chunked.hpp" />
     <ClInclude Include="se_net_fixes.hpp" />
     <ClInclude Include="se_overlay_state.hpp" />
     <ClInclude Include="se_patch_guard.hpp" />
@@ -113,23 +117,29 @@
     <ClInclude Include="se_script_registry.hpp" />
     <ClInclude Include="se_sha256.hpp" />
     <ClInclude Include="se_stdlib.hpp" />
+    <ClInclude Include="se_ui_state.hpp" />
     <ClInclude Include="se_version.hpp" />
+    <ClInclude Include="se_world_ai_state.hpp" />
     <ClInclude Include="se_zone_routing.hpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="se_audio_dsp.cpp" />
     <ClCompile Include="se_audio_engine.cpp" />
     <ClCompile Include="se_compiler_arena.cpp" />
     <ClCompile Include="se_config.cpp" />
     <ClCompile Include="se_core.cpp" />
     <ClCompile Include="se_crash_report.cpp" />
+    <ClCompile Include="se_debugger.cpp" />
     <ClCompile Include="se_event_registry.cpp" />
     <ClCompile Include="se_executable.cpp" />
     <ClCompile Include="se_gameplay_state.cpp" />
+    <ClCompile Include="se_hotreload.cpp" />
     <ClCompile Include="se_plugin_host.cpp" />
     <ClCompile Include="se_input_state.cpp" />
     <ClCompile Include="se_json.cpp" />
     <ClCompile Include="se_log.cpp" />
     <ClCompile Include="se_manifest.cpp" />
+    <ClCompile Include="se_net_chunked.cpp" />
     <ClCompile Include="se_net_fixes.cpp" />
     <ClCompile Include="se_overlay_state.cpp" />
     <ClCompile Include="se_patch_guard.cpp" />
@@ -140,6 +150,8 @@
     <ClCompile Include="se_script_registry.cpp" />
     <ClCompile Include="se_sha256.cpp" />
     <ClCompile Include="se_stdlib.cpp" />
+    <ClCompile Include="se_ui_state.cpp" />
+    <ClCompile Include="se_world_ai_state.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

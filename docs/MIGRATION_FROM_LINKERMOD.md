@@ -13,7 +13,7 @@ LinkerMod-SE targets the pinned retail Steam PC executable:
 
 ## 2. Drop-In Installation Upgrade
 
-1. **Standard Launcher Mode (Recommended):** Copy `install/bin/*` from `LinkerMod-SE-v1.0.0.zip` into `<Black Ops>\bin\`, replacing upstream `game_mod.dll`, `launcher_ldr.exe`, `linker_pc.dll`, and tool DLLs. Launch using `bin\launcher_ldr.exe game_mod.dll ..\BlackOps.exe` as before.
+1. **Standard Launcher Mode (Recommended):** Copy `install/bin/*` from `LinkerMod-SE-v2.0.0.zip` into `<Black Ops>\bin\`, replacing upstream `game_mod.dll`, `launcher_ldr.exe`, `linker_pc.dll`, and tool DLLs. Launch using `bin\launcher_ldr.exe game_mod.dll ..\BlackOps.exe` as before.
 2. **Optional Direct-Launch Proxy Mode (`winmm.dll`):** To launch directly from Steam or `BlackOps.exe` without `launcher_ldr.exe`, copy `optional_proxy/winmm.dll` next to `BlackOps.exe`. Disable at any time by deleting `winmm.dll`, setting `LINKERMOD_SE_DISABLE=1`, or setting `enabled = 0` under `[Proxy]` in `linkermod-se/linkermod-se.ini`.
 
 ---
@@ -54,7 +54,7 @@ my_score_hook(points)
 
 Some advanced BO1 projects (such as ZMSaver) historically forked `game_mod.dll` directly and overloaded existing builtins like `SetDvar("zms_bind_...", ::callback)` to pass `VAR_FUNCTION` pointers into C++. Because stock `SetDvar` cannot cast a `VAR_FUNCTION` to a string, running such a mod's `mod.ff` without its custom `game_mod.dll` produces `cannot cast function to string` (identical behavior on both upstream LinkerMod and LinkerMod-SE).
 
-With LinkerMod-SE's **Native C/C++ Plugin SDK (`LMSE_API_VERSION = 1`)**, native mods no longer need to fork or replace `game_mod.dll`:
+With LinkerMod-SE's **Native C/C++ Plugin SDK (`LMSE_API_VERSION = 2`, with full binary compatibility for `LMSE_API_VERSION = 1` plugins)**, native mods no longer need to fork or replace `game_mod.dll`:
 - Compile your native logic as a standalone 32-bit x86 plugin DLL against `sdk/include/lmse/lmse_api.h`.
-- Register first-class GSC/CSC builtins via `api->script->RegisterServerFunction` and typed callbacks via `api->events` / `api->render` / `api->audio`.
-- Ship your DLL inside `mods/<your_mod>/plugins/` (or global `linkermod-se/plugins/`) so players can combine multiple native extensions cleanly on top of one shared LinkerMod-SE installation.
+- Register first-class GSC/CSC builtins via `api->script->RegisterServerFunction` and typed callbacks via `api->events`, `api->render`, `api->ui`, `api->audio`, `api->net`, or `api->debug`.
+- Ship your DLL inside `mods/<your_mod>/plugins/` (or global `linkermod-se/plugins/`) so players can combine multiple native extensions cleanly on top of one shared LinkerMod-SE installation. Existing v1.0.x plugins continue working unchanged alongside v2 plugins.

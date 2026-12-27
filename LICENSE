@@ -25,3 +25,4 @@ Third-Party Components:
 - Upstream LinkerMod (Nukem9 / SE2Dev, commit 72ee05b)
 - Detours / AsmJit / jsoncpp / miniz / pe_lib / semver / zlib (see components/shared/)
 - stb_vorbis by Sean Barrett (Public Domain / MIT, see components/shared/stb_vorbis.c)
+- Dear ImGui v1.91.8 by Omar Cornut (MIT, see components/shared/imgui/LICENSE.txt)

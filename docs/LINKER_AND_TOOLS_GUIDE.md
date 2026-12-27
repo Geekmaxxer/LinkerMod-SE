@@ -30,7 +30,7 @@ When iterating on gameplay scripts, HUD overlays, HLSL shaders, textures, or aud
 1. Create `mods/my_mod/lmse.json` and list your scripts under `"autoload_scripts"` (or place them under `mods/my_mod/scripts/zm/`, `scripts/sp/`, or `clientscripts/`).
 2. Put loose runtime media (`.png`, `.jpg`, `.dds`, `.hlsl`, `.wav`, `.ogg`, `.mp3`, `.flac`) inside `mods/my_mod/` (e.g., `assets/`, `shaders/`, `audio/`).
 3. Launch with `+set fs_game mods/my_mod`.
-4. Edit your `.gsc`, `.csc`, `.hlsl`, `.png`, or audio files on disk and run `map_restart` in the in-game console to test changes immediately.
+4. Edit your `.gsc`, `.csc`, `.hlsl`, `.png`, or audio files on disk and run `se_reloadscript <script_path>` mid-match to recompile and rebind functions live (with automatic compile-error rollback), or run `map_restart` for full-map script resets.
 
 ---
 
@@ -49,4 +49,4 @@ If you build FastFiles with **OpenAssetTools (OAT)** instead of (or alongside) l
 - **`bin/asset_viewer.dll`:** Launches with `launcher_ldr.exe asset_viewer.dll AssetViewer.exe`.
 - **Map & Server Tool DLLs:** `radiant_mod.dll`, `cod2map.dll` (including the `ConvertBSP_Post` heap buffer leak fix), `cod2rad.dll`, `path_mod.dll`, and `server_mod.dll` are modernized to MSVC C++20 (`Win32`) and ship alongside the runtime tools.
 
-> **Optional SDK Package (`LinkerMod-SE-SDK`):** If you want the standalone Python GSC/CSC static preflight linter (`lmse_gsc_audit.py` for checking the 96-local-variable limit and cross-file contracts) or automated test runner (`lmse_test.py`), download the `LinkerMod-SE-SDK` release archive from the GitHub Releases page.
+> **Optional SDK Package (`LinkerMod-SE-SDK`):** Download the `LinkerMod-SE-SDK` archive from GitHub Releases for all 12 C/C++ plugin headers (`sdk/include/lmse/`), the standalone CMake/Visual Studio plugin template, starter mod examples, the Python GSC/CSC static preflight linter (`lmse_gsc_audit.py` for checking the 96-local-variable limit and cross-file contracts), and the automated mod test runner (`lmse_test.py` with live diagnostics, contract validation, and render-artifact checks).

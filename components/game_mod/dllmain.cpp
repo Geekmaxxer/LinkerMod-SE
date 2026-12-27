@@ -6,13 +6,18 @@
 #include "../se_core/se_render_lifecycle.hpp"
 #include "se_audio_bridge.hpp"
 #include "se_autoload.hpp"
+#include "se_coop_bridge.hpp"
+#include "se_debug_bridge.hpp"
 #include "se_events.hpp"
 #include "se_gameplay_bridge.hpp"
 #include "se_plugin_bridge.hpp"
 #include "se_input_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_script_bridge.hpp"
+#include "se_ui_bridge.hpp"
 #include "se_vm_provenance.hpp"
+#include "se_world_bridge.hpp"
+#include "../se_core/se_ui_state.hpp"
 
 static std::string GameMod_BuildCrashContext()
 {
@@ -188,6 +193,20 @@ BOOL GameMod_Init(HMODULE hModule)
 	SE_InstallInputHooks();
 	SE_InstallAudioHooks();
 	SE_InstallGameplayHooks();
+	SE_InstallDebugHooks();
+	SE_InstallUiHooks();
+	SE_InstallCoopHooks();
+	SE_InstallWorldHooks();
+
+	SE_RenderRegisterUiCallbacks(&SE_UiRenderFrame, &SE_UiOnDeviceLost, &SE_UiOnDeviceReset);
+	SE_RenderRegisterWorldLightsCallback(&SE_WorldSubmitAttachedLights);
+	SE_CoopSetUiHandlers(
+		[](const char* id, const char* title, float x, float y, float w, float h, std::uint32_t flags) -> bool {
+			return se::ui::CreateUiWindow(id ? id : "", title ? title : "", x, y, w, h, flags, true, true, 0);
+		},
+		[](const char* id, bool visible) -> bool {
+			return se::ui::SetWindowVisible(id ? id : "", visible);
+		});
 	
 	//
 	// Add r_showTess
@@ -735,6 +754,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 	else if(ul_reason_for_call == DLL_PROCESS_DETACH)
 	{
 		SE_UnloadPlugins(lpReserved != nullptr);
+		SE_UninstallWorldHooks();
+		SE_UninstallCoopHooks();
+		SE_UninstallUiHooks();
+		SE_UninstallDebugHooks();
 		se::Shutdown();
 		ReShade_Free();
 		if (ReflectionsWereUpdated() && IsInjectionMode())

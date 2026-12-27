@@ -168,10 +168,14 @@ player SE_SetPlayerWeaponMod("m1911_zm", "reloadScale", 0.65);
 player SE_SetWeaponCamo("m1911_zm", "textures/upgraded_camo.png");
 ```
 
-### Sync Custom Features Across Co-op Players (Server <-> Client)
+### Sync Custom Features & Large Payloads Across Co-op Players (Server <-> Client)
 ```gsc
-// Server (.gsc): send structured updates to a specific player's client script
+// Server (.gsc): send small or chunked reliable payloads (up to 64 KiB) to a client
 SE_SendToClient(player, "ui_update", "wave=5|armor=100");
+SE_SendToClientLarge(player, "inventory_sync", bigJsonPayload);
+
+// Or route per-client overlays, shaders, and UI windows directly to one player
+player SE_OverlayText("status", "Shield Ready", 0.04, 0.04, 1.0, (0.3, 0.9, 1.0), 1.0, "left", 1);
 ```
 ```gsc
 // Client (.csc): listen and update client-side overlays, shaders, or audio
@@ -186,6 +190,34 @@ on_ui_update(channel, payload)
 }
 ```
 
+### Build Native Dear ImGui Mod Menus & Radial Wheels (`SE_UI_*`)
+```gsc
+open_shop_menu()
+{
+    SE_UI_CreateWindow("shop", "Armory Bench", 120, 100, 420, 320);
+    SE_UI_AddText("shop", "hdr", "Upgrade Your Loadout");
+    SE_UI_AddButton("shop", "buy_armor", "Buy Armor Plate (500 pts)");
+    SE_UI_AddSlider("shop", "fov_slider", "Camera FOV", 65.0, 120.0, 90.0);
+    SE_UI_OnEvent("shop", ::on_shop_event);
+    SE_UI_SetVisible("shop", 1);
+}
+
+on_shop_event(winId, widgetId, eventType, val)
+{
+    if (widgetId == "buy_armor" && eventType == "click")
+    {
+        // Grant armor cleanly without touching .menu files
+    }
+}
+```
+
+### Hot-Reload Loose Scripts Mid-Match (`se_reloadscript`)
+Edit any loose `.gsc` or `.csc` file in `mods/my_mod/` while playing, then run in the console:
+```text
+se_reloadscript scripts/zm/my_mod_main.gsc
+```
+LinkerMod-SE recompiles the file live and updates function pointers (and any `HookFunc` chains) immediately without restarting the map. If your edit has a syntax error, it prints the exact `file:line:col` error and keeps the previous working version running.
+
 ---
 
 ## 5. Debugging & Troubleshooting
@@ -197,9 +229,10 @@ on_ui_update(channel, payload)
   - `se_entstats` - inspect active entities against the `1,024` `G_Spawn` limit, grouped by classname/targetname.
   - `se_stringstats` - check script string table and configstring headroom.
   - `se_memstats` - check PMem, compiler arena size, and VM variable/thread counts.
+  - `se_reloadscript <path>` - live-recompile a loose `.gsc` or `.csc` file mid-match without restarting.
   - `se_dumpthreads` - dump active GSC/CSC threads with exact `file:line:col` locations.
   - `se_plugins` - list all loaded native C/C++ plugins and any SEH fault status.
-  - `se_devoverlay 1` - toggle the live in-game developer inspector overlay.
+  - `se_devoverlay 1` - toggle the 6-tab ImGui developer inspector (`Overview`, `Asset Pools`, `Entities`, `GSC Threads`, `DVAR Explorer`, `Plugins`).
 
 ---
 

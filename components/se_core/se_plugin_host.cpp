@@ -138,13 +138,18 @@ std::vector<PluginCandidate> DiscoverPluginPaths(
     return result;
 }
 
+bool IsSupportedApiVersion(std::uint32_t apiVersion) {
+    return apiVersion >= LMSE_API_VERSION_MIN && apiVersion <= LMSE_API_VERSION;
+}
+
 bool ValidatePluginInfo(const LmsePluginInfo& info, std::string& outError) {
     if (info.structSize < sizeof(LmsePluginInfo)) {
         outError = "LmsePluginInfo.structSize is smaller than sizeof(LmsePluginInfo)";
         return false;
     }
-    if (info.apiVersion != LMSE_API_VERSION) {
-        outError = "LmsePluginInfo.apiVersion mismatch (expected " +
+    if (!IsSupportedApiVersion(info.apiVersion)) {
+        outError = "LmsePluginInfo.apiVersion unsupported (supported " +
+                   std::to_string(LMSE_API_VERSION_MIN) + ".." +
                    std::to_string(LMSE_API_VERSION) + ", got " +
                    std::to_string(info.apiVersion) + ")";
         return false;
@@ -231,6 +236,27 @@ std::string GetPluginNameById(std::uint32_t pluginId) {
         if (p.id == pluginId) return p.name;
     }
     return "<unknown>";
+}
+
+std::uint32_t GetPluginApiVersionById(std::uint32_t pluginId) {
+    if (pluginId == 0u) return 0u;
+    std::lock_guard<std::mutex> lock(g_pluginMutex);
+    for (const auto& p : g_plugins) {
+        if (p.id == pluginId) return p.apiVersion;
+    }
+    return 0u;
+}
+
+std::uint32_t GetPluginApiVersion(std::string_view name) {
+    const std::string low = ToLowerAscii(name);
+    if (low.empty()) return 0u;
+    std::lock_guard<std::mutex> lock(g_pluginMutex);
+    for (const auto& p : g_plugins) {
+        if (!p.faulted && ToLowerAscii(p.name) == low) {
+            return p.apiVersion;
+        }
+    }
+    return 0u;
 }
 
 bool HasPlugin(std::string_view name) {

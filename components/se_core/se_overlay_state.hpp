@@ -54,6 +54,7 @@ enum class OverlayKind : std::uint8_t {
     Text = 1,
     Bar = 2,
     Image = 3,
+    Sprite = 4,
 };
 
 enum class TextAlign : std::uint8_t {
@@ -78,7 +79,21 @@ struct OverlayItem {
     std::filesystem::path image_abs_path;
     int z_order = 0;
     bool visible = true;
+
+    // Flipbook sprite sheet & custom sub-rect UV fields
+    int cols = 1;
+    int rows = 1;
+    float fps = 0.0f;
+    bool loop = true;
+    std::uint64_t start_ms = 0u;
+    float u0 = 0.0f;
+    float v0 = 0.0f;
+    float u1 = 1.0f;
+    float v1 = 1.0f;
+    bool has_custom_uv = false;
 };
+
+using OverlayElem = OverlayItem;
 
 enum class WorldPrimKind : std::uint8_t {
     Beam = 0,
@@ -103,6 +118,7 @@ struct EntityHighlight {
     int ent_num = -1;
     float color[4]{1.0f, 1.0f, 1.0f, 0.85f};
     bool through_walls = true;
+    float width = 1.0f;
 };
 
 struct DynamicLightItem {
@@ -118,11 +134,14 @@ struct PostShaderSpec {
     std::string hlsl_source;
     std::string rel_path;
     std::array<std::array<float, 4>, 16> params{};
+    int pass_order = 0;
     bool enabled = false;
     bool dirty = true;
     bool compiled_ok = false;
     std::string compile_error;
 };
+
+using PostShaderEntry = PostShaderSpec;
 
 struct ImageSwapRequest {
     std::string asset_name_lower;
@@ -143,6 +162,10 @@ bool WorldToScreen(const CameraSnapshot& cam, const float worldPos[3],
 
 void ProjectVirtual640x480(float x, float y, std::uint8_t alignOrg, std::uint8_t alignScreen,
                            float vpW, float vpH, float& outX, float& outY);
+
+void ComputeFlipbookUV(int cols, int rows, float fps, bool loop,
+                       std::uint64_t startMs, std::uint64_t nowMs,
+                       float& outU0, float& outV0, float& outU1, float& outV1);
 
 // Stock HUD component parsing & OwnerDraw mapping
 std::uint32_t ParseHudComponent(std::string_view name);
@@ -169,6 +192,10 @@ bool UpsertBar(std::string_view id, float x, float y, float w, float h,
                int zOrder = 0);
 bool UpsertImage(std::string_view id, const std::filesystem::path& absPath,
                  float x, float y, float w, float h, float alpha, int zOrder = 0);
+bool UpsertSprite(std::string_view id, const std::filesystem::path& absPath,
+                  float x, float y, float w, float h, int cols, int rows,
+                  float fps, bool loop, float alpha, int zOrder, std::uint64_t nowMs);
+bool SetOverlayUV(std::string_view id, float u0, float v0, float u1, float v1);
 bool SetOverlayVisible(std::string_view id, bool visible);
 bool RemoveOverlay(std::string_view id);
 void ClearOverlays();
@@ -187,7 +214,7 @@ std::vector<WorldPrimitive> PruneAndSnapshotWorldPrimitives(std::uint64_t nowMs)
 void ClearWorldPrimitives();
 
 // 3D Silhouette / Through-Wall Entity Highlights
-bool SetEntityHighlight(int entNum, const float color[4], bool throughWalls);
+bool SetEntityHighlight(int entNum, const float color[4], bool throughWalls, float width = 1.0f);
 bool ClearEntityHighlight(int entNum);
 void ClearAllEntityHighlights();
 bool HasEntityHighlights();
@@ -208,7 +235,12 @@ void ClearAllHudUnlimitedText();
 std::vector<UnlimitedHudEntry> SnapshotHudUnlimitedText();
 
 // Custom HLSL Post-Process Shaders
-bool RegisterPostShader(std::string_view name, std::string_view hlslSource, std::string_view relPath);
+bool RegisterPostShader(std::string_view name, std::string_view hlslSource,
+                        std::string_view relPath, int passOrder = 0);
+inline bool LoadPostShader(std::string_view id, std::string_view relPath,
+                           std::string_view source, int passOrder = 0) {
+    return RegisterPostShader(id, source, relPath, passOrder);
+}
 bool UnloadPostShader(std::string_view name);
 bool SetPostShaderEnabled(std::string_view name, bool enabled);
 bool SetPostShaderParam(std::string_view name, int slot, float x, float y, float z, float w);

@@ -74,6 +74,7 @@ struct ChildVarEntry {
     bool isIntKey = false;
     bool isStringKey = false;
     int intKey = 0;
+    std::uint32_t rawName = 0u;
     std::string stringKey;
     int valueType = kVarUndefined;
     VariableUnion u{};

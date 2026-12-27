@@ -1,13 +1,17 @@
 #include "stdafx.h"
 #include "se_script_bridge.hpp"
 #include "se_audio_bridge.hpp"
+#include "se_coop_bridge.hpp"
+#include "se_debug_bridge.hpp"
 #include "se_events.hpp"
 #include "se_gameplay_bridge.hpp"
 #include "se_input_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
+#include "se_ui_bridge.hpp"
 #include "se_vm_provenance.hpp"
+#include "se_world_bridge.hpp"
 
 #include "../se_core/se_event_registry.hpp"
 #include "../se_core/se_log.hpp"
@@ -558,6 +562,10 @@ void SE_InstallScriptExtenderHooks() {
     SE_RegisterInputBuiltins();
     SE_RegisterAudioBuiltins();
     SE_RegisterGameplayBuiltins();
+    SE_RegisterDebugBuiltins();
+    SE_RegisterUiBuiltins();
+    SE_RegisterCoopBuiltins();
+    SE_RegisterWorldBuiltins();
 
     auto& guard = se::GlobalPatchGuard();
 

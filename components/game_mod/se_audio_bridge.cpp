@@ -266,6 +266,215 @@ void __cdecl Builtin_SE_AudioIsPlaying() {
     se::vm::AddInt(se::audio::Engine().IsPlaying(h) ? 1 : 0, Inst);
 }
 
+// =========================================================================
+// Wave 11 DSP Engine v2 & Synchronized Interactive Music Builtins
+// =========================================================================
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioSetFilter() {
+    if (se::vm::GetNumParam(Inst) < 3) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const int handleOrMaster = ReadIntArg(Inst, 0, 0);
+    const char* typeStr = se::vm::GetString(1, Inst);
+    const float cutoffHz = ReadNumArg(Inst, 2, 1000.0f);
+    const float q = ReadNumArg(Inst, 3, 0.70710678f);
+    const bool ok = (typeStr && se::audio::Engine().SetFilter(handleOrMaster, typeStr, cutoffHz, q));
+    se::vm::AddInt(ok ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioClearFilter() {
+    const int handleOrMaster = ReadIntArg(Inst, 0, 0);
+    se::vm::AddInt(se::audio::Engine().ClearFilter(handleOrMaster) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioSetReverb() {
+    if (se::vm::GetNumParam(Inst) < 2) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const float wetMix = ReadNumArg(Inst, 0, 0.0f);
+    const float roomSize = ReadNumArg(Inst, 1, 0.5f);
+    const float damping = ReadNumArg(Inst, 2, 0.4f);
+    se::vm::AddInt(se::audio::Engine().SetReverb(wetMix, roomSize, damping) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioClearReverb() {
+    se::audio::Engine().ClearReverb();
+    se::vm::AddInt(1, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioAddReverbZone() {
+    if (se::vm::GetNumParam(Inst) < 5 ||
+        se::vm::GetType(1, Inst) != se::vm::kVarVector ||
+        se::vm::GetType(2, Inst) != se::vm::kVarVector) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    std::string zoneId;
+    if (se::vm::GetType(0, Inst) == se::vm::kVarString) {
+        const char* s = se::vm::GetString(0, Inst);
+        if (s) zoneId = s;
+    } else {
+        zoneId = std::to_string(ReadIntArg(Inst, 0, 0));
+    }
+    if (zoneId.empty()) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    float mins[3]{};
+    float maxs[3]{};
+    se::vm::GetVector(1, mins, Inst);
+    se::vm::GetVector(2, maxs, Inst);
+    const float wet = ReadNumArg(Inst, 3, 0.35f);
+    const float roomSize = ReadNumArg(Inst, 4, 0.6f);
+    const float damping = ReadNumArg(Inst, 5, 0.4f);
+    se::vm::AddInt(se::audio::Engine().AddReverbZone(zoneId, mins, maxs, wet, roomSize, damping) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioClearReverbZones() {
+    se::audio::Engine().ClearReverbZones();
+    se::vm::AddInt(1, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioFadeVolume() {
+    if (se::vm::GetNumParam(Inst) < 3) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const int handle = ReadIntArg(Inst, 0, 0);
+    const float targetVol = ReadNumArg(Inst, 1, 0.0f);
+    const int durMs = ReadIntArg(Inst, 2, 0);
+    const bool stopAtEnd = ReadIntArg(Inst, 3, 0) != 0;
+    const auto safeDur = static_cast<std::uint32_t>(durMs < 0 ? 0 : durMs);
+    se::vm::AddInt(se::audio::Engine().FadeVolume(handle, targetVol, safeDur, stopAtEnd) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioFadePitch() {
+    if (se::vm::GetNumParam(Inst) < 3) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const int handle = ReadIntArg(Inst, 0, 0);
+    const float targetPitch = ReadNumArg(Inst, 1, 1.0f);
+    const int durMs = ReadIntArg(Inst, 2, 0);
+    const auto safeDur = static_cast<std::uint32_t>(durMs < 0 ? 0 : durMs);
+    se::vm::AddInt(se::audio::Engine().FadePitch(handle, targetPitch, safeDur) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioMusicCreateGroup() {
+    SE_EnsureSandboxRootConfigured();
+    const unsigned int argc = se::vm::GetNumParam(Inst);
+    if (argc < 1u) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+
+    const int firstType = se::vm::GetType(0, Inst);
+    if (firstType == se::vm::kVarString) {
+        std::vector<std::filesystem::path> paths;
+        const unsigned int maxStems = (argc > static_cast<unsigned int>(se::audio::kMaxStemsPerGroup))
+            ? static_cast<unsigned int>(se::audio::kMaxStemsPerGroup) : argc;
+        for (unsigned int i = 0; i < maxStems; ++i) {
+            if (se::vm::GetType(i, Inst) != se::vm::kVarString) break;
+            const char* relPath = se::vm::GetString(i, Inst);
+            if (!relPath || !*relPath) {
+                se::vm::AddInt(0, Inst);
+                return;
+            }
+            std::filesystem::path absPath;
+            std::string reason;
+            if (!se::sfs::GlobalFs().ResolveReadableAsset(relPath, kAudioExts, absPath, &reason)) {
+                se::log::Warn("audio", "SE_AudioMusicCreateGroup rejected '%s': %s", relPath, reason.c_str());
+                se::vm::AddInt(0, Inst);
+                return;
+            }
+            paths.push_back(std::move(absPath));
+        }
+        const std::uint32_t gid = se::audio::Engine().CreateMusicGroupFromFiles(paths, 1.0f, true);
+        se::vm::AddInt(static_cast<int>(gid), Inst);
+        return;
+    }
+
+    if (firstType == se::vm::kVarInteger) {
+        std::vector<std::uint32_t> handles;
+        const unsigned int maxStems = (argc > static_cast<unsigned int>(se::audio::kMaxStemsPerGroup))
+            ? static_cast<unsigned int>(se::audio::kMaxStemsPerGroup) : argc;
+        for (unsigned int i = 0; i < maxStems; ++i) {
+            if (se::vm::GetType(i, Inst) != se::vm::kVarInteger) break;
+            const int h = se::vm::GetInt(i, Inst);
+            if (h <= 0) {
+                se::vm::AddInt(0, Inst);
+                return;
+            }
+            handles.push_back(static_cast<std::uint32_t>(h));
+        }
+        const std::uint32_t gid = se::audio::Engine().CreateMusicGroup(handles, true);
+        se::vm::AddInt(static_cast<int>(gid), Inst);
+        return;
+    }
+
+    se::vm::AddInt(0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioMusicSetStemVolume() {
+    if (se::vm::GetNumParam(Inst) < 3) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const auto gid = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
+    const int stemIdx = ReadIntArg(Inst, 1, -1);
+    if (stemIdx < 0) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const float vol = ReadNumArg(Inst, 2, 1.0f);
+    const int fadeMs = ReadIntArg(Inst, 3, 0);
+    const auto safeFade = static_cast<std::uint32_t>(fadeMs < 0 ? 0 : fadeMs);
+    se::vm::AddInt(se::audio::Engine().SetMusicStemVolume(
+        gid, static_cast<std::size_t>(stemIdx), vol, safeFade) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioMusicCrossfade() {
+    if (se::vm::GetNumParam(Inst) < 2) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const auto gid = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
+    const int activeStemIdx = ReadIntArg(Inst, 1, -1);
+    if (activeStemIdx < 0) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const int fadeMs = ReadIntArg(Inst, 2, 500);
+    const auto safeFade = static_cast<std::uint32_t>(fadeMs < 0 ? 0 : fadeMs);
+    se::vm::AddInt(se::audio::Engine().CrossfadeMusicGroup(
+        gid, static_cast<std::size_t>(activeStemIdx), safeFade) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioMusicStop() {
+    const auto gid = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
+    se::vm::AddInt(se::audio::Engine().StopMusicGroup(gid) ? 1 : 0, Inst);
+}
+
+template <scriptInstance_t Inst>
+void __cdecl Builtin_SE_AudioGetPeakLevel() {
+    const int handleOrMaster = ReadIntArg(Inst, 0, 0);
+    se::vm::AddFloat(se::audio::Engine().GetPeakLevel(handleOrMaster), Inst);
+}
+
 } // namespace
 
 void SE_InstallAudioHooks() {
@@ -328,9 +537,25 @@ void SE_RegisterAudioBuiltins() {
     regBoth("se_audiogetpositionms",     (void*)&Builtin_SE_AudioGetPositionMs<SCRIPTINSTANCE_SERVER>,     (void*)&Builtin_SE_AudioGetPositionMs<SCRIPTINSTANCE_CLIENT>);
     regBoth("se_audioisplaying",         (void*)&Builtin_SE_AudioIsPlaying<SCRIPTINSTANCE_SERVER>,         (void*)&Builtin_SE_AudioIsPlaying<SCRIPTINSTANCE_CLIENT>);
 
+    regBoth("se_audiosetfilter",         (void*)&Builtin_SE_AudioSetFilter<SCRIPTINSTANCE_SERVER>,         (void*)&Builtin_SE_AudioSetFilter<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audioclearfilter",       (void*)&Builtin_SE_AudioClearFilter<SCRIPTINSTANCE_SERVER>,       (void*)&Builtin_SE_AudioClearFilter<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audiosetreverb",         (void*)&Builtin_SE_AudioSetReverb<SCRIPTINSTANCE_SERVER>,         (void*)&Builtin_SE_AudioSetReverb<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audioclearreverb",       (void*)&Builtin_SE_AudioClearReverb<SCRIPTINSTANCE_SERVER>,       (void*)&Builtin_SE_AudioClearReverb<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audioaddreverbzone",     (void*)&Builtin_SE_AudioAddReverbZone<SCRIPTINSTANCE_SERVER>,     (void*)&Builtin_SE_AudioAddReverbZone<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audioclearreverbzones",  (void*)&Builtin_SE_AudioClearReverbZones<SCRIPTINSTANCE_SERVER>,  (void*)&Builtin_SE_AudioClearReverbZones<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audiofadevolume",        (void*)&Builtin_SE_AudioFadeVolume<SCRIPTINSTANCE_SERVER>,        (void*)&Builtin_SE_AudioFadeVolume<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audiofadepitch",         (void*)&Builtin_SE_AudioFadePitch<SCRIPTINSTANCE_SERVER>,         (void*)&Builtin_SE_AudioFadePitch<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audiomusiccreategroup",  (void*)&Builtin_SE_AudioMusicCreateGroup<SCRIPTINSTANCE_SERVER>,  (void*)&Builtin_SE_AudioMusicCreateGroup<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audiomusicsetstemvolume",(void*)&Builtin_SE_AudioMusicSetStemVolume<SCRIPTINSTANCE_SERVER>,(void*)&Builtin_SE_AudioMusicSetStemVolume<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audiomusiccrossfade",    (void*)&Builtin_SE_AudioMusicCrossfade<SCRIPTINSTANCE_SERVER>,    (void*)&Builtin_SE_AudioMusicCrossfade<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audiomusicstop",         (void*)&Builtin_SE_AudioMusicStop<SCRIPTINSTANCE_SERVER>,         (void*)&Builtin_SE_AudioMusicStop<SCRIPTINSTANCE_CLIENT>);
+    regBoth("se_audiogetpeaklevel",      (void*)&Builtin_SE_AudioGetPeakLevel<SCRIPTINSTANCE_SERVER>,      (void*)&Builtin_SE_AudioGetPeakLevel<SCRIPTINSTANCE_CLIENT>);
+
     se::script_reg::RegisterFeature("audio_mixer");
     se::script_reg::RegisterFeature("external_audio");
     se::script_reg::RegisterFeature("spatial_audio_3d");
+    se::script_reg::RegisterFeature("audio_dsp");
+    se::script_reg::RegisterFeature("audio_music_stems");
 }
 
 void SE_ShutdownAudio(scriptInstance_t inst) {

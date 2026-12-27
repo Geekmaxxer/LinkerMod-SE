@@ -1,6 +1,6 @@
 # LinkerMod-SE CSC (Client Script) API Reference
 
-LinkerMod-SE exposes **149 client CSC functions** and **4 client methods**, plus client-side `ReplaceFunc`, chainable `HookFunc`/`CallOriginal`, autoloaded `.csc` scripts, and the reliable Co-op Server <-> Client Network Message Bus.
+LinkerMod-SE exposes **200 client CSC functions** and **9 client methods**, plus client-side `ReplaceFunc`, chainable `HookFunc`/`CallOriginal`, live `se_reloadscript` hot-reload, Dear ImGui `SE_UI_*` widgets, autoloaded `.csc` scripts, and the reliable 64 KiB Co-op Server <-> Client Network Message Bus.
 
 ## 1. Client Script Autoload Lifecycle
 
@@ -15,7 +15,9 @@ LinkerMod-SE exposes **149 client CSC functions** and **4 client methods**, plus
 ## 2. Co-op Network Bus & Client Events
 
 - `SE_SendToServer(channel, payload)` -> bool (reliable lossless `~`-escaped client-to-server message; received on server via `SE_OnClientMessage`)
-- `SE_OnServerMessage(callback, [channelFilter])` -> int listener handle (`callback(channel, payload)` receives messages from server `SE_SendToClient` / `SE_BroadcastToClients`)
+- `SE_SendToServerLarge(channel, payload)` -> bool (chunked reliable CRC32-verified client-to-server message up to 64 KiB)
+- `SE_GetClientCount()`, `SE_GetMaxClients()`, `SE_GetClientName(clientNum)`, `SE_IsHost()`
+- `SE_OnServerMessage(callback, [channelFilter])` -> int listener handle (`callback(channel, payload)` receives messages from server `SE_SendToClient`, `SE_SendToClientLarge`, `SE_BroadcastToClients`, and `SE_BroadcastToClientsLarge`)
 - `SE_OnKeyEvent(callback)` -> int listener handle (`callback(keyCode, isDown)`); console toggle keys (`~` / `` ` ``) are exempt so the developer console can never be locked out
 - `SE_OnDvarChanged(callback, [dvarFilter])` -> int listener handle
 - `SE_RemoveListener(handle)` -> bool
@@ -43,11 +45,11 @@ on_srv_msg(channel, payload)
 
 ## 3. Complete Client CSC Builtin & Method Catalog
 
-### Introspection, Detours & VM Provenance
+### Introspection, Detours, Hot-Reload & VM Provenance
 - `SE_GetVersion()`, `SE_GetVersionString()`, `SE_HasFeature(name)`, `SE_HasPlugin(name)`
 - `BuiltinFunctionExists(name)`, `BuiltinMethodExists(name)`, `SE_ListBuiltins([filter])`
 - `ReplaceFunc(targetFn, replacementFn)`, `HookFunc(targetFn, hookFn)`, `CallOriginal(handle, [args...])`, `UnhookFunc(handle)`, `SE_BypassNextDetour()`
-- `SE_DumpActiveThreads([maxThreads])`, `SE_PrintStackTrace()`, `SE_GetVMStats()`
+- `SE_ReloadScript(relPath)`, `SE_DebugGetThreadCount()`, `SE_DumpActiveThreads([maxThreads])`, `SE_PrintStackTrace()`, `SE_GetVMStats()`
 
 ### JSON, Strings, Regex, Crypto, Bitwise, Math, Time & PRNG
 - **JSON (in-memory):** `JSON_Parse(str)`, `JSON_Stringify(val, [pretty])`
@@ -62,21 +64,27 @@ on_srv_msg(channel, payload)
 - `SE_RegisterDvarBool`, `SE_RegisterDvarInt`, `SE_RegisterDvarFloat`, `SE_RegisterDvarString`
 - `DvarExists`, `DvarReset`, `DvarGetType`
 
-### Render, Shaders, Overlays, 3D World Draw, Stock HUD & Debug Draw
+### Render, Shaders, Overlays, Flipbooks, 3D World Draw, Outlines & Debug Draw
 - **Textures:** `SE_FindLoadedImage`, `SE_LoadImage`, `SE_UnloadImage`, `SE_UnloadAllImages`, `SE_IsImageSwapped`
-- **HLSL Shaders:** `SE_LoadPostShader`, `SE_UnloadPostShader`, `SE_SetShaderParam`, `SE_SetShaderEnabled`, `SE_GetPostShaderError`
+- **Multi-Pass HLSL Shaders & Depth:** `SE_LoadPostShader(name, path, [passOrder, needsDepth])`, `SE_UnloadPostShader`, `SE_SetShaderParam`, `SE_SetShaderEnabled`, `SE_GetPostShaderError`
 - **Screenshots & Stats:** `SE_CaptureScreenshot`, `SE_GetScreenshotStatus`, `SE_GetRenderStats`
-- **Retained 2D Overlays:** `SE_OverlayRect`, `SE_OverlayBar`, `SE_OverlayText`, `SE_OverlayImage`, `SE_OverlaySetVisible`, `SE_OverlayRemove`, `SE_OverlayClear`
-- **3D Projection, Primitives, Highlights & Dynamic Lights:** `SE_WorldToScreen`, `SE_WorldDrawBeam`, `SE_WorldDrawBillboard`, `SE_WorldDrawBox3D`, `SE_SetEntityHighlight`, `SE_ClearEntityHighlight`, `SE_ClearAllEntityHighlights`, `SE_AddDynamicLight`, `SE_ClearDynamicLights`
+- **Retained 2D Overlays & Flipbook Sprites:** `SE_OverlayRect`, `SE_OverlayBar`, `SE_OverlayText`, `SE_OverlayImage`, `SE_OverlaySprite`, `SE_OverlaySetUV`, `SE_OverlaySetVisible`, `SE_OverlayRemove`, `SE_OverlayClear`
+- **3D Projection, Primitives, Highlights, Outlines & Dynamic Lights:** `SE_WorldToScreen`, `SE_WorldDrawBeam`, `SE_WorldDrawBillboard`, `SE_WorldDrawBox3D`, `SE_SetEntityHighlight`, `SE_ClearEntityHighlight`, `SE_ClearAllEntityHighlights`, `SE_SetEntityOutline`, `SE_ClearEntityOutline`, `SE_ClearAllEntityOutlines`, `SE_AddDynamicLight`, `SE_ClearDynamicLights`
 - **Stock HUD & Debug Draw:** `SE_SetStockHudHidden`, `SE_IsStockHudHidden`, `SE_ResetStockHud`, `SE_DebugLine`, `SE_DebugBox`, `SE_DebugSphere`, `SE_DebugPrint3D`, `Sphere`
 
-### Custom Input, Audio, Camera & Viewmodel Rig
+### Native Dear ImGui Mod UI (`SE_UI_*`)
+- `SE_UI_CreateWindow`, `SE_UI_DestroyWindow`, `SE_UI_SetVisible`, `SE_UI_SetRect`, `SE_UI_SetTitle`, `SE_UI_SetTheme`, `SE_UI_ClearAll`, `SE_UI_OnEvent`
+- `SE_UI_AddText`, `SE_UI_AddButton`, `SE_UI_AddSlider`, `SE_UI_AddCheckbox`, `SE_UI_AddCombo`, `SE_UI_AddProgressBar`, `SE_UI_AddImage`, `SE_UI_AddSeparator`, `SE_UI_AddTabBar`, `SE_UI_AddTab`, `SE_UI_AddRadialWheel`, `SE_UI_SetWidgetText`, `SE_UI_SetWidgetValue`, `SE_UI_GetWidgetValue`, `SE_UI_RemoveWidget`
+
+### Custom Input, Audio DSP, Camera & Viewmodel Rig
 - **Input & Cursor:** `SE_SetCursorMode`, `SE_GetCursorMode`, `SE_GetCursorPos`, `SE_GetMouseDelta`, `SE_GetMouseScroll`, `SE_IsKeyDown`, `SE_GetAxis`, `SE_ConsumeInput`, `SE_IsInputConsumed`, `SE_ResetConsumedInput`
-- **Audio:** `SE_SetMasterMute`, `SE_GetMasterMute`, `SE_SetMasterVolumeScale`, `SE_GetMasterVolumeScale`, `SE_SetCinematicVolumeScale`, `SE_GetCinematicVolumeScale`, `SE_StopAllSounds`, `SE_AudioPlayFile`, `SE_AudioPlay3D`, `SE_AudioUpdate3D`, `SE_AudioStop`, `SE_AudioStopAll`, `SE_AudioPause`, `SE_AudioResume`, `SE_AudioSetVolume`, `SE_AudioSetPitch`, `SE_AudioSeekMs`, `SE_AudioGetPositionMs`, `SE_AudioIsPlaying`
+- **Audio & Real-Time DSP:** `SE_SetMasterMute`, `SE_GetMasterMute`, `SE_SetMasterVolumeScale`, `SE_GetMasterVolumeScale`, `SE_SetCinematicVolumeScale`, `SE_GetCinematicVolumeScale`, `SE_StopAllSounds`, `SE_AudioPlayFile`, `SE_AudioPlay3D`, `SE_AudioUpdate3D`, `SE_AudioStop`, `SE_AudioStopAll`, `SE_AudioPause`, `SE_AudioResume`, `SE_AudioSetVolume`, `SE_AudioSetPitch`, `SE_AudioSeekMs`, `SE_AudioGetPositionMs`, `SE_AudioIsPlaying`, `SE_AudioSetFilter`, `SE_AudioClearFilter`, `SE_AudioSetReverb`, `SE_AudioClearReverb`, `SE_AudioAddReverbZone`, `SE_AudioClearReverbZones`, `SE_AudioFadeVolume`, `SE_AudioFadePitch`, `SE_AudioMusicCreateGroup`, `SE_AudioMusicSetStemVolume`, `SE_AudioMusicCrossfade`, `SE_AudioMusicStop`, `SE_AudioGetPeakLevel`
 - **Camera & Viewmodel:** `SE_SetCameraOffset`, `SE_SetCameraAnglesOffset`, `SE_SetCameraRoll`, `SE_SetCameraFOV`, `SE_LerpCamera`, `SE_ResetCamera`, `SE_SetViewmodelOffset`, `SE_SetViewmodelAngles`, `SE_SetViewmodelFOV`, `SE_SetViewmodelBobScale`, `SE_LerpViewmodel`, `SE_ResetViewmodel`, `SE_ViewmodelHidePart`, `SE_ViewmodelShowPart`, `SE_ViewmodelAttachModel`, `SE_ViewmodelDetachModel`
 
-### Client Entity Methods (4)
+### Client Entity Methods (9)
 - `self CallOriginal(handle, [args...])`
 - `ent SE_GetEntNum()`
-- `ent SetEntityHighlight(rgbVec, alpha, throughWalls)`
-- `ent ClearEntityHighlight()`
+- `ent SetEntityHighlight(rgbVec, alpha, throughWalls)` / `ent ClearEntityHighlight()`
+- `ent SE_AttachDynamicLight(tagName, radius, rgbVec, [intensity])` / `ent SE_DetachDynamicLight([tagName])`
+- `ent SE_GetTagOrigin(tagName)`
+- `ent SetEntityOutline(rgbVec, [alpha, thicknessPx, throughWalls])` / `ent ClearEntityOutline()`
