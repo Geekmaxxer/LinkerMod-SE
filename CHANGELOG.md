@@ -27,6 +27,9 @@ All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https:/
   - Added client-predicted `BG_Pmove` v2 movement mechanics (`SE_SetMoveV2Config`, `SE_GetMoveV2Config`, `SE_ResetMoveV2`, `SE_ApplyDash`, `SE_ApplyImpulse`, `SE_StartGrapple`, `SE_StopGrapple`, `SE_AddPhysicsZone`, `SE_RemovePhysicsZone`, `SE_ClearPhysicsZones`, `SE_OnWallrunStart`, `SE_OnWallrunEnd`, `SE_GetPmoveV2Stats`) for wallrunning, grappling hooks, directional dashes, jetpacks, and custom gravity/jump/bounce volumes.
   - Vendored zlib Recast/Detour for sidecar NavMesh pathfinding and dynamic obstacle carving (`SE_NavLoadMesh`, `SE_NavBuildBoxGrid`, `SE_NavAddObstacle`, `SE_NavRemoveObstacle`, `SE_NavClearObstacles`, `SE_NavFindPath`, `SE_NavRaycast`, `SE_NavFindNearestPoint`, `SE_NavGetStats`).
   - Added 60+ FPS custom projectile physics (`SE_SetProjectileBehavior`), proportional cryo/sprint AI speed scaling (`SE_SetAISpeedScale`/`Get`/`Clear`), ragdoll impulses (`SE_StartRagdollEx`, `SE_ApplyRagdollImpulse`), and deterministic weapon lifecycle callbacks (`SE_OnWeaponFirePre`, `SE_OnBulletImpact`, `SE_OnReloadStart`, `SE_OnReloadEnd`, `SE_OnAdsChanged`, `SE_OnMeleeHit`, `SE_OnWeaponSwitch`).
+- **Replicated Co-op NetVars, Join Handshake, Ability Sync & `server_mod` Parity:**
+  - Added delta-compressed replicated global and per-entity state tables (`SE_SetNetVar`, `SE_GetNetVar`, `SE_HasNetVar`, `SE_DeleteNetVar`, `SE_ClearNetVars`, `SE_OnNetVarChanged`, `SE_RemoveNetVarListener`, `SE_SyncNetVarsNow`) with automatic late-join full snapshot sync and gap-detected resync over the chunked reliable NetBus.
+  - Added co-op join version/mod handshake verification (`SE_GetCoopHandshakeStatus`), remote client `BG_Pmove` v2 movement config/zone replication, and `se_core` NetVars/chunked-NetBus parity in `server_mod.dll`.
 
 ## [2.0.0] - 2026-12-26
 

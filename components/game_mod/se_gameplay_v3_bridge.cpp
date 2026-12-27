@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_gameplay_v3_bridge.hpp"
+#include "se_netvars_bridge.hpp"
 #include "se_script_vm.hpp"
 
 #include "../se_core/se_gameplay_state.hpp"
@@ -160,7 +161,11 @@ void __cdecl Builtin_SE_SetMoveV2Config() {
     }
     const char* prop = se::vm::GetString(0, Inst);
     const float val = ReadParamFloat(1, Inst, 0.0f);
-    se::vm::AddBool(se::pmove_v2::SetConfigProp(prop ? prop : "", val), Inst);
+    const bool ok = se::pmove_v2::SetConfigProp(prop ? prop : "", val);
+    if (ok && Inst == SCRIPTINSTANCE_SERVER) {
+        SE_NetVarsNotifyAbilityChanged();
+    }
+    se::vm::AddBool(ok, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -182,6 +187,9 @@ void __cdecl Builtin_SE_GetMoveV2Config() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ResetMoveV2() {
     se::pmove_v2::ResetAll();
+    if (Inst == SCRIPTINSTANCE_SERVER) {
+        SE_NetVarsNotifyAbilityChanged();
+    }
     if (g_wallrunOwnsCameraRoll.exchange(false, std::memory_order_acq_rel)) {
         se::gameplay::SetCameraRoll(0.0f);
     }
@@ -312,6 +320,9 @@ void __cdecl Builtin_SE_AddPhysicsZone() {
     const bool ok = se::pmove_v2::AddPhysicsZone(id, mins, maxs,
                                                  gravityScale, frictionScale, speedScale,
                                                  launchPtr, false);
+    if (ok && Inst == SCRIPTINSTANCE_SERVER) {
+        SE_NetVarsNotifyAbilityChanged();
+    }
     se::vm::AddBool(ok, Inst);
 }
 
@@ -322,12 +333,19 @@ void __cdecl Builtin_SE_RemovePhysicsZone() {
         return;
     }
     const int id = ReadParamInt(0u, Inst, 0);
-    se::vm::AddBool(se::pmove_v2::RemovePhysicsZone(id), Inst);
+    const bool ok = se::pmove_v2::RemovePhysicsZone(id);
+    if (ok && Inst == SCRIPTINSTANCE_SERVER) {
+        SE_NetVarsNotifyAbilityChanged();
+    }
+    se::vm::AddBool(ok, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ClearPhysicsZones() {
     se::pmove_v2::ClearPhysicsZones();
+    if (Inst == SCRIPTINSTANCE_SERVER) {
+        SE_NetVarsNotifyAbilityChanged();
+    }
     se::vm::AddBool(true, Inst);
 }
 

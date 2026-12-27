@@ -13,6 +13,7 @@
 #include "se_hotwatch_bridge.hpp"
 #include "se_input_bridge.hpp"
 #include "se_navmesh_bridge.hpp"
+#include "se_netvars_bridge.hpp"
 #include "se_projectile_v2_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_render_v3_bridge.hpp"
@@ -168,6 +169,7 @@ void __cdecl hk_Scr_ShutdownSystem(scriptInstance_t inst, unsigned int sys, int 
         SE_ShutdownGameplayV3(inst);
         SE_ShutdownNavMesh(inst);
         SE_ShutdownProjectileV2(inst);
+        SE_ShutdownNetVars(inst);
         SE_ShutdownDebug(inst);
         SE_ShutdownUi(inst);
         SE_PluginDispatchMapShutdown(static_cast<int>(inst), static_cast<int>(sys));
@@ -191,6 +193,7 @@ void __cdecl hk_SV_MapRestart() {
     SE_ClientEntsTickServer(0.05f);
     SE_VmUtilsTickServer();
     SE_ProjectileV2TickServer(0.05f);
+    SE_NetVarsTick();
     const int restartPending = *reinterpret_cast<const int*>(0x027F7064u);
     const bool svRunning = (com_sv_running != nullptr && com_sv_running->current.enabled);
     if (restartPending != 0 && svRunning) {

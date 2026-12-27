@@ -103,3 +103,7 @@ on_srv_msg(channel, payload)
 - **RTT Cameras:** `SE_CreateCameraRT`, `SE_SetCameraRTPose`, `SE_AttachCameraRT`, `SE_BindCameraRTToImage`, `SE_OverlayCameraRT`, `SE_DestroyCameraRT`, `SE_GetCameraRTStats`
 - **HLSL v2 Samplers & Hot-Watch:** `SE_SetShaderTexture`, `SE_ClearShaderTexture`, `SE_WatchAsset`, `SE_UnwatchAsset`, `SE_GetHotWatchStats`
 - **Spotlights, Atmosphere, 3D Geom & Animated Images:** `SE_AddDynamicSpotLight`, `ent SE_AttachSpotLight`, `SE_ClearDynamicSpotLights`, `SE_LerpFog`, `SE_LerpSun`, `SE_LerpFilmTweak`, `SE_ResetFilmTweak`, `SE_WorldDrawArc`, `SE_WorldDrawRibbon`, `SE_WorldDrawRing`, `SE_WorldDrawDecal`, `SE_WorldDrawText3D`, `SE_WorldClearGeom3D`, `SE_LoadAnimatedImage`, `SE_UnloadAnimatedImage`
+
+### Movement v2, Detour NavMesh & Replicated Co-op NetVars (v2.1.0)
+- **Movement v2 & NavMesh:** `SE_SetMoveV2Config`, `SE_GetMoveV2Config`, `SE_ResetMoveV2`, `SE_ApplyDash`, `SE_ApplyImpulse`, `SE_StartGrapple`, `SE_StopGrapple`, `SE_AddPhysicsZone`, `SE_RemovePhysicsZone`, `SE_ClearPhysicsZones`, `SE_OnWallrunStart`, `SE_OnWallrunEnd`, `SE_GetPmoveV2Stats`, `SE_NavLoadMesh`, `SE_NavBuildBoxGrid`, `SE_NavAddObstacle`, `SE_NavRemoveObstacle`, `SE_NavClearObstacles`, `SE_NavFindPath`, `SE_NavRaycast`, `SE_NavFindNearestPoint`, `SE_NavGetStats`
+- **Replicated Co-op NetVars & Handshake:** `SE_GetNetVar`, `SE_HasNetVar`, `SE_OnNetVarChanged`, `SE_RemoveNetVarListener`, `SE_GetCoopHandshakeStatus`

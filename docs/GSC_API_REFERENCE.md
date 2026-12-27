@@ -462,3 +462,9 @@ All windows render after clean pre-overlay screenshots and post-process shaders,
   - `actor SE_SetAISpeedScale(scale)` / `actor SE_GetAISpeedScale()` / `actor SE_ClearAISpeedScale()`
   - `ent SE_StartRagdollEx(impulseVec, [isCorpse])` / `ent SE_ApplyRagdollImpulse(impulseVec, [boneName])`
   - `SE_OnWeaponFirePre(cb)`, `SE_OnBulletImpact(cb)`, `SE_OnReloadStart(cb)`, `SE_OnReloadEnd(cb)`, `SE_OnAdsChanged(cb)`, `SE_OnMeleeHit(cb)`, `SE_OnWeaponSwitch(cb)`, `SE_RemoveWeaponEventListener(handle)`
+
+### Replicated Co-op NetVars, Join Handshake & Ability Sync (v2.1.0)
+- `SE_SetNetVar(entOrLevel, key, value)` / `SE_GetNetVar(entOrLevel, key, [defaultVal])` / `SE_HasNetVar(entOrLevel, key)`
+- `SE_DeleteNetVar(entOrLevel, key)` / `SE_ClearNetVars([entOrLevel])` / `SE_SyncNetVarsNow()`
+- `SE_OnNetVarChanged(keyFilterOrUndefined, callback)` / `SE_RemoveNetVarListener(handle)`
+- `SE_GetCoopHandshakeStatus([playerOrClientNum])` -> struct (`verified`, `compatible`, `reason`, `mod_name`, `lmse_version`)

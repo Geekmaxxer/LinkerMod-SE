@@ -113,6 +113,7 @@
     <ClInclude Include="se_manifest.hpp" />
     <ClInclude Include="se_net_chunked.hpp" />
     <ClInclude Include="se_net_fixes.hpp" />
+    <ClInclude Include="se_netvars.hpp" />
     <ClInclude Include="se_navmesh.hpp" />
     <ClInclude Include="se_overlay_state.hpp" />
     <ClInclude Include="se_patch_guard.hpp" />
@@ -172,6 +173,7 @@
     <ClCompile Include="se_manifest.cpp" />
     <ClCompile Include="se_net_chunked.cpp" />
     <ClCompile Include="se_net_fixes.cpp" />
+    <ClCompile Include="se_netvars.cpp" />
     <ClCompile Include="se_navmesh.cpp" />
     <ClCompile Include="se_overlay_state.cpp" />
     <ClCompile Include="se_patch_guard.cpp" />

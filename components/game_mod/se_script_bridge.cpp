@@ -12,6 +12,7 @@
 #include "se_hotwatch_bridge.hpp"
 #include "se_input_bridge.hpp"
 #include "se_navmesh_bridge.hpp"
+#include "se_netvars_bridge.hpp"
 #include "se_projectile_v2_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_render_v3_bridge.hpp"
@@ -584,6 +585,7 @@ void SE_InstallScriptExtenderHooks() {
     SE_RegisterGameplayV3Builtins();
     SE_RegisterNavMeshBuiltins();
     SE_RegisterProjectileV2Builtins();
+    SE_RegisterNetVarsBuiltins();
 
     auto& guard = se::GlobalPatchGuard();
 

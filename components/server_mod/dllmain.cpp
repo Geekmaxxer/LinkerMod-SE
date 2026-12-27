@@ -1,4 +1,25 @@
 #include "stdafx.h"
+#include "../se_core/se_net_chunked.hpp"
+#include "../se_core/se_netvars.hpp"
+#include "../se_core/se_script_registry.hpp"
+#include "../se_core/se_version.hpp"
+
+extern "C" __declspec(dllexport) uint32_t __cdecl SE_ServerMod_GetCoreParityVersion()
+{
+	return static_cast<uint32_t>((LMSE_VERSION_MAJOR << 16) | (LMSE_VERSION_MINOR << 8) | LMSE_VERSION_PATCH);
+}
+
+static void SE_ServerMod_InitCoreParity()
+{
+	se::netvars::HandshakeInfo hs{};
+	hs.lmse_version = LMSE_VERSION_STRING;
+	hs.api_version = LMSE_API_VERSION;
+	hs.mod_name = "server_mod";
+	hs.mod_version = LMSE_VERSION_STRING;
+	se::netvars::SetLocalHandshakeInfo(hs);
+	se::script_reg::RegisterFeature("server_mod_netvars_parity");
+	se::script_reg::RegisterFeature("server_mod_chunked_netbus");
+}
 
 char* dwInitAddress = "cod7-steam-auth.live.demonware.net";
 
@@ -588,6 +609,7 @@ BOOL ServerMod_Init()
 	PatchMemory(0x0097F72B, (PBYTE)"\xBA\x00\x00\x00\x00", 5);
 
 	Patch_DDL();
+	SE_ServerMod_InitCoreParity();
 
 	Detours::X86::DetourFunction((PBYTE)0x009908C0, (PBYTE)&Live_IsSignedIn);
 

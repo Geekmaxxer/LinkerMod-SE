@@ -218,6 +218,7 @@
     <ClCompile Include="se_geom3d_bridge.cpp" />
     <ClCompile Include="se_hotwatch_bridge.cpp" />
     <ClCompile Include="se_navmesh_bridge.cpp" />
+    <ClCompile Include="se_netvars_bridge.cpp" />
     <ClCompile Include="se_plugin_bridge.cpp" />
     <ClCompile Include="se_projectile_v2_bridge.cpp" />
     <ClCompile Include="se_input_bridge.cpp" />
@@ -330,6 +331,7 @@
     <ClInclude Include="se_geom3d_bridge.hpp" />
     <ClInclude Include="se_hotwatch_bridge.hpp" />
     <ClInclude Include="se_navmesh_bridge.hpp" />
+    <ClInclude Include="se_netvars_bridge.hpp" />
     <ClInclude Include="se_plugin_bridge.hpp" />
     <ClInclude Include="se_projectile_v2_bridge.hpp" />
     <ClInclude Include="se_input_bridge.hpp" />

@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "se_coop_bridge.hpp"
 #include "se_events.hpp"
+#include "se_netvars_bridge.hpp"
 #include "se_plugin_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
@@ -468,6 +469,9 @@ bool DispatchOrApplyUiForClient(int clientNum, const se::net::RemoteUiCmd& cmd) 
 // =========================================================================
 
 void DispatchReassembledClientToServer(int clientNum, const se::net::ReassembledMessage& msg) {
+    if (SE_NetVarsHandleServerCmd(clientNum, msg.channel.c_str(), msg.payload.c_str())) {
+        return;
+    }
     SE_PluginDispatchNetMessage(0, clientNum, msg.channel.c_str(), msg.payload.c_str());
 
     if (!se::events::HasListeners(se::events::EventType::ClientMessage) ||
@@ -500,6 +504,9 @@ void DispatchReassembledClientToServer(int clientNum, const se::net::Reassembled
 }
 
 void DispatchReassembledServerToClient(const se::net::ReassembledMessage& msg) {
+    if (SE_NetVarsHandleClientCmd(msg.channel.c_str(), msg.payload.c_str())) {
+        return;
+    }
     if (_stricmp(msg.channel.c_str(), se::net::kGfxChannel) == 0) {
         se::net::RemoteGfxCmd cmd{};
         if (se::net::DecodeRemoteGfxCmd(msg.payload, cmd)) {
@@ -1085,6 +1092,9 @@ bool SE_CoopHandleServerCmd(int clientNum, const char* channel, const char* payl
     if (!channel || channel[0] != '_' || channel[1] != '_') {
         return false;
     }
+    if (SE_NetVarsHandleServerCmd(clientNum, channel, payload ? payload : "")) {
+        return true;
+    }
     if (_stricmp(channel, se::net::kChunkChannel) != 0) {
         return false;
     }
@@ -1117,6 +1127,10 @@ bool SE_CoopHandleClientCmd(const char* channel, const char* payload) {
             se::log::Warn("coop", "client chunk rejected status=%u",
                           static_cast<unsigned int>(status));
         }
+        return true;
+    }
+
+    if (SE_NetVarsHandleClientCmd(channel, payload ? payload : "")) {
         return true;
     }
 

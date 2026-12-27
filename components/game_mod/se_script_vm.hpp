@@ -66,6 +66,7 @@ unsigned int GetObjectType(scriptInstance_t inst, unsigned int objId);
 void RemoveRefToObject(scriptInstance_t inst, unsigned int id);
 void AddRefToObject(scriptInstance_t inst, unsigned int id);
 
+constexpr unsigned int kObjTypeObject = 0x11u;
 constexpr unsigned int kObjTypeEntity = 0x13u;
 constexpr unsigned int kObjTypeArray = 0x14u;
 constexpr unsigned int kObjTypeStruct = 0x15u;
