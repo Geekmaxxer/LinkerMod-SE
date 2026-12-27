@@ -8,8 +8,11 @@
 #include "se_coop_bridge.hpp"
 #include "se_debug_bridge.hpp"
 #include "se_gameplay_bridge.hpp"
+#include "se_geom3d_bridge.hpp"
+#include "se_hotwatch_bridge.hpp"
 #include "se_input_bridge.hpp"
 #include "se_render_bridge.hpp"
+#include "se_render_v3_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
 #include "se_telemetry.hpp"
@@ -156,6 +159,9 @@ void __cdecl hk_Scr_ShutdownSystem(scriptInstance_t inst, unsigned int sys, int 
     if (inst == SCRIPTINSTANCE_SERVER || inst == SCRIPTINSTANCE_CLIENT) {
         SE_ShutdownClientEnts(inst);
         SE_ShutdownVmUtils(inst);
+        SE_ShutdownRenderV3(inst);
+        SE_ShutdownHotWatch(inst);
+        SE_ShutdownGeom3d(inst);
         SE_ShutdownDebug(inst);
         SE_ShutdownUi(inst);
         SE_PluginDispatchMapShutdown(static_cast<int>(inst), static_cast<int>(sys));

@@ -98,3 +98,8 @@ on_srv_msg(channel, payload)
 ### Client-Side Visual Entities, Off-VM Collections & LZ4 (v2.1.0)
 - **Client-Side Visual Entities:** `SE_ClientEntSpawn`, `SE_ClientEntDelete`, `SE_ClientEntDeleteAll`, `SE_ClientEntGetCount`, `SE_ClientEntSetModel`, `SE_ClientEntSetOrigin`, `SE_ClientEntSetAngles`, `SE_ClientEntSetScale`, `SE_ClientEntMoveTo`, `SE_ClientEntRotateTo`, `SE_ClientEntAttach`, `SE_ClientEntPlayAnim`, `SE_ClientEntSetOutline`, `SE_ClientEntSetRadiusTrigger`
 - **Off-VM Collections & LZ4:** `SE_Map*`, `SE_List*`, `SE_Set*`, `SE_PQueue*`, `SE_CompressLZ4`, `SE_DecompressLZ4`
+
+### Renderer Peak v3: RTT Cameras, HLSL v2 Samplers, Hot-Watch, Spotlights & 3D Geometry (v2.1.0)
+- **RTT Cameras:** `SE_CreateCameraRT`, `SE_SetCameraRTPose`, `SE_AttachCameraRT`, `SE_BindCameraRTToImage`, `SE_OverlayCameraRT`, `SE_DestroyCameraRT`, `SE_GetCameraRTStats`
+- **HLSL v2 Samplers & Hot-Watch:** `SE_SetShaderTexture`, `SE_ClearShaderTexture`, `SE_WatchAsset`, `SE_UnwatchAsset`, `SE_GetHotWatchStats`
+- **Spotlights, Atmosphere, 3D Geom & Animated Images:** `SE_AddDynamicSpotLight`, `ent SE_AttachSpotLight`, `SE_ClearDynamicSpotLights`, `SE_LerpFog`, `SE_LerpSun`, `SE_LerpFilmTweak`, `SE_ResetFilmTweak`, `SE_WorldDrawArc`, `SE_WorldDrawRibbon`, `SE_WorldDrawRing`, `SE_WorldDrawDecal`, `SE_WorldDrawText3D`, `SE_WorldClearGeom3D`, `SE_LoadAnimatedImage`, `SE_UnloadAnimatedImage`

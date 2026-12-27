@@ -1,18 +1,23 @@
 #include "stdafx.h"
 #include "se_assets_v3_bridge.hpp"
 #include "se_client_ent_bridge.hpp"
+#include "se_geom3d_bridge.hpp"
+#include "se_hotwatch_bridge.hpp"
 #include "se_plugin_bridge.hpp"
 #include "se_debug_bridge.hpp"
 #include "se_render_bridge.hpp"
+#include "se_render_v3_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
 
 #include "../se_core/se_audio_engine.hpp"
+#include "../se_core/se_geom3d.hpp"
 #include "../se_core/se_input_state.hpp"
 #include "../se_core/se_log.hpp"
 #include "../se_core/se_overlay_state.hpp"
 #include "../se_core/se_patch_guard.hpp"
 #include "../se_core/se_render_lifecycle.hpp"
+#include "../se_core/se_rtt_camera.hpp"
 #include "../se_core/se_sandbox_fs.hpp"
 #include "../se_core/se_script_registry.hpp"
 #include "../se_core/se_ui_state.hpp"
@@ -831,7 +836,9 @@ void RenderPostShaders(IDirect3DDevice9* device, float vpW, float vpH, float tim
         device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
         device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
         device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        SE_HotWatchBindSamplers(device, spec.name.c_str());
         device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, fsVerts, sizeof(QuadVertex));
+        SE_HotWatchUnbindSamplers(device);
         se::overlay::RecordPostShaderPass();
     }
 
@@ -1266,7 +1273,8 @@ void OnPrePresent(IDirect3DDevice9* device) {
         g_depthSamplingAvailable.store(QueryRetailFloatZTexture(depthTex, isIntz), std::memory_order_release);
     }
 
-    // 2. Apply pending 2D/3D GfxImage texture swaps / unloads on the render thread
+    // 2. Apply pending hot-watch reloads & 2D/3D GfxImage texture swaps / unloads on the render thread
+    SE_HotWatchTickOnRenderThread(device);
     ProcessPendingImageSwaps(device);
 
     // 3. Process pre-overlay / pre-shader clean screenshot BEFORE drawing post-shaders / UI / overlays
@@ -1286,8 +1294,11 @@ void OnPrePresent(IDirect3DDevice9* device) {
     const SeUiRenderFn uiRenderCb = g_uiRenderCb.load(std::memory_order_acquire);
     const bool uiActive = (uiRenderCb != nullptr && (devOverlayOn || se::ui::HasAnyActiveUi()));
     const bool fontOverlaysOn = SE_AssetsV3HasFontOverlays();
+    const bool rttActive = se::rtt::HasActiveCameras();
+    const bool geom3dActive = se::geom3d::HasAnyActiveItems();
     if (!se::overlay::HasAnyRenderWork() && !devOverlayOn && !pluginDrawOn &&
-        !pendingPostShot && !hasOutlineComposite && !uiActive && !fontOverlaysOn) {
+        !pendingPostShot && !hasOutlineComposite && !uiActive && !fontOverlaysOn &&
+        !rttActive && !geom3dActive) {
         g_fastpathSkipFrames.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
@@ -1304,9 +1315,11 @@ void OnPrePresent(IDirect3DDevice9* device) {
 
     if (SUCCEEDED(device->BeginScene())) {
         RenderSilhouetteOutlineComposite(device, vpW, vpH);
+        SE_Geom3dRenderOnPresent(device, nullptr, dtSec);
         RenderPostShaders(device, vpW, vpH, timeSec, dtSec);
         RenderWorldPrimitivesAndHighlights(device, se::overlay::GetCamera(), NowMs());
         RenderOverlaysAndUnlimitedHud(device, vpW, vpH);
+        SE_RttCaptureAndDrawOnPresent(device);
         SE_AssetsV3RenderFontOverlays(device);
         if (pluginDrawOn) {
             SE_PluginDispatchD3D9Draw(device, vp.Width, vp.Height, timeSec, dtSec);
@@ -1351,6 +1364,9 @@ void OnDeviceLost(IDirect3DDevice9* device) {
         lostCb();
     }
     SE_AssetsV3OnDeviceLost();
+    SE_RttOnDeviceLost();
+    SE_HotWatchOnDeviceLost();
+    SE_Geom3dOnDeviceLost();
     SE_PluginDispatchD3D9DeviceLost(device);
     ReleaseAllDeviceResources();
     g_boundDevice = nullptr;
@@ -1361,6 +1377,9 @@ void OnDeviceReset(IDirect3DDevice9* device) {
         resetCb();
     }
     SE_AssetsV3OnDeviceReset();
+    SE_RttOnDeviceReset();
+    SE_HotWatchOnDeviceReset();
+    SE_Geom3dOnDeviceReset();
     SE_PluginDispatchD3D9DeviceReset(device);
     se::overlay::MarkAllPostShadersDirty();
     se::overlay::RecordDeviceReset();
@@ -1386,6 +1405,8 @@ void OnDeviceReset(IDirect3DDevice9* device) {
 
 void __cdecl hk_Image_Release(GfxImage* image) {
     if (image) {
+        SE_RttOnImageRelease(image);
+        SE_Geom3dOnImageRelease(image);
         std::lock_guard<std::mutex> lock(g_swapMapMutex);
         for (auto it = g_swappedImages.begin(); it != g_swappedImages.end(); ++it) {
             if (it->second.gfx_image == image) {
@@ -1535,6 +1556,7 @@ void __cdecl hk_R_RenderScene(refdef_s* refdef, int frameTime) {
         if (const SeWorldLightsFn worldLightsCb = g_worldLightsCb.load(std::memory_order_acquire)) {
             worldLightsCb();
         }
+        SE_Geom3dSubmitSpotLights();
         SE_ClientEntsSubmitToScene(refdef->vieworg, 0.016f);
 
         const bool hasHl = se::overlay::HasEntityHighlights();
@@ -1552,6 +1574,9 @@ void __cdecl hk_R_RenderScene(refdef_s* refdef, int frameTime) {
         }
     }
     R_RenderScene_o(refdef, frameTime);
+    if (isMainScene) {
+        SE_RttSubmitExtraCamOnMainFrame(refdef, NowMs());
+    }
 }
 
 void __cdecl hk_HECmd_SetText(unsigned int entref) {

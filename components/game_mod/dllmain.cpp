@@ -11,14 +11,18 @@
 #include "se_debug_bridge.hpp"
 #include "se_events.hpp"
 #include "se_gameplay_bridge.hpp"
+#include "se_hotwatch_bridge.hpp"
 #include "se_plugin_bridge.hpp"
 #include "se_input_bridge.hpp"
 #include "se_render_bridge.hpp"
+#include "se_render_v3_bridge.hpp"
 #include "se_script_bridge.hpp"
 #include "se_ui_bridge.hpp"
 #include "se_vm_provenance.hpp"
 #include "se_world_bridge.hpp"
+#include "../se_core/se_overlay_state.hpp"
 #include "../se_core/se_ui_state.hpp"
+#include <fstream>
 
 static std::string GameMod_BuildCrashContext()
 {
@@ -199,6 +203,30 @@ BOOL GameMod_Init(HMODULE hModule)
 	SE_InstallCoopHooks();
 	SE_InstallWorldHooks();
 	SE_InstallAssetsV3Hooks();
+	SE_InstallRenderV3Hooks();
+
+	{
+		SeHotWatchCallbacks hwCb{};
+		hwCb.on_reload_shader = [](const char* targetId, const char* relPath, const char* absPath) -> bool {
+			if (!targetId || !*targetId || !absPath || !*absPath) return false;
+			std::ifstream ifs(absPath, std::ios::binary);
+			if (!ifs.is_open()) return false;
+			std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+			if (src.empty() || src.size() > 262144u) return false;
+			if (se::overlay::ReloadPostShaderSource(targetId, src)) return true;
+			return se::overlay::RegisterPostShader(targetId, src, relPath ? relPath : "", 0);
+		};
+		hwCb.on_reload_image = [](const char* targetId, const char* relPath, const char* absPath) -> bool {
+			if (!targetId || !*targetId || !absPath || !*absPath) return false;
+			std::ifstream ifs(absPath, std::ios::binary);
+			if (!ifs.is_open()) return false;
+			std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+			if (bytes.empty()) return false;
+			return se::overlay::RequestImageSwap(targetId, std::move(bytes), relPath ? relPath : "");
+		};
+		hwCb.resolve_rt_tex = &SE_RttGetCameraTexture;
+		SE_HotWatchSetCallbacks(hwCb);
+	}
 
 	SE_RenderRegisterUiCallbacks(&SE_UiRenderFrame, &SE_UiOnDeviceLost, &SE_UiOnDeviceReset);
 	SE_RenderRegisterWorldLightsCallback(&SE_WorldSubmitAttachedLights);

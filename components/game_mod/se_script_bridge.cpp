@@ -7,8 +7,11 @@
 #include "se_debug_bridge.hpp"
 #include "se_events.hpp"
 #include "se_gameplay_bridge.hpp"
+#include "se_geom3d_bridge.hpp"
+#include "se_hotwatch_bridge.hpp"
 #include "se_input_bridge.hpp"
 #include "se_render_bridge.hpp"
+#include "se_render_v3_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
 #include "se_ui_bridge.hpp"
@@ -572,6 +575,9 @@ void SE_InstallScriptExtenderHooks() {
     SE_RegisterAssetsV3Builtins();
     SE_RegisterClientEntBuiltins();
     SE_RegisterVmUtilsBuiltins();
+    SE_RegisterRenderV3Builtins();
+    SE_RegisterHotWatchBuiltins();
+    SE_RegisterGeom3dBuiltins();
 
     auto& guard = se::GlobalPatchGuard();
 

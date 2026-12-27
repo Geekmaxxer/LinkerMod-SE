@@ -103,7 +103,9 @@
     <ClInclude Include="se_event_registry.hpp" />
     <ClInclude Include="se_executable.hpp" />
     <ClInclude Include="se_gameplay_state.hpp" />
+    <ClInclude Include="se_geom3d.hpp" />
     <ClInclude Include="se_hotreload.hpp" />
+    <ClInclude Include="se_hotwatch.hpp" />
     <ClInclude Include="se_plugin_host.hpp" />
     <ClInclude Include="se_input_state.hpp" />
     <ClInclude Include="se_json.hpp" />
@@ -115,6 +117,7 @@
     <ClInclude Include="se_patch_guard.hpp" />
     <ClInclude Include="se_pools.hpp" />
     <ClInclude Include="se_render_lifecycle.hpp" />
+    <ClInclude Include="se_rtt_camera.hpp" />
     <ClInclude Include="se_runtime_assets.hpp" />
     <ClInclude Include="se_sandbox_fs.hpp" />
     <ClInclude Include="se_script_detours.hpp" />
@@ -145,7 +148,9 @@
     <ClCompile Include="se_event_registry.cpp" />
     <ClCompile Include="se_executable.cpp" />
     <ClCompile Include="se_gameplay_state.cpp" />
+    <ClCompile Include="se_geom3d.cpp" />
     <ClCompile Include="se_hotreload.cpp" />
+    <ClCompile Include="se_hotwatch.cpp" />
     <ClCompile Include="se_plugin_host.cpp" />
     <ClCompile Include="se_input_state.cpp" />
     <ClCompile Include="se_json.cpp" />
@@ -157,6 +162,7 @@
     <ClCompile Include="se_patch_guard.cpp" />
     <ClCompile Include="se_pools.cpp" />
     <ClCompile Include="se_render_lifecycle.cpp" />
+    <ClCompile Include="se_rtt_camera.cpp" />
     <ClCompile Include="se_runtime_assets.cpp" />
     <ClCompile Include="se_sandbox_fs.cpp" />
     <ClCompile Include="se_script_detours.cpp" />

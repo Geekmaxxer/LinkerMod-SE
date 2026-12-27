@@ -753,6 +753,17 @@ bool RegisterPostShader(std::string_view name, std::string_view hlslSource,
     return true;
 }
 
+bool ReloadPostShaderSource(std::string_view name, std::string_view hlslSource) {
+    if (name.empty() || hlslSource.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    auto it = g_postShaders.find(ToLowerAscii(name));
+    if (it == g_postShaders.end()) return false;
+    it->second.hlsl_source = std::string(hlslSource);
+    it->second.dirty = true;
+    RefreshHasWorkLocked();
+    return true;
+}
+
 bool UnloadPostShader(std::string_view name) {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     const bool erased = g_postShaders.erase(ToLowerAscii(name)) > 0u;

@@ -237,6 +237,7 @@ std::vector<UnlimitedHudEntry> SnapshotHudUnlimitedText();
 // Custom HLSL Post-Process Shaders
 bool RegisterPostShader(std::string_view name, std::string_view hlslSource,
                         std::string_view relPath, int passOrder = 0);
+bool ReloadPostShaderSource(std::string_view name, std::string_view hlslSource);
 inline bool LoadPostShader(std::string_view id, std::string_view relPath,
                            std::string_view source, int passOrder = 0) {
     return RegisterPostShader(id, source, relPath, passOrder);

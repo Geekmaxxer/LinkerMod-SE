@@ -19,6 +19,11 @@ All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https:/
   - Added zero-`scrVarGlob` off-VM collections (`SE_Map*`, `SE_List*`, `SE_Set*`, `SE_PQueue*`), O(1) cell spatial hash queries (`SE_SpatialRebuild`, `SE_SpatialQueryRadius`, `SE_SpatialGetNearest`, `SE_SpatialGetVisibleInFov`), map-agnostic Zombies anchor classification (`SE_GetWorldAnchors`), capsule-traced safe placement (`SE_FindSafePlacementNear`), and `SE_GetLoadedWeaponRoster`.
   - Vendored BSD LZ4 (`SE_CompressLZ4`, `SE_DecompressLZ4`) and added a bounded, sandboxed 2-thread background async worker pool (`SE_AsyncWriteFile`, `SE_AsyncReadFile`, `SE_AsyncJsonParse`, `SE_AsyncJsonStringify`, `SE_AsyncHashFile`, `SE_AsyncCancelAll`) with automatic VM-thread callback dispatch and map-shutdown epoch cancellation.
 
+- **Renderer Peak v3 (RTT Secondary 3D Cameras, HLSL v2 Samplers & Hot-Watch, Spotlights, Atmosphere Lerp & 3D World Geometry):**
+  - Added Render-to-Texture secondary 3D cameras (`SE_CreateCameraRT`, `SE_SetCameraRTPose`, `SE_AttachCameraRT`, `SE_BindCameraRTToImage`, `SE_OverlayCameraRT`, `SE_DestroyCameraRT`, `SE_GetCameraRTStats`) powered by BO1's native ExtraCam pass with full `vid_restart` device-reset recovery.
+  - Added custom HLSL v2 texture samplers (`SE_SetShaderTexture`, `SE_ClearShaderTexture` binding disk images/LUTs or `"rt:<camId>"` cameras to `s2..s7`) and `ReadDirectoryChangesW` `<50ms` live asset hot-reloading (`se_hotwatch`, `SE_WatchAsset`, `SE_UnwatchAsset`, `SE_GetHotWatchStats`) with source-preserving shader reload.
+  - Added dynamic spotlights with light curves (`SE_AddDynamicSpotLight`, `SE_AttachSpotLight`, `SE_ClearDynamicSpotLights`), smooth atmosphere lerping (`SE_LerpFog`, `SE_LerpSun`, `SE_LerpFilmTweak`, `SE_ResetFilmTweak`), depth-tested 3D world geometry (`SE_WorldDrawArc`, `SE_WorldDrawRibbon`, `SE_WorldDrawRing`, `SE_WorldDrawDecal`, `SE_WorldDrawText3D`, `SE_WorldClearGeom3D`), and animated runtime textures (`SE_LoadAnimatedImage`, `SE_UnloadAnimatedImage`).
+
 ## [2.0.0] - 2026-12-26
 
 ### Added

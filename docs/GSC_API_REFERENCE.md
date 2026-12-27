@@ -433,3 +433,15 @@ All windows render after clean pre-overlay screenshots and post-process shaders,
 - **LZ4 Compression & Background Async Worker Pool:**
   - `SE_CompressLZ4(text)` / `SE_DecompressLZ4(base64Lz4)`
   - `SE_AsyncWriteFile(relPath, data, [callbackFn, compressLz4])`, `SE_AsyncReadFile(relPath, [callbackFn, decompressLz4])`, `SE_AsyncJsonParse(jsonStr, [callbackFn])`, `SE_AsyncJsonStringify(jsonStr, [callbackFn, pretty])`, `SE_AsyncHashFile(relPath, [callbackFn])`, `SE_AsyncCancelAll()`
+
+### Renderer Peak v3: RTT Cameras, HLSL v2 Samplers & Hot-Watch, Spotlights, Atmosphere Lerp & 3D Geometry (v2.1.0)
+- **RTT Secondary 3D Cameras:**
+  - `SE_CreateCameraRT(id, width, height, fov, [fpsLimit])`, `SE_SetCameraRTPose(id, origin, angles, [fov])`, `SE_AttachCameraRT(id, entOrEntNum, [tagName, offset, angles])`, `SE_BindCameraRTToImage(id, targetImageName)`, `SE_OverlayCameraRT(id, x, y, w, h, [alpha, zOrder])`, `SE_DestroyCameraRT(id)`, `SE_GetCameraRTStats(id)`
+- **HLSL v2 Texture Samplers & Live Asset Hot-Watcher:**
+  - `SE_SetShaderTexture(shaderId, slot2To7, relImagePathOrRtCam)` (`"rt:<camId>"` binds a live RTT camera) / `SE_ClearShaderTexture(shaderId, slot2To7)`
+  - `SE_WatchAsset(relPath, [kind, targetId])` / `SE_UnwatchAsset(relPath)` / `SE_GetHotWatchStats()` (enable with `se_hotwatch 1`)
+- **Spotlights, Smooth Atmosphere Lerp, 3D World Geometry & Animated Textures:**
+  - `SE_AddDynamicSpotLight(origin, dir, innerCone, outerCone, rgb, radius, intensity, [durationMs, curve, curveHz])` / `ent SE_AttachSpotLight(tagName, innerCone, outerCone, rgb, radius, intensity, [curve, curveHz])` / `SE_ClearDynamicSpotLights()`
+  - `SE_LerpFog(startDist, halfDist, rgb, maxOpacity, durationMs)` / `SE_LerpSun(rgb, dirVec, durationMs, [intensity])` / `SE_LerpFilmTweak(contrastVec, saturationVec, darkTintVec, lightTintVec, durationMs, [midTintVec, bleachVec])` / `SE_ResetFilmTweak()`
+  - `SE_WorldDrawArc`, `SE_WorldDrawRibbon`, `SE_WorldDrawRing`, `SE_WorldDrawDecal`, `SE_WorldDrawText3D`, `SE_WorldClearGeom3D`
+  - `SE_LoadAnimatedImage(targetGfxImage, relSheetPath, cols, rows, fps, [loopBool])` / `SE_UnloadAnimatedImage(targetGfxImage)`

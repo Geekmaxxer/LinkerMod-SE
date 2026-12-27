@@ -214,9 +214,12 @@
     <ClCompile Include="se_debug_bridge.cpp" />
     <ClCompile Include="se_events.cpp" />
     <ClCompile Include="se_gameplay_bridge.cpp" />
+    <ClCompile Include="se_geom3d_bridge.cpp" />
+    <ClCompile Include="se_hotwatch_bridge.cpp" />
     <ClCompile Include="se_plugin_bridge.cpp" />
     <ClCompile Include="se_input_bridge.cpp" />
     <ClCompile Include="se_render_bridge.cpp" />
+    <ClCompile Include="se_render_v3_bridge.cpp" />
     <ClCompile Include="se_script_bridge.cpp" />
     <ClCompile Include="se_script_vm.cpp" />
     <ClCompile Include="se_stdlib_bridge.cpp" />
@@ -320,9 +323,12 @@
     <ClInclude Include="se_debug_bridge.hpp" />
     <ClInclude Include="se_events.hpp" />
     <ClInclude Include="se_gameplay_bridge.hpp" />
+    <ClInclude Include="se_geom3d_bridge.hpp" />
+    <ClInclude Include="se_hotwatch_bridge.hpp" />
     <ClInclude Include="se_plugin_bridge.hpp" />
     <ClInclude Include="se_input_bridge.hpp" />
     <ClInclude Include="se_render_bridge.hpp" />
+    <ClInclude Include="se_render_v3_bridge.hpp" />
     <ClInclude Include="se_script_bridge.hpp" />
     <ClInclude Include="se_script_vm.hpp" />
     <ClInclude Include="se_stdlib_bridge.hpp" />
