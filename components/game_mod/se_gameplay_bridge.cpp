@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "se_gameplay_bridge.hpp"
+#include "se_prof_snap_bridge.hpp"
+#include "../se_core/se_profiler.hpp"
 #include "se_gameplay_v3_bridge.hpp"
 #include "se_events.hpp"
 #include "se_plugin_bridge.hpp"
@@ -842,7 +844,8 @@ void __cdecl hk_CG_CalcViewValues(int localClientNum) {
     CG_CalcViewValues_o(localClientNum);
     const bool camActive = se::gameplay::IsCameraRigActive();
     const bool plugCam = se::plugins::HasCallbacks(se::plugins::CallbackKind::CalcView);
-    if (!camActive && !plugCam) return;
+    const bool freecamActive = se::profiler::IsFreecamEnabled();
+    if (!camActive && !plugCam && !freecamActive) return;
 
     auto* cg = *reinterpret_cast<std::uint8_t**>(kCgArrayPtrAddr);
     if (!cg) return;
@@ -850,6 +853,22 @@ void __cdecl hk_CG_CalcViewValues(int localClientNum) {
     auto* viewAngles = reinterpret_cast<float*>(cg + kCgRefdefViewAnglesOff);
     auto* viewOrg    = reinterpret_cast<float*>(cg + kCgRefdefViewOrgOff);
     auto* viewAxis   = reinterpret_cast<float(*)[3]>(cg + kCgRefdefViewAxisOff);
+
+    if (freecamActive) {
+        static std::uint64_t s_lastFcMs = 0u;
+        const std::uint64_t nowMs = NowSteadyMs();
+        const float dtSec = (s_lastFcMs > 0u && nowMs > s_lastFcMs)
+            ? static_cast<float>(nowMs - s_lastFcMs) * 0.001f
+            : 0.016f;
+        s_lastFcMs = nowMs;
+        float fcFov = 0.0f;
+        if (SE_FreecamApplyToCalcView(viewOrg, viewAngles, fcFov, dtSec)) {
+            kAnglesToAxis(viewAngles, viewAxis);
+            if (fcFov > 0.0f) {
+                kCG_CalcFov(localClientNum, fcFov);
+            }
+        }
+    }
 
     if (camActive) {
         const auto cam = se::gameplay::SampleCamera(NowSteadyMs());

@@ -7,6 +7,7 @@
 #include "se_debug_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_gamepad_bridge.hpp"
+#include "se_prof_snap_bridge.hpp"
 #include "se_render_v3_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
@@ -1252,6 +1253,7 @@ void OnPrePresent(IDirect3DDevice9* device) {
     const auto nowMs = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(nowTp.time_since_epoch()).count());
     SE_GamepadPollFrame(nowMs);
+    SE_ProfilerOnFrameEnd();
     if (dtSec > 0.0001f && dtSec < 1.0f) {
         g_smoothedFps = g_smoothedFps * 0.9f + (1.0f / dtSec) * 0.1f;
     }

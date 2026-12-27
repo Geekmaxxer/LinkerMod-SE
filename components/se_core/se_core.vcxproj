@@ -121,6 +121,7 @@
     <ClInclude Include="se_patch_guard.hpp" />
     <ClInclude Include="se_pmove_v2.hpp" />
     <ClInclude Include="se_pools.hpp" />
+    <ClInclude Include="se_profiler.hpp" />
     <ClInclude Include="se_projectile_v2.hpp" />
     <ClInclude Include="se_render_lifecycle.hpp" />
     <ClInclude Include="se_rtt_camera.hpp" />
@@ -129,6 +130,7 @@
     <ClInclude Include="se_script_detours.hpp" />
     <ClInclude Include="se_script_registry.hpp" />
     <ClInclude Include="se_sha256.hpp" />
+    <ClInclude Include="se_snapshot.hpp" />
     <ClInclude Include="se_sound_override.hpp" />
     <ClInclude Include="se_spatial.hpp" />
     <ClInclude Include="se_stdlib.hpp" />
@@ -183,6 +185,7 @@
     <ClCompile Include="se_patch_guard.cpp" />
     <ClCompile Include="se_pmove_v2.cpp" />
     <ClCompile Include="se_pools.cpp" />
+    <ClCompile Include="se_profiler.cpp" />
     <ClCompile Include="se_projectile_v2.cpp" />
     <ClCompile Include="se_render_lifecycle.cpp" />
     <ClCompile Include="se_rtt_camera.cpp" />
@@ -191,6 +194,7 @@
     <ClCompile Include="se_script_detours.cpp" />
     <ClCompile Include="se_script_registry.cpp" />
     <ClCompile Include="se_sha256.cpp" />
+    <ClCompile Include="se_snapshot.cpp" />
     <ClCompile Include="se_sound_override.cpp" />
     <ClCompile Include="se_spatial.cpp" />
     <ClCompile Include="se_stdlib.cpp" />

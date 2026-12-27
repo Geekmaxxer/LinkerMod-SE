@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_debug_bridge.hpp"
+#include "se_prof_snap_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_vm_provenance.hpp"
 
@@ -1554,6 +1555,14 @@ const LmseDebugApi g_debugApi = {
     &Api_Debug_RegisterScriptReloadCb,
     &Api_Debug_UnregisterCallback,
     &Api_Debug_GetTelemetrySnapshot,
+    &SE_DebugApi_SetEntityPose,
+    &SE_DebugApi_SetEntityModel,
+    &SE_DebugApi_SpawnTempEntity,
+    &SE_DebugApi_DeleteEntity,
+    &SE_DebugApi_TriggerFx,
+    &SE_DebugApi_PlaySoundAlias,
+    &SE_DebugApi_HotReloadAsset,
+    &SE_DebugApi_GetProfilerSnapshot,
 };
 
 // =========================================================================
@@ -1703,6 +1712,7 @@ void SE_RegisterDebugCommands() {
     if (g_debugCommandsRegistered) return;
     g_debugCommandsRegistered = true;
     Cmd_AddCommandInternal("se_reloadscript", Cmd_SE_ReloadScript_f, &g_cmdReloadScript);
+    SE_RegisterProfilerCommands();
     se::log::Info("debugger", "registered console command: se_reloadscript");
 }
 

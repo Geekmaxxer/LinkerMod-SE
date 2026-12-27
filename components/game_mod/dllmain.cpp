@@ -15,11 +15,13 @@
 #include "se_hotwatch_bridge.hpp"
 #include "se_netvars_bridge.hpp"
 #include "se_plugin_bridge.hpp"
+#include "se_prof_snap_bridge.hpp"
 #include "se_projectile_v2_bridge.hpp"
 #include "se_input_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_render_v3_bridge.hpp"
 #include "se_script_bridge.hpp"
+#include "se_snapshot_bridge.hpp"
 #include "se_ui_bridge.hpp"
 #include "se_vm_provenance.hpp"
 #include "se_world_bridge.hpp"
@@ -210,6 +212,8 @@ BOOL GameMod_Init(HMODULE hModule)
 	SE_InstallRenderV3Hooks();
 	SE_InstallProjectileV2Hooks();
 	SE_InstallNetVarsHooks();
+	SE_InstallProfilerHooks();
+	SE_InstallSnapshotHooks();
 
 	{
 		SeHotWatchCallbacks hwCb{};
@@ -831,6 +835,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 		SE_UninstallNetVarsHooks();
 		SE_UninstallCoopHooks();
 		SE_UninstallUiHooks();
+		SE_UninstallProfilerHooks();
 		SE_UninstallDebugHooks();
 		se::Shutdown();
 		ReShade_Free();

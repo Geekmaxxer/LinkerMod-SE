@@ -82,6 +82,35 @@ typedef struct LmseDebugTelemetrySnapshot {
     char              activeMod[128];
 } LmseDebugTelemetrySnapshot;
 
+/* v3 profiler snapshot structures (Wave 19A, LinkerMod-SE v2.1.0+) */
+typedef struct LmseProfilerEntry {
+    uint32_t structSize;
+    int32_t  scriptInstance; /* 0 = server GSC, 1 = client CSC */
+    char     name[128];
+    uint64_t callCount;
+    uint64_t selfUs;
+    uint64_t inclusiveUs;
+    uint64_t maxUs;
+} LmseProfilerEntry;
+
+typedef struct LmseProfilerSnapshot {
+    uint32_t           structSize;
+    int32_t            active;
+    uint64_t           totalSamples;
+    uint32_t           entryCount;
+    LmseProfilerEntry* entries;
+} LmseProfilerSnapshot;
+
+/* Asset type selectors for LmseDebugApi::HotReloadAsset */
+#define LMSE_HOTRELOAD_ASSET_AUTO       0
+#define LMSE_HOTRELOAD_ASSET_SCRIPT     1
+#define LMSE_HOTRELOAD_ASSET_IMAGE      2
+#define LMSE_HOTRELOAD_ASSET_POSTSHADER 3
+
+/* Guard macro for safely checking tail-appended v3 function pointers */
+#define LMSE_DEBUG_API_HAS_FIELD(api, field) \
+    ((api) != NULL && (api)->structSize >= (uint32_t)(offsetof(LmseDebugApi, field) + sizeof((api)->field)))
+
 typedef void (LMSE_CALL* LmseBreakpointHitCb)(int32_t scriptInstance, uint32_t breakpointId,
                                               const char* file, uint32_t line, uint32_t column,
                                               void* userData);
@@ -116,6 +145,18 @@ typedef struct LmseDebugApi {
     int      (LMSE_CALL* UnregisterCallback)(uint32_t handle);
 
     int      (LMSE_CALL* GetTelemetrySnapshot)(LmseDebugTelemetrySnapshot* outSnapshot);
+
+    /* ---- v3 tail-appended extensions (guard with structSize / LMSE_DEBUG_API_HAS_FIELD) ---- */
+    int      (LMSE_CALL* SetEntityPose)(int32_t entNum, const float origin[3], const float angles[3]);
+    int      (LMSE_CALL* SetEntityModel)(int32_t entNum, const char* modelName);
+    int32_t  (LMSE_CALL* SpawnTempEntity)(const float origin[3], int32_t eventId, uint32_t eventParm);
+    int      (LMSE_CALL* DeleteEntity)(int32_t entNum);
+    int      (LMSE_CALL* TriggerFx)(const char* fxName, const float origin[3], const float angles[3]);
+    int      (LMSE_CALL* PlaySoundAlias)(const char* aliasName, const float origin[3], int32_t entNum);
+    int      (LMSE_CALL* HotReloadAsset)(int32_t assetType, const char* assetName, const char* filePath,
+                                         char* outErrorBuf, uint32_t outErrorCap);
+    int      (LMSE_CALL* GetProfilerSnapshot)(int32_t scriptInstance, LmseProfilerSnapshot* outSnapshot,
+                                              uint32_t maxEntries);
 } LmseDebugApi;
 
 #ifdef __cplusplus

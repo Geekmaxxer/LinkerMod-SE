@@ -15,10 +15,12 @@
 #include "se_input_bridge.hpp"
 #include "se_navmesh_bridge.hpp"
 #include "se_netvars_bridge.hpp"
+#include "se_prof_snap_bridge.hpp"
 #include "se_projectile_v2_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_render_v3_bridge.hpp"
 #include "se_script_vm.hpp"
+#include "se_snapshot_bridge.hpp"
 #include "se_stdlib_bridge.hpp"
 #include "se_ui_bridge.hpp"
 #include "se_vm_provenance.hpp"
@@ -590,6 +592,8 @@ void SE_InstallScriptExtenderHooks() {
     SE_RegisterNetVarsBuiltins();
     SE_RegisterAudioV3Builtins();
     SE_RegisterGamepadBuiltins();
+    SE_RegisterProfilerBuiltins();
+    SE_RegisterSnapshotBuiltins();
 
     auto& guard = se::GlobalPatchGuard();
 

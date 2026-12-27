@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "se_ui_bridge.hpp"
 #include "se_gamepad_bridge.hpp"
+#include "se_prof_snap_bridge.hpp"
 #include "../se_core/se_gamepad.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
@@ -1232,6 +1233,8 @@ void RenderDevOverlayInspector(const std::chrono::steady_clock::time_point& now)
             }
             ImGui::EndTabItem();
         }
+
+        SE_ProfilerRenderImGuiTab();
 
         ImGui::EndTabBar();
     }

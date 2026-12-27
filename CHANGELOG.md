@@ -33,6 +33,10 @@ All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https:/
 - **Audio Engine v3 (Wall/Water Occlusion & Doppler) & First-Class Gamepad/Controller Layer:**
   - Added zero-allocation Audio Engine v3 inline DSP occlusion (`SE_AudioSetOcclusion`, raycasted wall/water LPF & gain smoothing) and real-time velocity-tracked Doppler pitch shift (`SE_AudioSetDoppler`, `SE_AudioGetV3State`).
   - Added dynamically loaded XInput + RawInput gamepad support (`SE_GetGamepadConnected`, `SE_GetGamepadType`, `SE_GetGamepadAxis`, `SE_GetGamepadButton`, `SE_SetRumble`, `SE_StopRumble`, `SE_SetGamepadAimAssist`), automatic KB+M/Xbox/PlayStation glyph switching, ImGui gamepad navigation, analog-stick radial wheel selection, and `sdk/include/lmse/lmse_gamepad.h`.
+- **Live GSC/CSC Flamegraph Profiler, `LmseDebugApi v3`, Freecam/Replay & Native World Snapshot SDK:**
+  - Added a zero-overhead QPC GSC/CSC flamegraph profiler (`se_profiler 0/1`, `SE_ProfileStart`/`Stop`/`Reset`/`Mark`/`GetReport`, plus a 7th `"Profiler"` tab in `se_devoverlay` with rolling 120-frame histogram and per-function call/self/inclusive/max microsecond breakdown).
+  - Extended `sdk/include/lmse/lmse_debug.h` (`LmseDebugApi v3`, backwards-compatible with v2 offsets) with 8 tail-appended live tooling endpoints (`SetEntityPose`, `SetEntityModel`, `SpawnTempEntity`, `DeleteEntity`, `TriggerFx`, `PlaySoundAlias`, `HotReloadAsset`, `GetProfilerSnapshot`), and added Catmull-Rom freecam splines (`SE_Freecam*`) and deterministic input/pose replay (`SE_Replay*`).
+  - Added native server-frame pause/step fence and world snapshot primitives (`sdk/include/lmse/lmse_snapshot.h`, `SE_PauseServerFrame`, `SE_StepServerFrame`, `SE_CapturePlayerSnapshot`/`Restore`, `SE_CaptureActorSnapshot`/`Restore`, `SE_CaptureClockSnapshot`/`Restore`) enabling save-state and checkpoint plugins directly on top of LinkerMod-SE.
 
 ## [2.0.0] - 2026-12-26
 

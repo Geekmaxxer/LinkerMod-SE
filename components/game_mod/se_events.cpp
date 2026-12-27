@@ -16,10 +16,12 @@
 #include "se_input_bridge.hpp"
 #include "se_navmesh_bridge.hpp"
 #include "se_netvars_bridge.hpp"
+#include "se_prof_snap_bridge.hpp"
 #include "se_projectile_v2_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_render_v3_bridge.hpp"
 #include "se_script_vm.hpp"
+#include "se_snapshot_bridge.hpp"
 #include "se_stdlib_bridge.hpp"
 #include "se_telemetry.hpp"
 #include "se_ui_bridge.hpp"
@@ -174,6 +176,8 @@ void __cdecl hk_Scr_ShutdownSystem(scriptInstance_t inst, unsigned int sys, int 
         SE_ShutdownNavMesh(inst);
         SE_ShutdownProjectileV2(inst);
         SE_ShutdownNetVars(inst);
+        SE_ShutdownProfiler(inst);
+        SE_ShutdownSnapshot(inst);
         SE_ShutdownDebug(inst);
         SE_ShutdownUi(inst);
         SE_PluginDispatchMapShutdown(static_cast<int>(inst), static_cast<int>(sys));
