@@ -37,6 +37,9 @@ All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https:/
   - Added a zero-overhead QPC GSC/CSC flamegraph profiler (`se_profiler 0/1`, `SE_ProfileStart`/`Stop`/`Reset`/`Mark`/`GetReport`, plus a 7th `"Profiler"` tab in `se_devoverlay` with rolling 120-frame histogram and per-function call/self/inclusive/max microsecond breakdown).
   - Extended `sdk/include/lmse/lmse_debug.h` (`LmseDebugApi v3`, backwards-compatible with v2 offsets) with 8 tail-appended live tooling endpoints (`SetEntityPose`, `SetEntityModel`, `SpawnTempEntity`, `DeleteEntity`, `TriggerFx`, `PlaySoundAlias`, `HotReloadAsset`, `GetProfilerSnapshot`), and added Catmull-Rom freecam splines (`SE_Freecam*`) and deterministic input/pose replay (`SE_Replay*`).
   - Added native server-frame pause/step fence and world snapshot primitives (`sdk/include/lmse/lmse_snapshot.h`, `SE_PauseServerFrame`, `SE_StepServerFrame`, `SE_CapturePlayerSnapshot`/`Restore`, `SE_CaptureActorSnapshot`/`Restore`, `SE_CaptureClockSnapshot`/`Restore`) enabling save-state and checkpoint plugins directly on top of LinkerMod-SE.
+- **Plugin SDK v3 (`LMSE_API_VERSION = 3`) with Simultaneous `v1` + `v2` + `v3` Shims & New Starter Examples:**
+  - Promoted the native C/C++ Plugin SDK to **`LMSE_API_VERSION = 3`** across **15 zero-warning C11/C++20 headers** (adding `lmse_client_ents.h`, `lmse_gamepad.h`, and `lmse_snapshot.h` to `LmseHostApi`) while preserving simultaneous binary-compatible `api=1` and `api=2` host shims so existing plugins continue loading alongside v3 plugins without recompilation.
+  - Expanded total runtime-registered builtins to **907** (**470** server GSC functions, **77** server methods, **350** client CSC functions, **10** client methods), updated `tools/data/t5_builtins.json` and `lmse_gsc_audit.py`, and added two new v2.1.0 starter example mods (`examples/rtt_scope_and_nav_mod` and `examples/runtime_assets_and_audio_v3_mod`).
 
 ## [2.0.0] - 2026-12-26
 

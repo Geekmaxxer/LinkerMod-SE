@@ -1,27 +1,30 @@
 # LinkerMod-SE Native C/C++ Plugin SDK Guide
 
-LinkerMod-SE includes a versioned C11/C++20 native plugin ABI (**`LMSE_API_VERSION = 2`**, with a full backwards-compatible **`LMSE_API_VERSION = 1` shim**) modeled after SKSE/F4SE. Native plugins compile as **32-bit x86 (Win32) DLLs** against only the public headers under `sdk/include/lmse/`, with zero dependency on LinkerMod-SE internal sources. Existing v1.0.x plugins continue to load side by side with v2 plugins without recompilation.
+LinkerMod-SE includes a versioned C11/C++20 native plugin ABI (**`LMSE_API_VERSION = 3`**, with simultaneous backwards-compatible **`LMSE_API_VERSION = 1`** and **`LMSE_API_VERSION = 2`** shims) modeled after SKSE/F4SE. Native plugins compile as **32-bit x86 (Win32) DLLs** against only the public headers under `sdk/include/lmse/`, with zero dependency on LinkerMod-SE internal sources. Existing v1.0.x (`api=1`) and v2.0.0 (`api=2`) plugins continue to load side by side with v2.1.0 (`api=3`) plugins without recompilation.
 
 ## 1. Public SDK Headers (`sdk/include/lmse/`)
 
-All **12 headers** compile cleanly under both C11 (`-std=c11 -Wall -Wextra -Werror`) and C++20 (`-std=c++20 -Wall -Wextra -Werror`):
+All **15 headers** compile cleanly under both C11 (`-std=c11 -Wall -Wextra -Werror`) and C++20 (`-std=c++20 -Wall -Wextra -Werror`):
 
 | Header | Contents |
 | --- | --- |
-| `lmse_api.h` | Master `LmseHostApi` table, `LMSE_API_VERSION = 2` (`LMSE_API_VERSION_MIN = 1`), logging, and all sub-API pointers |
+| `lmse_api.h` | Master `LmseHostApi` table, `LMSE_API_VERSION = 3` (`LMSE_API_VERSION_MIN = 1`), logging, and all 13 sub-API pointers |
 | `lmse_plugin.h` | `LmsePluginInfo`, `LMSE_PluginQuery`, `LMSE_PluginLoad`, `LMSE_PluginUnload`, flags, `LMSE_CALL` / `LMSE_EXPORT` |
 | `lmse_script.h` | Register GSC/CSC builtins & methods, typed arg getters/return setters, `ExecThread` |
 | `lmse_events.h` | Lifecycle & gameplay hooks: `OnMapLoad`, `OnMapShutdown`, `OnPreMapRestart`, `OnServerFrame`, `OnClientFrame`, `OnPmovePre`/`Post`, `OnCalcView`, `OnCalcViewmodel`, `OnBulletFire`, `OnNetMessage` |
 | `lmse_render.h` | D3D9 draw callback (`connState`, `isPaused`, `keyCatchers`), `WorldToScreen`, `GetEntityOrigin`, `GetEntityTagOrigin`, `GetLocalPlayerViewState`, `AddDynamicLight`, `ClearDynamicLights`, 2D/3D texture swaps, multi-pass HLSL shaders + depth access, 2D overlays, flipbook sprites, 3D primitives, 3D XModel silhouette outlines, stock HUD suppression, screenshots |
 | `lmse_ui.h` | Shared Dear ImGui context registration (`RegisterDrawCallback`, `UnregisterDrawCallback`, `GetImGuiContext`, `WantCaptureMouse`, `WantCaptureKeyboard`) so plugins render custom ImGui windows cleanly on the shared D3D9 lifecycle |
-| `lmse_debug.h` | Live debugger & hot-reload contract (`LmseDebugApi`): `ReloadScript`, `ListThreads`, `GetStackTrace`, `InspectLocalVars`, `InspectEntityFields`, breakpoints, `Continue`/`StepOver`/`StepInto`/`StepOut`, console output tap, and structured telemetry snapshots |
+| `lmse_debug.h` | Live debugger, hot-reload & profiler contract (`LmseDebugApi v3`, binary-compatible with v2): `ReloadScript`, `ListThreads`, `GetStackTrace`, `InspectLocalVars`, `InspectEntityFields`, breakpoints, `Continue`/`StepOver`/`StepInto`/`StepOut`, console output tap, live entity/FX/sound/asset mutation endpoints, and profiler snapshots |
 | `lmse_net.h` | Co-op networking contract (`LmseNetApi`): chunked reliable 64 KiB `SendToClientLarge` / `BroadcastToClientsLarge` / `SendToServerLarge`, client count/max/ping/name/host queries, and message callbacks |
-| `lmse_audio.h` | Retail mixer mute/volume scaling + external 2D & 3D spatialized audio playback + real-time DSP (biquad filters, reverb & spatial reverb zones, smooth fades, synchronized multi-stem music crossfading, peak metering) |
+| `lmse_client_ents.h` | 4,096-slot native Client-Side Visual Entities & sidecar Detour NavMesh contract (`LmseClientEntsApi`): zero-`g_entities` model spawning/movement/outlines, box-grid/mesh NavMesh queries, and dynamic obstacle carving |
+| `lmse_gamepad.h` | Gamepad & controller contract (`LmseGamepadApi`): XInput + RawInput connection/type/glyph queries, normalized stick/trigger axes, button states, dual-motor rumble, and aim-assist control |
+| `lmse_snapshot.h` | Native world & VM snapshot contract (`LmseSnapshotApi`): server-frame pause/step fence, player/actor/clock snapshot capture & restore, and JSON serialization for save-state plugins |
+| `lmse_audio.h` | Retail mixer mute/volume scaling + external 2D & 3D spatialized audio playback + real-time DSP (biquad filters, reverb & spatial reverb zones, occlusion, Doppler, smooth fades, synchronized multi-stem music crossfading, peak metering) |
 | `lmse_assets.h` | XAsset lookup, pool telemetry, and pre-load pool size requests |
 | `lmse_dvar.h` | Runtime DVAR & console command registration, DVAR getters/setters |
 | `lmse_memory.h` | Verified retail binary info, `VerifyBytes`, `VerifyAndPatch`, `DetourFunction`, `PatchCall` |
 
-Every interface struct begins with `uint32_t structSize` so future API revisions remain backwards-compatible without breaking existing plugins. Plugins compiled for `LMSE_API_VERSION = 1` automatically receive the v1-compatible `LmseHostApi` view and keep working unchanged.
+Every interface struct begins with `uint32_t structSize` so future API revisions remain backwards-compatible without breaking existing plugins. Plugins compiled for `LMSE_API_VERSION = 1` or `LMSE_API_VERSION = 2` automatically receive their matching `LmseHostApi` shim view and keep working unchanged alongside `LMSE_API_VERSION = 3` plugins.
 
 ---
 

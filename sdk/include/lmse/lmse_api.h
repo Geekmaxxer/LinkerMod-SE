@@ -14,6 +14,9 @@
 #include "lmse_debug.h"
 #include "lmse_ui.h"
 #include "lmse_net.h"
+#include "lmse_client_ents.h"
+#include "lmse_gamepad.h"
+#include "lmse_snapshot.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,10 +48,15 @@ typedef struct LmseHostApi {
     const LmseDvarApi*   dvar;
     const LmseMemoryApi* memory;
 
-    /* v2 sub-APIs (tail-appended; check structSize >= sizeof(LmseHostApi)) */
+    /* v2 sub-APIs (tail-appended; check structSize >= offsetof(LmseHostApi, clientEnts)) */
     const LmseDebugApi*  debug;
     const LmseUiApi*     ui;
     const LmseNetApi*    net;
+
+    /* v3 sub-APIs (tail-appended; check structSize >= sizeof(LmseHostApi)) */
+    const LmseClientEntsApi* clientEnts;
+    const LmseGamepadApi*    gamepad;
+    const LmseSnapshotApi*   snapshot;
 } LmseHostApi;
 
 #ifdef __cplusplus

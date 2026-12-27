@@ -8,9 +8,9 @@ extern "C" {
 #endif
 
 #define LMSE_API_VERSION_MIN 1u
-#define LMSE_API_VERSION     2u
+#define LMSE_API_VERSION     3u
 #define LMSE_VERSION_MAJOR   2u
-#define LMSE_VERSION_MINOR   0u
+#define LMSE_VERSION_MINOR   1u
 #define LMSE_VERSION_PATCH   0u
 #define LMSE_VERSION_PACKED  ((LMSE_VERSION_MAJOR << 16) | (LMSE_VERSION_MINOR << 8) | (LMSE_VERSION_PATCH))
 

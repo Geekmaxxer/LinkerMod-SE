@@ -32,10 +32,13 @@
 #include <unordered_map>
 #include <vector>
 
-// Wave 7/8/9/11 cross-module API providers and render v2 bridge helpers
-const LmseDebugApi* SE_GetDebugApi();
-const LmseUiApi*    SE_GetUiApi();
-const LmseNetApi*   SE_GetNetApi();
+// Wave 7/8/9/11/14/18/19 cross-module API providers and render v2 bridge helpers
+const LmseDebugApi*      SE_GetDebugApi();
+const LmseUiApi*         SE_GetUiApi();
+const LmseNetApi*        SE_GetNetApi();
+const LmseClientEntsApi* SE_GetClientEntsApi();
+const LmseGamepadApi*    SE_GetGamepadApi();
+const LmseSnapshotApi*   SE_GetSnapshotApi();
 
 bool SE_RenderIsDepthSamplingAvailable();
 bool SE_RenderSetEntityOutline(int entNum, float r, float g, float b, float a, float width, bool throughWalls);
@@ -1039,6 +1042,7 @@ std::string g_hostGameRootStr;
 std::string g_hostModDirStr;
 LmseHostApi g_hostApiV1{};
 LmseHostApi g_hostApiV2{};
+LmseHostApi g_hostApiV3{};
 bool g_pluginsLoaded = false;
 
 void PopulateHostApi(LmseHostApi& dst, std::uint32_t negotiatedApiVersion) {
@@ -1059,6 +1063,9 @@ void PopulateHostApi(LmseHostApi& dst, std::uint32_t negotiatedApiVersion) {
     dst.debug = SE_GetDebugApi();
     dst.ui = SE_GetUiApi();
     dst.net = SE_GetNetApi();
+    dst.clientEnts = SE_GetClientEntsApi();
+    dst.gamepad = SE_GetGamepadApi();
+    dst.snapshot = SE_GetSnapshotApi();
 }
 
 } // namespace
@@ -1075,12 +1082,17 @@ const LmseHostApi* SE_GetPluginHostApiV2() {
     return g_pluginsLoaded ? &g_hostApiV2 : nullptr;
 }
 
+const LmseHostApi* SE_GetPluginHostApiV3() {
+    return g_pluginsLoaded ? &g_hostApiV3 : nullptr;
+}
+
 void SE_LoadPlugins() {
     if (g_pluginsLoaded) return;
     g_pluginsLoaded = true;
 
     se::script_reg::RegisterFeature("native_plugins");
     se::script_reg::RegisterFeature("native_plugins_v2");
+    se::script_reg::RegisterFeature("native_plugins_v3");
 
     const std::filesystem::path gameRoot = se::GetGameRoot();
     const auto& manifest = se::manifest::GetActiveManifest();
@@ -1093,7 +1105,8 @@ void SE_LoadPlugins() {
     g_hostModDirStr = activeModDir.string();
 
     PopulateHostApi(g_hostApiV1, 1u);
-    PopulateHostApi(g_hostApiV2, LMSE_API_VERSION);
+    PopulateHostApi(g_hostApiV2, 2u);
+    PopulateHostApi(g_hostApiV3, LMSE_API_VERSION);
 
     const auto candidates = se::plugins::DiscoverPluginPaths(gameRoot, activeModDir, manifest.plugins);
     if (candidates.empty()) {
@@ -1169,7 +1182,9 @@ void SE_LoadPlugins() {
         se::plugins::SetCurrentLoadingPluginId(pluginId);
         int loadRet = 0;
         exc = 0;
-        const LmseHostApi* hostApiForPlugin = (info.apiVersion == 1u) ? &g_hostApiV1 : &g_hostApiV2;
+        const LmseHostApi* hostApiForPlugin =
+            (info.apiVersion == 1u) ? &g_hostApiV1 :
+            (info.apiVersion == 2u) ? &g_hostApiV2 : &g_hostApiV3;
         const bool okSeh = SehCallLoad(loadFn, hostApiForPlugin, &loadRet, &exc);
         se::plugins::SetCurrentLoadingPluginId(0u);
 

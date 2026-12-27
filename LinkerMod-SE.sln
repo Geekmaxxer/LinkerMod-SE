@@ -109,6 +109,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "server_mod", "components\se
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "se_v2_selftest_plugin", "tests\se_v2_selftest_plugin\se_v2_selftest_plugin.vcxproj", "{A8C3E214-9D6B-4B7F-83E1-52F0C94A2200}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "se_v3_selftest_plugin", "tests\se_v3_selftest_plugin\se_v3_selftest_plugin.vcxproj", "{B9D4F325-0E7C-4C80-94F2-6301D05B3301}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Win32 = Debug|Win32
@@ -309,6 +311,12 @@ Global
 		{A8C3E214-9D6B-4B7F-83E1-52F0C94A2200}.Production|Win32.Build.0 = Release|Win32
 		{A8C3E214-9D6B-4B7F-83E1-52F0C94A2200}.Release|Win32.ActiveCfg = Release|Win32
 		{A8C3E214-9D6B-4B7F-83E1-52F0C94A2200}.Release|Win32.Build.0 = Release|Win32
+		{B9D4F325-0E7C-4C80-94F2-6301D05B3301}.Debug|Win32.ActiveCfg = Debug|Win32
+		{B9D4F325-0E7C-4C80-94F2-6301D05B3301}.Debug|Win32.Build.0 = Debug|Win32
+		{B9D4F325-0E7C-4C80-94F2-6301D05B3301}.Production|Win32.ActiveCfg = Release|Win32
+		{B9D4F325-0E7C-4C80-94F2-6301D05B3301}.Production|Win32.Build.0 = Release|Win32
+		{B9D4F325-0E7C-4C80-94F2-6301D05B3301}.Release|Win32.ActiveCfg = Release|Win32
+		{B9D4F325-0E7C-4C80-94F2-6301D05B3301}.Release|Win32.Build.0 = Release|Win32
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
