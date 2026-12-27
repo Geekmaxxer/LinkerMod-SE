@@ -3,12 +3,14 @@
 #include "se_assets_v3_bridge.hpp"
 #include "se_plugin_bridge.hpp"
 #include "se_audio_bridge.hpp"
+#include "se_audio_v3_bridge.hpp"
 #include "se_autoload.hpp"
 #include "se_client_ent_bridge.hpp"
 #include "se_coop_bridge.hpp"
 #include "se_debug_bridge.hpp"
 #include "se_gameplay_bridge.hpp"
 #include "se_gameplay_v3_bridge.hpp"
+#include "se_gamepad_bridge.hpp"
 #include "se_geom3d_bridge.hpp"
 #include "se_hotwatch_bridge.hpp"
 #include "se_input_bridge.hpp"
@@ -154,6 +156,8 @@ void __cdecl hk_Scr_ShutdownSystem(scriptInstance_t inst, unsigned int sys, int 
         SE_ShutdownRender(inst);
         SE_ShutdownInput(inst);
         SE_ShutdownAudio(inst);
+        SE_ShutdownAudioV3();
+        SE_ShutdownGamepad();
         SE_ShutdownGameplay(inst);
         SE_ShutdownWorld(inst);
         SE_ShutdownCoop(inst);
@@ -194,6 +198,7 @@ void __cdecl hk_SV_MapRestart() {
     SE_VmUtilsTickServer();
     SE_ProjectileV2TickServer(0.05f);
     SE_NetVarsTick();
+    SE_AudioV3UpdateOnGameFrame(0.05f);
     const int restartPending = *reinterpret_cast<const int*>(0x027F7064u);
     const bool svRunning = (com_sv_running != nullptr && com_sv_running->current.enabled);
     if (restartPending != 0 && svRunning) {

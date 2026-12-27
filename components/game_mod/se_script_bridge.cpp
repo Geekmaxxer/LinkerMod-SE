@@ -2,12 +2,14 @@
 #include "se_script_bridge.hpp"
 #include "se_assets_v3_bridge.hpp"
 #include "se_audio_bridge.hpp"
+#include "se_audio_v3_bridge.hpp"
 #include "se_client_ent_bridge.hpp"
 #include "se_coop_bridge.hpp"
 #include "se_debug_bridge.hpp"
 #include "se_events.hpp"
 #include "se_gameplay_bridge.hpp"
 #include "se_gameplay_v3_bridge.hpp"
+#include "se_gamepad_bridge.hpp"
 #include "se_geom3d_bridge.hpp"
 #include "se_hotwatch_bridge.hpp"
 #include "se_input_bridge.hpp"
@@ -586,6 +588,8 @@ void SE_InstallScriptExtenderHooks() {
     SE_RegisterNavMeshBuiltins();
     SE_RegisterProjectileV2Builtins();
     SE_RegisterNetVarsBuiltins();
+    SE_RegisterAudioV3Builtins();
+    SE_RegisterGamepadBuiltins();
 
     auto& guard = se::GlobalPatchGuard();
 

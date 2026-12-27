@@ -208,6 +208,7 @@
     <ClCompile Include="scr_cmds.cpp" />
     <ClCompile Include="se_assets_v3_bridge.cpp" />
     <ClCompile Include="se_audio_bridge.cpp" />
+    <ClCompile Include="se_audio_v3_bridge.cpp" />
     <ClCompile Include="se_autoload.cpp" />
     <ClCompile Include="se_client_ent_bridge.cpp" />
     <ClCompile Include="se_coop_bridge.cpp" />
@@ -215,6 +216,7 @@
     <ClCompile Include="se_events.cpp" />
     <ClCompile Include="se_gameplay_bridge.cpp" />
     <ClCompile Include="se_gameplay_v3_bridge.cpp" />
+    <ClCompile Include="se_gamepad_bridge.cpp" />
     <ClCompile Include="se_geom3d_bridge.cpp" />
     <ClCompile Include="se_hotwatch_bridge.cpp" />
     <ClCompile Include="se_navmesh_bridge.cpp" />
@@ -322,12 +324,14 @@
     <ClInclude Include="se_assets_v3_bridge.hpp" />
     <ClInclude Include="se_autoload.hpp" />
     <ClInclude Include="se_audio_bridge.hpp" />
+    <ClInclude Include="se_audio_v3_bridge.hpp" />
     <ClInclude Include="se_client_ent_bridge.hpp" />
     <ClInclude Include="se_coop_bridge.hpp" />
     <ClInclude Include="se_debug_bridge.hpp" />
     <ClInclude Include="se_events.hpp" />
     <ClInclude Include="se_gameplay_bridge.hpp" />
     <ClInclude Include="se_gameplay_v3_bridge.hpp" />
+    <ClInclude Include="se_gamepad_bridge.hpp" />
     <ClInclude Include="se_geom3d_bridge.hpp" />
     <ClInclude Include="se_hotwatch_bridge.hpp" />
     <ClInclude Include="se_navmesh_bridge.hpp" />

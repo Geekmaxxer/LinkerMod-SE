@@ -1,4 +1,5 @@
 #include "se_audio_engine.hpp"
+#include "se_audio_v3.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1127,12 +1128,16 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
         const float* src = v.pcm->stereo_samples.data();
         const bool hasFilter = !v.filter.IsBypassed();
         const bool hasFades = v.vol_fade.active || v.pitch_fade.active;
+        const bool hasV3 = se::audio_v3::HasActiveVoices();
+        if (hasV3 && !se::audio_v3::IsInlineDspMode()) {
+            se::audio_v3::SetInlineDspMode(true);
+        }
 
         float vPeak = 0.0f;
         double vSumSq = 0.0;
         std::size_t rendered = 0u;
 
-        if (!hasFilter && !hasFades) {
+        if (!hasFilter && !hasFades && !hasV3) {
             const float gainL = v.volume * spL * masterScale;
             const float gainR = v.volume * spR * masterScale;
             const double step = static_cast<double>(v.pitch);
@@ -1203,6 +1208,9 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
             if (rendered > 0u) {
                 if (hasFilter) {
                     v.filter.ProcessStereo(voice_buf_, rendered);
+                }
+                if (hasV3) {
+                    se::audio_v3::ProcessVoiceAudioBlock(v.handle, voice_buf_, rendered, kSampleRate);
                 }
                 for (std::size_t i = 0; i < rendered; ++i) {
                     const float l = voice_buf_[i * 2u];

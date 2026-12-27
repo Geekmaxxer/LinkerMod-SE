@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "se_ui_bridge.hpp"
+#include "se_gamepad_bridge.hpp"
+#include "../se_core/se_gamepad.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
 #include "se_vm_provenance.hpp"
@@ -392,8 +394,20 @@ void RenderRadialWheelWidget(const se::ui::Window& win, const se::ui::Widget& w,
     const float innerR = outerR * 0.28f;
 
     ImGuiIO& io = ImGui::GetIO();
-    const float dx = io.MousePos.x - cx;
-    const float dy = io.MousePos.y - cy;
+    float dx = io.MousePos.x - cx;
+    float dy = io.MousePos.y - cy;
+    const int primaryPad = se::gamepad::GetPrimaryConnectedPad();
+    if (primaryPad >= 0 && se::gamepad::GetActiveGlyphType() != LMSE_GLYPH_KEYBOARD_MOUSE) {
+        LmseGamepadState padSt{};
+        if (se::gamepad::GetPadState(primaryPad, padSt) && padSt.connected) {
+            const float sx = (std::fabs(padSt.rx) > 0.25f || std::fabs(padSt.ry) > 0.25f) ? padSt.rx : padSt.lx;
+            const float sy = (std::fabs(padSt.rx) > 0.25f || std::fabs(padSt.ry) > 0.25f) ? padSt.ry : padSt.ly;
+            if (std::fabs(sx) > 0.25f || std::fabs(sy) > 0.25f) {
+                dx = sx * outerR;
+                dy = -sy * outerR;
+            }
+        }
+    }
     const int hovered = se::ui::ComputeRadialSector(dx, dy, innerR, count);
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -2033,6 +2047,7 @@ void SE_UiRenderFrame(IDirect3DDevice9* device) {
 
     ImGui_ImplDX9_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    SE_GamepadFeedImGui(&ImGui::GetIO());
     ImGui::NewFrame();
 
     if (hasActiveUi) {

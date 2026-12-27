@@ -468,3 +468,7 @@ All windows render after clean pre-overlay screenshots and post-process shaders,
 - `SE_DeleteNetVar(entOrLevel, key)` / `SE_ClearNetVars([entOrLevel])` / `SE_SyncNetVarsNow()`
 - `SE_OnNetVarChanged(keyFilterOrUndefined, callback)` / `SE_RemoveNetVarListener(handle)`
 - `SE_GetCoopHandshakeStatus([playerOrClientNum])` -> struct (`verified`, `compatible`, `reason`, `mod_name`, `lmse_version`)
+
+### Audio Engine v3 (Occlusion & Doppler) & Gamepad/Controller Layer (v2.1.0)
+- **Audio v3:** `SE_AudioSetOcclusion(handle, enabledBool, [occludedCutoffHz, occludedGainScale])`, `SE_AudioSetDoppler(handle, factor0To4)`, `SE_AudioGetV3State(handle)` -> struct (`occlusion_enabled`, `occluded`, `cutoff_hz`, `gain_scale`, `doppler_factor`, `doppler_pitch`)
+- **Gamepad / Controller:** `SE_GetGamepadConnected([padIdx])`, `SE_GetGamepadType([padIdx])` (`"keyboard_mouse"`, `"xbox"`, `"playstation"`), `SE_GetGamepadAxis(padIdx, axisName)`, `SE_GetGamepadButton(padIdx, buttonName)`, `SE_SetRumble(padIdx, leftMotor, rightMotor, durationMs)`, `SE_StopRumble([padIdx])`, `SE_SetGamepadAimAssist(enabledBool, strength, maxRange)`

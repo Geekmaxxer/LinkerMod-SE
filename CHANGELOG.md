@@ -30,6 +30,9 @@ All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https:/
 - **Replicated Co-op NetVars, Join Handshake, Ability Sync & `server_mod` Parity:**
   - Added delta-compressed replicated global and per-entity state tables (`SE_SetNetVar`, `SE_GetNetVar`, `SE_HasNetVar`, `SE_DeleteNetVar`, `SE_ClearNetVars`, `SE_OnNetVarChanged`, `SE_RemoveNetVarListener`, `SE_SyncNetVarsNow`) with automatic late-join full snapshot sync and gap-detected resync over the chunked reliable NetBus.
   - Added co-op join version/mod handshake verification (`SE_GetCoopHandshakeStatus`), remote client `BG_Pmove` v2 movement config/zone replication, and `se_core` NetVars/chunked-NetBus parity in `server_mod.dll`.
+- **Audio Engine v3 (Wall/Water Occlusion & Doppler) & First-Class Gamepad/Controller Layer:**
+  - Added zero-allocation Audio Engine v3 inline DSP occlusion (`SE_AudioSetOcclusion`, raycasted wall/water LPF & gain smoothing) and real-time velocity-tracked Doppler pitch shift (`SE_AudioSetDoppler`, `SE_AudioGetV3State`).
+  - Added dynamically loaded XInput + RawInput gamepad support (`SE_GetGamepadConnected`, `SE_GetGamepadType`, `SE_GetGamepadAxis`, `SE_GetGamepadButton`, `SE_SetRumble`, `SE_StopRumble`, `SE_SetGamepadAimAssist`), automatic KB+M/Xbox/PlayStation glyph switching, ImGui gamepad navigation, analog-stick radial wheel selection, and `sdk/include/lmse/lmse_gamepad.h`.
 
 ## [2.0.0] - 2026-12-26
 

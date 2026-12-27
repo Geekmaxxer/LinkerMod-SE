@@ -4,6 +4,7 @@
 #include "se_stdlib_bridge.hpp"
 
 #include "../se_core/se_audio_engine.hpp"
+#include "../se_core/se_audio_v3.hpp"
 #include "../se_core/se_log.hpp"
 #include "../se_core/se_patch_guard.hpp"
 #include "../se_core/se_sandbox_fs.hpp"
@@ -180,6 +181,10 @@ void __cdecl Builtin_SE_AudioPlay3D() {
     const bool loop = ReadIntArg(Inst, 5, 0) != 0;
     const float pitch = ReadNumArg(Inst, 6, 1.0f);
     const std::uint32_t h = se::audio::Engine().PlayFile3D(absPath, pos, vol, minDist, maxDist, loop, pitch);
+    if (h != 0u) {
+        se::audio_v3::SetVoicePosition(h, pos);
+        se::audio_v3::SetVoiceBasePitch(h, pitch);
+    }
     se::vm::AddInt(static_cast<int>(h), Inst);
 }
 
@@ -194,17 +199,23 @@ void __cdecl Builtin_SE_AudioUpdate3D() {
     se::vm::GetVector(1, pos, Inst);
     const float minDist = ReadNumArg(Inst, 2, -1.0f);
     const float maxDist = ReadNumArg(Inst, 3, -1.0f);
-    se::vm::AddInt(se::audio::Engine().Update3D(h, pos, minDist, maxDist) ? 1 : 0, Inst);
+    const bool ok = se::audio::Engine().Update3D(h, pos, minDist, maxDist);
+    if (ok) {
+        se::audio_v3::SetVoicePosition(h, pos);
+    }
+    se::vm::AddInt(ok ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_AudioStop() {
     const auto h = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
+    se::audio_v3::ClearVoice(h);
     se::vm::AddInt(se::audio::Engine().Stop(h) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_AudioStopAll() {
+    se::audio_v3::ResetAll();
     se::audio::Engine().StopAll();
     se::vm::AddInt(1, Inst);
 }
@@ -240,6 +251,7 @@ void __cdecl Builtin_SE_AudioSetPitch() {
     }
     const auto h = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
     const float pitch = ReadNumArg(Inst, 1, 1.0f);
+    se::audio_v3::SetVoiceBasePitch(h, pitch);
     se::vm::AddInt(se::audio::Engine().SetPitch(h, pitch) ? 1 : 0, Inst);
 }
 

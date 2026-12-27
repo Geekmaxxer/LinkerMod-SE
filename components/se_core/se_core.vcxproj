@@ -93,6 +93,7 @@
     <ClInclude Include="se_async_worker.hpp" />
     <ClInclude Include="se_audio_dsp.hpp" />
     <ClInclude Include="se_audio_engine.hpp" />
+    <ClInclude Include="se_audio_v3.hpp" />
     <ClInclude Include="se_client_ents.hpp" />
     <ClInclude Include="se_collections.hpp" />
     <ClInclude Include="se_compiler_arena.hpp" />
@@ -103,6 +104,7 @@
     <ClInclude Include="se_event_registry.hpp" />
     <ClInclude Include="se_executable.hpp" />
     <ClInclude Include="se_gameplay_state.hpp" />
+    <ClInclude Include="se_gamepad.hpp" />
     <ClInclude Include="se_geom3d.hpp" />
     <ClInclude Include="se_hotreload.hpp" />
     <ClInclude Include="se_hotwatch.hpp" />
@@ -153,6 +155,7 @@
     <ClCompile Include="se_async_worker.cpp" />
     <ClCompile Include="se_audio_dsp.cpp" />
     <ClCompile Include="se_audio_engine.cpp" />
+    <ClCompile Include="se_audio_v3.cpp" />
     <ClCompile Include="se_client_ents.cpp" />
     <ClCompile Include="se_collections.cpp" />
     <ClCompile Include="se_compiler_arena.cpp" />
@@ -163,6 +166,7 @@
     <ClCompile Include="se_event_registry.cpp" />
     <ClCompile Include="se_executable.cpp" />
     <ClCompile Include="se_gameplay_state.cpp" />
+    <ClCompile Include="se_gamepad.cpp" />
     <ClCompile Include="se_geom3d.cpp" />
     <ClCompile Include="se_hotreload.cpp" />
     <ClCompile Include="se_hotwatch.cpp" />

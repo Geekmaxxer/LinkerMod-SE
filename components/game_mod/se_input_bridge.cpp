@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "se_input_bridge.hpp"
+#include "../se_core/se_gamepad.hpp"
+#include <chrono>
 #include "se_script_vm.hpp"
 
 #include "../se_core/se_input_state.hpp"
@@ -321,6 +323,12 @@ void SE_RegisterInputBuiltins() {
 
 void SE_OnInputKeyEvent(int key, bool down) {
     se::input::OnKeyEvent(key, down);
+    if (down) {
+        const auto nowMs = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        se::gamepad::NotifyKeyboardMouseActivity(nowMs);
+    }
     if (down) {
         if (key == 206) { // K_MWHEELUP
             se::input::OnMouseScroll(+1);
