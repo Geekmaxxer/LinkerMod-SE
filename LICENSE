@@ -27,4 +27,5 @@ Third-Party Components:
 - stb_vorbis by Sean Barrett (Public Domain / MIT, see components/shared/stb_vorbis.c)
 - stb_truetype by Sean Barrett (Public Domain / MIT, see components/shared/stb_truetype.h)
 - LZ4 by Yann Collet (BSD 2-Clause, see components/shared/lz4/LICENSE)
+- Recast/Detour by Mikko Mononen (zlib License, see components/shared/detour/License.txt)
 - Dear ImGui v1.91.8 by Omar Cornut (MIT, see components/shared/imgui/LICENSE.txt)

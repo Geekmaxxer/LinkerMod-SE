@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_gameplay_bridge.hpp"
+#include "se_gameplay_v3_bridge.hpp"
 #include "se_events.hpp"
 #include "se_plugin_bridge.hpp"
 #include "se_script_vm.hpp"
@@ -520,7 +521,9 @@ int __cdecl hk_PmoveSingle(void* pm) {
                 !se::gameplay::HasAnyActiveCustomPerks() &&
                 !se::gameplay::HasAnyPlayerWeaponMods() &&
                 !hasPluginPmovePre && !hasPluginPmovePost)) {
-        return PmoveSingle_o(pm);
+        const int r = PmoveSingle_o(pm);
+        if (pm) SE_PmoveV2OnPmoveSingle(pm);
+        return r;
     }
 
     auto* pmBytes = reinterpret_cast<std::uint8_t*>(pm);
@@ -530,7 +533,7 @@ int __cdecl hk_PmoveSingle(void* pm) {
     }
 
     const int clientNum = static_cast<unsigned char>(ps->clientNum);
-    const bool isClient = (pmBytes[0x24Cu] == 1u);
+    const bool isClient = (pmBytes[0x24Cu] == 0u);
 
     if (hasPluginPmovePre) {
         SE_PluginDispatchPmovePre(pm, ps, clientNum, isClient ? 1 : 0);
@@ -546,6 +549,7 @@ int __cdecl hk_PmoveSingle(void* pm) {
 
     if (!prof.enabled && std::fabs(combinedSpeedScale - 1.0f) < 0.001f) {
         const int r = PmoveSingle_o(pm);
+        SE_PmoveV2OnPmoveSingle(pm);
         if (hasPluginPmovePost) {
             SE_PluginDispatchPmovePost(pm, ps, clientNum, isClient ? 1 : 0);
         }
@@ -714,6 +718,7 @@ int __cdecl hk_PmoveSingle(void* pm) {
     }
 
     se::gameplay::SetPlayerMoveRuntime(clientNum, isClient, rt);
+    SE_PmoveV2OnPmoveSingle(pm);
     if (hasPluginPmovePost) {
         SE_PluginDispatchPmovePost(pm, ps, clientNum, isClient ? 1 : 0);
     }

@@ -7,9 +7,12 @@
 #include "se_debug_bridge.hpp"
 #include "se_events.hpp"
 #include "se_gameplay_bridge.hpp"
+#include "se_gameplay_v3_bridge.hpp"
 #include "se_geom3d_bridge.hpp"
 #include "se_hotwatch_bridge.hpp"
 #include "se_input_bridge.hpp"
+#include "se_navmesh_bridge.hpp"
+#include "se_projectile_v2_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_render_v3_bridge.hpp"
 #include "se_script_vm.hpp"
@@ -578,6 +581,9 @@ void SE_InstallScriptExtenderHooks() {
     SE_RegisterRenderV3Builtins();
     SE_RegisterHotWatchBuiltins();
     SE_RegisterGeom3dBuiltins();
+    SE_RegisterGameplayV3Builtins();
+    SE_RegisterNavMeshBuiltins();
+    SE_RegisterProjectileV2Builtins();
 
     auto& guard = se::GlobalPatchGuard();
 

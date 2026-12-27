@@ -113,9 +113,12 @@
     <ClInclude Include="se_manifest.hpp" />
     <ClInclude Include="se_net_chunked.hpp" />
     <ClInclude Include="se_net_fixes.hpp" />
+    <ClInclude Include="se_navmesh.hpp" />
     <ClInclude Include="se_overlay_state.hpp" />
     <ClInclude Include="se_patch_guard.hpp" />
+    <ClInclude Include="se_pmove_v2.hpp" />
     <ClInclude Include="se_pools.hpp" />
+    <ClInclude Include="se_projectile_v2.hpp" />
     <ClInclude Include="se_render_lifecycle.hpp" />
     <ClInclude Include="se_rtt_camera.hpp" />
     <ClInclude Include="se_runtime_assets.hpp" />
@@ -133,6 +136,17 @@
     <ClInclude Include="se_zone_routing.hpp" />
     <ClInclude Include="..\shared\stb_truetype.h" />
     <ClInclude Include="..\shared\lz4\lz4.h" />
+    <ClInclude Include="..\shared\detour\DetourAlloc.h" />
+    <ClInclude Include="..\shared\detour\DetourAssert.h" />
+    <ClInclude Include="..\shared\detour\DetourCommon.h" />
+    <ClInclude Include="..\shared\detour\DetourMath.h" />
+    <ClInclude Include="..\shared\detour\DetourNavMesh.h" />
+    <ClInclude Include="..\shared\detour\DetourNavMeshBuilder.h" />
+    <ClInclude Include="..\shared\detour\DetourNavMeshQuery.h" />
+    <ClInclude Include="..\shared\detour\DetourNode.h" />
+    <ClInclude Include="..\shared\detour\DetourStatus.h" />
+    <ClInclude Include="..\shared\detour\DetourTileCache.h" />
+    <ClInclude Include="..\shared\detour\DetourTileCacheBuilder.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="se_async_worker.cpp" />
@@ -158,9 +172,12 @@
     <ClCompile Include="se_manifest.cpp" />
     <ClCompile Include="se_net_chunked.cpp" />
     <ClCompile Include="se_net_fixes.cpp" />
+    <ClCompile Include="se_navmesh.cpp" />
     <ClCompile Include="se_overlay_state.cpp" />
     <ClCompile Include="se_patch_guard.cpp" />
+    <ClCompile Include="se_pmove_v2.cpp" />
     <ClCompile Include="se_pools.cpp" />
+    <ClCompile Include="se_projectile_v2.cpp" />
     <ClCompile Include="se_render_lifecycle.cpp" />
     <ClCompile Include="se_rtt_camera.cpp" />
     <ClCompile Include="se_runtime_assets.cpp" />
@@ -177,6 +194,33 @@
     <ClCompile Include="..\shared\lz4\lz4.c">
       <WarningLevel>Level2</WarningLevel>
       <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="..\shared\detour\DetourAlloc.cpp">
+      <WarningLevel>Level2</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="..\shared\detour\DetourAssert.cpp">
+      <WarningLevel>Level2</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="..\shared\detour\DetourCommon.cpp">
+      <WarningLevel>Level2</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="..\shared\detour\DetourNavMesh.cpp">
+      <WarningLevel>Level2</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="..\shared\detour\DetourNavMeshBuilder.cpp">
+      <WarningLevel>Level2</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="..\shared\detour\DetourNavMeshQuery.cpp">
+      <WarningLevel>Level2</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="..\shared\detour\DetourNode.cpp">
+      <WarningLevel>Level2</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="..\shared\detour\DetourTileCache.cpp">
+      <WarningLevel>Level2</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="..\shared\detour\DetourTileCacheBuilder.cpp">
+      <WarningLevel>Level2</WarningLevel>
     </ClCompile>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

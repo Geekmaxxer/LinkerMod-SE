@@ -445,3 +445,20 @@ All windows render after clean pre-overlay screenshots and post-process shaders,
   - `SE_LerpFog(startDist, halfDist, rgb, maxOpacity, durationMs)` / `SE_LerpSun(rgb, dirVec, durationMs, [intensity])` / `SE_LerpFilmTweak(contrastVec, saturationVec, darkTintVec, lightTintVec, durationMs, [midTintVec, bleachVec])` / `SE_ResetFilmTweak()`
   - `SE_WorldDrawArc`, `SE_WorldDrawRibbon`, `SE_WorldDrawRing`, `SE_WorldDrawDecal`, `SE_WorldDrawText3D`, `SE_WorldClearGeom3D`
   - `SE_LoadAnimatedImage(targetGfxImage, relSheetPath, cols, rows, fps, [loopBool])` / `SE_UnloadAnimatedImage(targetGfxImage)`
+
+### Movement v2, Detour NavMesh, Custom Projectiles, Cryo AI, Ragdoll & Weapon Bus (v2.1.0)
+- **Client-Predicted `BG_Pmove` v2 Movement Kit:**
+  - `player SE_SetMoveV2Config(configStruct)` / `player SE_GetMoveV2Config()` / `player SE_ResetMoveV2()`
+  - `player SE_ApplyDash(dirVec, speed, durationMs)` / `player SE_ApplyImpulse(velVec)`
+  - `player SE_StartGrapple(targetOrigin, speed, [maxDurationMs])` / `player SE_StopGrapple()`
+  - `SE_AddPhysicsZone(zoneId, minsVec, maxsVec, propsStruct)` / `SE_RemovePhysicsZone(zoneId)` / `SE_ClearPhysicsZones()`
+  - `SE_OnWallrunStart(callback)` / `SE_OnWallrunEnd(callback)` / `SE_GetPmoveV2Stats()`
+- **Sidecar Detour NavMesh & Dynamic Obstacles:**
+  - `SE_NavLoadMesh(relBinPath)` / `SE_NavBuildBoxGrid(minsVec, maxsVec, [cellSize])`
+  - `SE_NavAddObstacle(id, minsVec, maxsVec)` / `SE_NavRemoveObstacle(id)` / `SE_NavClearObstacles()`
+  - `SE_NavFindPath(startVec, endVec)` / `SE_NavRaycast(startVec, endVec)` / `SE_NavFindNearestPoint(posVec, [extentsVec])` / `SE_NavGetStats()`
+- **Custom Projectile Physics, Cryo AI, Ragdoll Impulses & Weapon Lifecycle Bus:**
+  - `proj SE_SetProjectileBehavior(specStruct)` (`gravityScale`, `bounceCount`, `restitution`, `homingTarget`, `homingTurnRate`, `pierceCount`, `clusterCallback`, `trailLightColor`)
+  - `actor SE_SetAISpeedScale(scale)` / `actor SE_GetAISpeedScale()` / `actor SE_ClearAISpeedScale()`
+  - `ent SE_StartRagdollEx(impulseVec, [isCorpse])` / `ent SE_ApplyRagdollImpulse(impulseVec, [boneName])`
+  - `SE_OnWeaponFirePre(cb)`, `SE_OnBulletImpact(cb)`, `SE_OnReloadStart(cb)`, `SE_OnReloadEnd(cb)`, `SE_OnAdsChanged(cb)`, `SE_OnMeleeHit(cb)`, `SE_OnWeaponSwitch(cb)`, `SE_RemoveWeaponEventListener(handle)`

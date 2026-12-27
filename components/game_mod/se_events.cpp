@@ -8,9 +8,12 @@
 #include "se_coop_bridge.hpp"
 #include "se_debug_bridge.hpp"
 #include "se_gameplay_bridge.hpp"
+#include "se_gameplay_v3_bridge.hpp"
 #include "se_geom3d_bridge.hpp"
 #include "se_hotwatch_bridge.hpp"
 #include "se_input_bridge.hpp"
+#include "se_navmesh_bridge.hpp"
+#include "se_projectile_v2_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_render_v3_bridge.hpp"
 #include "se_script_vm.hpp"
@@ -162,6 +165,9 @@ void __cdecl hk_Scr_ShutdownSystem(scriptInstance_t inst, unsigned int sys, int 
         SE_ShutdownRenderV3(inst);
         SE_ShutdownHotWatch(inst);
         SE_ShutdownGeom3d(inst);
+        SE_ShutdownGameplayV3(inst);
+        SE_ShutdownNavMesh(inst);
+        SE_ShutdownProjectileV2(inst);
         SE_ShutdownDebug(inst);
         SE_ShutdownUi(inst);
         SE_PluginDispatchMapShutdown(static_cast<int>(inst), static_cast<int>(sys));
@@ -184,6 +190,7 @@ void __cdecl hk_SV_MapRestart() {
     SE_TickOnActiveQueue();
     SE_ClientEntsTickServer(0.05f);
     SE_VmUtilsTickServer();
+    SE_ProjectileV2TickServer(0.05f);
     const int restartPending = *reinterpret_cast<const int*>(0x027F7064u);
     const bool svRunning = (com_sv_running != nullptr && com_sv_running->current.enabled);
     if (restartPending != 0 && svRunning) {

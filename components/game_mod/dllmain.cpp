@@ -7,12 +7,14 @@
 #include "se_assets_v3_bridge.hpp"
 #include "se_audio_bridge.hpp"
 #include "se_autoload.hpp"
+#include "se_client_ent_bridge.hpp"
 #include "se_coop_bridge.hpp"
 #include "se_debug_bridge.hpp"
 #include "se_events.hpp"
 #include "se_gameplay_bridge.hpp"
 #include "se_hotwatch_bridge.hpp"
 #include "se_plugin_bridge.hpp"
+#include "se_projectile_v2_bridge.hpp"
 #include "se_input_bridge.hpp"
 #include "se_render_bridge.hpp"
 #include "se_render_v3_bridge.hpp"
@@ -20,6 +22,7 @@
 #include "se_ui_bridge.hpp"
 #include "se_vm_provenance.hpp"
 #include "se_world_bridge.hpp"
+#include "../se_core/se_navmesh.hpp"
 #include "../se_core/se_overlay_state.hpp"
 #include "../se_core/se_ui_state.hpp"
 #include <fstream>
@@ -204,6 +207,7 @@ BOOL GameMod_Init(HMODULE hModule)
 	SE_InstallWorldHooks();
 	SE_InstallAssetsV3Hooks();
 	SE_InstallRenderV3Hooks();
+	SE_InstallProjectileV2Hooks();
 
 	{
 		SeHotWatchCallbacks hwCb{};
@@ -226,6 +230,43 @@ BOOL GameMod_Init(HMODULE hModule)
 		};
 		hwCb.resolve_rt_tex = &SE_RttGetCameraTexture;
 		SE_HotWatchSetCallbacks(hwCb);
+	}
+
+	{
+		SeClientEntNavHooks navHooks{};
+		navHooks.navBuildBoxGrid = [](const float mins[3], const float maxs[3], float cellSize) -> int {
+			return (mins && maxs && se::navmesh::BuildBoxGrid(mins, maxs, cellSize)) ? 1 : 0;
+		};
+		navHooks.navAddObstacle = [](const float center[3], const float halfExtents[3]) -> uint32_t {
+			if (!center || !halfExtents) return 0u;
+			static std::atomic<uint32_t> sNextObsId{1u};
+			const uint32_t id = sNextObsId.fetch_add(1u, std::memory_order_relaxed);
+			const float mins[3] = {center[0] - halfExtents[0], center[1] - halfExtents[1], center[2] - halfExtents[2]};
+			const float maxs[3] = {center[0] + halfExtents[0], center[1] + halfExtents[1], center[2] + halfExtents[2]};
+			const std::string key = "sdk_obs_" + std::to_string(id);
+			return se::navmesh::AddObstacle(key, mins, maxs) ? id : 0u;
+		};
+		navHooks.navRemoveObstacle = [](uint32_t obstacleId) -> int {
+			if (obstacleId == 0u) return 0;
+			const std::string key = "sdk_obs_" + std::to_string(obstacleId);
+			return se::navmesh::RemoveObstacle(key) ? 1 : 0;
+		};
+		navHooks.navFindPath = [](const float start[3], const float goal[3],
+		                          float* outWaypointsXYZ, uint32_t maxWaypoints, uint32_t* outCount) -> int {
+			if (outCount) *outCount = 0u;
+			if (!start || !goal || !outWaypointsXYZ || maxWaypoints == 0u) return 0;
+			std::vector<se::navmesh::NavVec3> pts;
+			if (!se::navmesh::FindPath(start, goal, pts)) return 0;
+			const uint32_t n = static_cast<uint32_t>((std::min)(static_cast<std::size_t>(maxWaypoints), pts.size()));
+			for (uint32_t i = 0u; i < n; ++i) {
+				outWaypointsXYZ[i * 3u + 0u] = pts[i].x;
+				outWaypointsXYZ[i * 3u + 1u] = pts[i].y;
+				outWaypointsXYZ[i * 3u + 2u] = pts[i].z;
+			}
+			if (outCount) *outCount = n;
+			return 1;
+		};
+		SE_ClientEntsBindNavHooks(navHooks);
 	}
 
 	SE_RenderRegisterUiCallbacks(&SE_UiRenderFrame, &SE_UiOnDeviceLost, &SE_UiOnDeviceReset);
