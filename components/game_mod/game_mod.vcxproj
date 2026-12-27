@@ -206,6 +206,7 @@
     <ClCompile Include="r_stream.cpp" />
     <ClCompile Include="r_streamalloc.cpp" />
     <ClCompile Include="scr_cmds.cpp" />
+    <ClCompile Include="se_assets_v3_bridge.cpp" />
     <ClCompile Include="se_audio_bridge.cpp" />
     <ClCompile Include="se_autoload.cpp" />
     <ClCompile Include="se_coop_bridge.cpp" />
@@ -309,6 +310,7 @@
     <ClInclude Include="r_stream.h" />
     <ClInclude Include="r_streamalloc.h" />
     <ClInclude Include="scr_cmds.h" />
+    <ClInclude Include="se_assets_v3_bridge.hpp" />
     <ClInclude Include="se_autoload.hpp" />
     <ClInclude Include="se_audio_bridge.hpp" />
     <ClInclude Include="se_coop_bridge.hpp" />

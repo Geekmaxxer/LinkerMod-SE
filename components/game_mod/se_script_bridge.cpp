@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_script_bridge.hpp"
+#include "se_assets_v3_bridge.hpp"
 #include "se_audio_bridge.hpp"
 #include "se_coop_bridge.hpp"
 #include "se_debug_bridge.hpp"
@@ -566,6 +567,7 @@ void SE_InstallScriptExtenderHooks() {
     SE_RegisterUiBuiltins();
     SE_RegisterCoopBuiltins();
     SE_RegisterWorldBuiltins();
+    SE_RegisterAssetsV3Builtins();
 
     auto& guard = se::GlobalPatchGuard();
 

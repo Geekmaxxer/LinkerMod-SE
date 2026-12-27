@@ -394,3 +394,22 @@ All windows render after clean pre-overlay screenshots and post-process shaders,
   - `SE_LoadPostShader(name, relHlslPath, [passOrder, needsDepthBool])` (chains active shaders in ascending `passOrder` via ping-pong render targets; binds `$floatz`/`INTZ` depth to `s1` when `needsDepthBool` is `1`)
   - `SE_OverlaySprite(id, imagePath, x, y, w, h, cols, rows, fps, [alpha, zOrder])` / `SE_OverlaySetUV(id, u0, v0, u1, v1)`
   - `SE_SetEntityOutline(ent, rgbVec, [alpha, thicknessPx, throughWalls])` / `SE_ClearEntityOutline(ent)` / `SE_ClearAllEntityOutlines()`
+
+### Zero-Rebuild Runtime Asset Overrides (v2.1.0)
+- **SoundAlias Hijacking:**
+  - `SE_OverrideSoundAlias(aliasName, relAudioPath, [vol, pitchMin, pitchMax, is3D, minDist, maxDist])` -> bool
+  - `SE_ClearSoundAliasOverride(aliasName)` / `SE_ClearAllSoundAliasOverrides()` / `SE_HasSoundAliasOverride(aliasName)` -> bool
+- **Weapon Overrides & Virtual Weapon Profiles:**
+  - `SE_LoadWeaponOverride(targetWeaponOrProfile, relJsonPath)` -> bool
+  - `SE_CreateWeaponProfile(profileId, structOrJsonString)` -> bool
+  - `SE_ApplyWeaponProfile([playerOrClientNum], weaponName, profileId)` / `player SE_ApplyWeaponProfile(weaponName, profileId)` -> bool
+  - `SE_ClearWeaponProfile([playerOrClientNum], weaponName)` / `player SE_ClearWeaponProfile(weaponName)` -> bool
+  - `SE_GetWeaponProfile([playerOrClientNum], weaponName)` / `player SE_GetWeaponProfile(weaponName)` -> string
+- **Runtime LocalizedStrings & StringTables:**
+  - `SE_SetLocalizedString(key, utf8Text)` / `SE_ClearLocalizedString(key)` / `SE_LoadLocalizedFile(relStrPath)`
+  - `SE_LoadStringTable(virtualTableName, relCsvPath)` / `SE_UnloadStringTable(virtualTableName)` / `SE_TableLookup(tableName, searchCol, searchVal, returnCol)`
+- **FX Modulation & TrueType Fonts:**
+  - `SE_PlayFxEx(fxName, origin, [forward, up, rgbVec, alpha, sizeScale, speedScale])` -> int handle
+  - `SE_SetFxTint(fxName, rgbVec, [alpha, sizeScale, speedScale])` / `SE_ClearFxTint(fxName)` -> bool
+  - `SE_LoadFont(fontId, relTtfPath, [pixelSize, glyphPreset])` / `SE_UnloadFont(fontId)` / `SE_HasFont(fontId)` -> bool
+  - `SE_DrawFontText(id, fontId, text, x, y, [scale, r, g, b, a])` / `SE_ClearFontText([id])` -> bool

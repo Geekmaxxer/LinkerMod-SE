@@ -112,15 +112,19 @@
     <ClInclude Include="se_patch_guard.hpp" />
     <ClInclude Include="se_pools.hpp" />
     <ClInclude Include="se_render_lifecycle.hpp" />
+    <ClInclude Include="se_runtime_assets.hpp" />
     <ClInclude Include="se_sandbox_fs.hpp" />
     <ClInclude Include="se_script_detours.hpp" />
     <ClInclude Include="se_script_registry.hpp" />
     <ClInclude Include="se_sha256.hpp" />
+    <ClInclude Include="se_sound_override.hpp" />
     <ClInclude Include="se_stdlib.hpp" />
     <ClInclude Include="se_ui_state.hpp" />
     <ClInclude Include="se_version.hpp" />
+    <ClInclude Include="se_weapon_profiles.hpp" />
     <ClInclude Include="se_world_ai_state.hpp" />
     <ClInclude Include="se_zone_routing.hpp" />
+    <ClInclude Include="..\shared\stb_truetype.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="se_audio_dsp.cpp" />
@@ -145,12 +149,15 @@
     <ClCompile Include="se_patch_guard.cpp" />
     <ClCompile Include="se_pools.cpp" />
     <ClCompile Include="se_render_lifecycle.cpp" />
+    <ClCompile Include="se_runtime_assets.cpp" />
     <ClCompile Include="se_sandbox_fs.cpp" />
     <ClCompile Include="se_script_detours.cpp" />
     <ClCompile Include="se_script_registry.cpp" />
     <ClCompile Include="se_sha256.cpp" />
+    <ClCompile Include="se_sound_override.cpp" />
     <ClCompile Include="se_stdlib.cpp" />
     <ClCompile Include="se_ui_state.cpp" />
+    <ClCompile Include="se_weapon_profiles.cpp" />
     <ClCompile Include="se_world_ai_state.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

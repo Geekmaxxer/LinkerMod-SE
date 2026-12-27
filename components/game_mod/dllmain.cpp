@@ -4,6 +4,7 @@
 #include "../se_core/se_crash_report.hpp"
 #include "../se_core/se_pools.hpp"
 #include "../se_core/se_render_lifecycle.hpp"
+#include "se_assets_v3_bridge.hpp"
 #include "se_audio_bridge.hpp"
 #include "se_autoload.hpp"
 #include "se_coop_bridge.hpp"
@@ -197,6 +198,7 @@ BOOL GameMod_Init(HMODULE hModule)
 	SE_InstallUiHooks();
 	SE_InstallCoopHooks();
 	SE_InstallWorldHooks();
+	SE_InstallAssetsV3Hooks();
 
 	SE_RenderRegisterUiCallbacks(&SE_UiRenderFrame, &SE_UiOnDeviceLost, &SE_UiOnDeviceReset);
 	SE_RenderRegisterWorldLightsCallback(&SE_WorldSubmitAttachedLights);

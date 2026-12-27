@@ -2,6 +2,18 @@
 
 All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https://github.com/Nukem9/LinkerMod) (`72ee05b`).
 
+## [2.1.0] - Unreleased
+
+### Fixed
+- **Universal Steam CEG & 4GB LAA Retail Verification:** Replaced whole-file `BlackOps.exe` SHA-256 gating with PE header invariant checks (`Machine=0x014C`, `ImageBase=0x00400000`, `TimeDateStamp=0x4E601011`, `AddressOfEntryPoint=0x0056DA57`, `SizeOfImage=0x04277000`, German binary exclusion) plus 4 retail engine code/data memory anchors (`Com_Init` arena site, `DB_InitAssetEntryPool`, `CL_ParseSnapshot`, and `g_poolSize[0..7]`). Every legitimate Steam CEG copy (including 4GB LAA-patched executables) now receives full XAsset pool expansion (all 23 pools, including 254 weapons), the 64 MiB script compiler arena, and all runtime guards while still failing closed on modified or unsupported binaries.
+
+### Added
+- **Zero-Rebuild Runtime Asset Overrides:**
+  - **Runtime SoundAlias Hijacking:** Added `SE_OverrideSoundAlias`, `SE_ClearSoundAliasOverride`, `SE_ClearAllSoundAliasOverrides`, and `SE_HasSoundAliasOverride` hooking retail `SND_PlayInternal` to route any stock or custom sound alias directly to loose `.wav`/`.ogg`/`.mp3`/`.flac` files in the active mod through LinkerMod-SE's 2D/3D DSP audio engine.
+  - **Loose Weapon Overrides & Virtual Weapon Profiles:** Added `SE_LoadWeaponOverride`, `SE_CreateWeaponProfile`, `SE_ApplyWeaponProfile`, `SE_ClearWeaponProfile`, and `SE_GetWeaponProfile` (plus player methods) for runtime JSON/scripted weapon stat/display/audio/camo profiles with automatic revert on map shutdown.
+  - **Runtime LocalizedStrings & StringTables:** Added `SE_SetLocalizedString`, `SE_ClearLocalizedString`, `SE_LoadLocalizedFile` (`.str` / `KEY=VALUE`), `SE_LoadStringTable`, `SE_UnloadStringTable`, and `SE_TableLookup` with live hooks into retail `SEH_StringEd_GetString_FastFile` and `StringTable_GetAsset_FastFile` (making virtual CSV tables transparently readable through stock `TableLookup`).
+  - **FX Modulation & TrueType Font Rendering:** Added `SE_PlayFxEx`, `SE_SetFxTint`, `SE_ClearFxTint` (RGB tint, alpha, size/speed scaling) and vendored `stb_truetype` `.ttf`/`.otf` font loading and GPU overlay rendering (`SE_LoadFont`, `SE_UnloadFont`, `SE_HasFont`, `SE_DrawFontText`, `SE_ClearFontText`).
+
 ## [2.0.0] - 2026-12-26
 
 ### Added

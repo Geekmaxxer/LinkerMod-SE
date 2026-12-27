@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_events.hpp"
+#include "se_assets_v3_bridge.hpp"
 #include "se_plugin_bridge.hpp"
 #include "se_audio_bridge.hpp"
 #include "se_autoload.hpp"
@@ -147,6 +148,7 @@ void __cdecl hk_Scr_ShutdownSystem(scriptInstance_t inst, unsigned int sys, int 
         SE_ShutdownGameplay(inst);
         SE_ShutdownWorld(inst);
         SE_ShutdownCoop(inst);
+        SE_ShutdownAssetsV3(inst);
     }
 
     if (inst == SCRIPTINSTANCE_SERVER || inst == SCRIPTINSTANCE_CLIENT) {

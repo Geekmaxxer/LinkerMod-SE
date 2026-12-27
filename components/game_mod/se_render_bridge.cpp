@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "se_assets_v3_bridge.hpp"
 #include "se_plugin_bridge.hpp"
 #include "se_debug_bridge.hpp"
 #include "se_render_bridge.hpp"
@@ -1283,8 +1284,9 @@ void OnPrePresent(IDirect3DDevice9* device) {
     const bool hasOutlineComposite = g_outlineMaskDirty;
     const SeUiRenderFn uiRenderCb = g_uiRenderCb.load(std::memory_order_acquire);
     const bool uiActive = (uiRenderCb != nullptr && (devOverlayOn || se::ui::HasAnyActiveUi()));
+    const bool fontOverlaysOn = SE_AssetsV3HasFontOverlays();
     if (!se::overlay::HasAnyRenderWork() && !devOverlayOn && !pluginDrawOn &&
-        !pendingPostShot && !hasOutlineComposite && !uiActive) {
+        !pendingPostShot && !hasOutlineComposite && !uiActive && !fontOverlaysOn) {
         g_fastpathSkipFrames.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
@@ -1304,6 +1306,7 @@ void OnPrePresent(IDirect3DDevice9* device) {
         RenderPostShaders(device, vpW, vpH, timeSec, dtSec);
         RenderWorldPrimitivesAndHighlights(device, se::overlay::GetCamera(), NowMs());
         RenderOverlaysAndUnlimitedHud(device, vpW, vpH);
+        SE_AssetsV3RenderFontOverlays(device);
         if (pluginDrawOn) {
             SE_PluginDispatchD3D9Draw(device, vp.Width, vp.Height, timeSec, dtSec);
         }
@@ -1346,6 +1349,7 @@ void OnDeviceLost(IDirect3DDevice9* device) {
     if (const SeUiDeviceEventFn lostCb = g_uiLostCb.load(std::memory_order_acquire)) {
         lostCb();
     }
+    SE_AssetsV3OnDeviceLost();
     SE_PluginDispatchD3D9DeviceLost(device);
     ReleaseAllDeviceResources();
     g_boundDevice = nullptr;
@@ -1355,6 +1359,7 @@ void OnDeviceReset(IDirect3DDevice9* device) {
     if (const SeUiDeviceEventFn resetCb = g_uiResetCb.load(std::memory_order_acquire)) {
         resetCb();
     }
+    SE_AssetsV3OnDeviceReset();
     SE_PluginDispatchD3D9DeviceReset(device);
     se::overlay::MarkAllPostShadersDirty();
     se::overlay::RecordDeviceReset();

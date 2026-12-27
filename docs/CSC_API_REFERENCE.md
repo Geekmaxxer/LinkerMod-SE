@@ -88,3 +88,9 @@ on_srv_msg(channel, payload)
 - `ent SE_AttachDynamicLight(tagName, radius, rgbVec, [intensity])` / `ent SE_DetachDynamicLight([tagName])`
 - `ent SE_GetTagOrigin(tagName)`
 - `ent SetEntityOutline(rgbVec, [alpha, thicknessPx, throughWalls])` / `ent ClearEntityOutline()`
+
+### Zero-Rebuild Runtime Asset Overrides (v2.1.0)
+- **SoundAlias Hijacking:** `SE_OverrideSoundAlias`, `SE_ClearSoundAliasOverride`, `SE_ClearAllSoundAliasOverrides`, `SE_HasSoundAliasOverride`
+- **Weapon Overrides & Profiles:** `SE_LoadWeaponOverride`, `SE_CreateWeaponProfile`, `SE_ApplyWeaponProfile`, `SE_ClearWeaponProfile`, `SE_GetWeaponProfile`
+- **LocalizedStrings & StringTables:** `SE_SetLocalizedString`, `SE_ClearLocalizedString`, `SE_LoadLocalizedFile`, `SE_LoadStringTable`, `SE_UnloadStringTable`, `SE_TableLookup`
+- **FX Modulation & TrueType Fonts:** `SE_PlayFxEx`, `SE_SetFxTint`, `SE_ClearFxTint`, `SE_LoadFont`, `SE_UnloadFont`, `SE_HasFont`, `SE_DrawFontText`, `SE_ClearFontText`
