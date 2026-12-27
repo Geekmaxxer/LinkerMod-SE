@@ -209,6 +209,7 @@
     <ClCompile Include="se_assets_v3_bridge.cpp" />
     <ClCompile Include="se_audio_bridge.cpp" />
     <ClCompile Include="se_autoload.cpp" />
+    <ClCompile Include="se_client_ent_bridge.cpp" />
     <ClCompile Include="se_coop_bridge.cpp" />
     <ClCompile Include="se_debug_bridge.cpp" />
     <ClCompile Include="se_events.cpp" />
@@ -222,6 +223,7 @@
     <ClCompile Include="se_telemetry.cpp" />
     <ClCompile Include="se_ui_bridge.cpp" />
     <ClCompile Include="se_vm_provenance.cpp" />
+    <ClCompile Include="se_vm_utils_bridge.cpp" />
     <ClCompile Include="se_world_bridge.cpp" />
     <ClCompile Include="..\shared\imgui\imgui.cpp" />
     <ClCompile Include="..\shared\imgui\imgui_draw.cpp" />
@@ -313,6 +315,7 @@
     <ClInclude Include="se_assets_v3_bridge.hpp" />
     <ClInclude Include="se_autoload.hpp" />
     <ClInclude Include="se_audio_bridge.hpp" />
+    <ClInclude Include="se_client_ent_bridge.hpp" />
     <ClInclude Include="se_coop_bridge.hpp" />
     <ClInclude Include="se_debug_bridge.hpp" />
     <ClInclude Include="se_events.hpp" />
@@ -326,6 +329,7 @@
     <ClInclude Include="se_telemetry.hpp" />
     <ClInclude Include="se_ui_bridge.hpp" />
     <ClInclude Include="se_vm_provenance.hpp" />
+    <ClInclude Include="se_vm_utils_bridge.hpp" />
     <ClInclude Include="se_world_bridge.hpp" />
     <ClInclude Include="stdafx.h" />
     <ClInclude Include="sv_ccmds_mp.h" />

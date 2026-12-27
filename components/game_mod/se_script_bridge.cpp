@@ -2,6 +2,7 @@
 #include "se_script_bridge.hpp"
 #include "se_assets_v3_bridge.hpp"
 #include "se_audio_bridge.hpp"
+#include "se_client_ent_bridge.hpp"
 #include "se_coop_bridge.hpp"
 #include "se_debug_bridge.hpp"
 #include "se_events.hpp"
@@ -12,6 +13,7 @@
 #include "se_stdlib_bridge.hpp"
 #include "se_ui_bridge.hpp"
 #include "se_vm_provenance.hpp"
+#include "se_vm_utils_bridge.hpp"
 #include "se_world_bridge.hpp"
 
 #include "../se_core/se_event_registry.hpp"
@@ -568,6 +570,8 @@ void SE_InstallScriptExtenderHooks() {
     SE_RegisterCoopBuiltins();
     SE_RegisterWorldBuiltins();
     SE_RegisterAssetsV3Builtins();
+    SE_RegisterClientEntBuiltins();
+    SE_RegisterVmUtilsBuiltins();
 
     auto& guard = se::GlobalPatchGuard();
 

@@ -413,3 +413,23 @@ All windows render after clean pre-overlay screenshots and post-process shaders,
   - `SE_SetFxTint(fxName, rgbVec, [alpha, sizeScale, speedScale])` / `SE_ClearFxTint(fxName)` -> bool
   - `SE_LoadFont(fontId, relTtfPath, [pixelSize, glyphPreset])` / `SE_UnloadFont(fontId)` / `SE_HasFont(fontId)` -> bool
   - `SE_DrawFontText(id, fontId, text, x, y, [scale, r, g, b, a])` / `SE_ClearFontText([id])` -> bool
+
+### Client-Side Visual Entities, Off-VM Collections, Spatial Queries & Async LZ4 (v2.1.0)
+- **Client-Side Visual Entities (4,096 slots, 0 `g_entities` cost):**
+  - `SE_ClientEntSpawn(modelName, origin, [angles])` -> int id
+  - `SE_ClientEntDelete(id)` / `SE_ClientEntDeleteAll()` / `SE_ClientEntGetCount()`
+  - `SE_ClientEntSetModel(id, modelName)` / `SE_ClientEntSetOrigin(id, origin)` / `SE_ClientEntSetAngles(id, angles)` / `SE_ClientEntSetScale(id, scale)`
+  - `SE_ClientEntMoveTo(id, dest, timeSec, [accelSec, decelSec])` / `SE_ClientEntRotateTo(id, angles, timeSec)`
+  - `SE_ClientEntAttach(id, parentEntOrClientEntId, [tagName, offset, angleOffset])` / `SE_ClientEntPlayAnim(id, animName, [rate, loop])`
+  - `SE_ClientEntSetOutline(id, rgbVec, [alpha, width, throughWalls])` / `SE_ClientEntSetRadiusTrigger(id, radius, callbackFn)`
+- **Off-VM Collections (Zero `scrVarGlob` Usage):**
+  - `SE_MapCreate()`, `SE_MapSet`, `SE_MapGet`, `SE_MapHas`, `SE_MapRemove`, `SE_MapKeys`, `SE_MapSize`, `SE_MapClear`, `SE_MapDestroy`, `SE_MapToJson`
+  - `SE_ListCreate()`, `SE_ListPush`, `SE_ListPop`, `SE_ListGet`, `SE_ListSet`, `SE_ListSort`, `SE_ListSlice`, `SE_ListSize`, `SE_ListClear`, `SE_ListDestroy`
+  - `SE_SetCreate()`, `SE_SetAdd`, `SE_SetHas`, `SE_SetRemove`, `SE_SetToArray`, `SE_SetSize`, `SE_SetClear`, `SE_SetDestroy`
+  - `SE_PQueueCreate()`, `SE_PQueuePush`, `SE_PQueuePop`, `SE_PQueuePeek`, `SE_PQueueSize`, `SE_PQueueClear`, `SE_PQueueDestroy`
+- **Spatial Queries, World Anchors & Loaded Weapon Roster:**
+  - `SE_SpatialRebuild([cellSize])`, `SE_SpatialQueryRadius(origin, radius, [categoryFilter])`, `SE_SpatialGetNearest(origin, maxCount, [maxDist, categoryFilter])`, `SE_SpatialGetVisibleInFov(eyeOrigin, radius, fovDeg, forwardDir, [categoryFilter])`
+  - `SE_GetWorldAnchors([kindFilter])`, `SE_FindSafePlacementNear(origin, [minRadius, maxRadius, clearance])`, `SE_GetLoadedWeaponRoster()`
+- **LZ4 Compression & Background Async Worker Pool:**
+  - `SE_CompressLZ4(text)` / `SE_DecompressLZ4(base64Lz4)`
+  - `SE_AsyncWriteFile(relPath, data, [callbackFn, compressLz4])`, `SE_AsyncReadFile(relPath, [callbackFn, decompressLz4])`, `SE_AsyncJsonParse(jsonStr, [callbackFn])`, `SE_AsyncJsonStringify(jsonStr, [callbackFn, pretty])`, `SE_AsyncHashFile(relPath, [callbackFn])`, `SE_AsyncCancelAll()`

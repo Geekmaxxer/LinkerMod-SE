@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_assets_v3_bridge.hpp"
+#include "se_client_ent_bridge.hpp"
 #include "se_plugin_bridge.hpp"
 #include "se_debug_bridge.hpp"
 #include "se_render_bridge.hpp"
@@ -1480,7 +1481,7 @@ char __cdecl hk_R_AddDObjToScene(DObj* obj, void* cpose, int entnum, int renderF
                                  float* lightingOrigin, float a6, float a7, float a8,
                                  float radius, char a10, int customMat, void* a12,
                                  int a13, float a14, float a15) {
-    if (se::overlay::HasEntityHighlights() && obj && cpose && entnum >= 0 && entnum < MAX_GENTITIES) {
+    if (se::overlay::HasEntityHighlights() && obj && cpose && entnum >= 0 && entnum < 1536) {
         se::overlay::EntityHighlight hl{};
         if (se::overlay::TryGetEntityHighlight(entnum, hl)) {
             HighlightInstance inst{};
@@ -1534,6 +1535,7 @@ void __cdecl hk_R_RenderScene(refdef_s* refdef, int frameTime) {
         if (const SeWorldLightsFn worldLightsCb = g_worldLightsCb.load(std::memory_order_acquire)) {
             worldLightsCb();
         }
+        SE_ClientEntsSubmitToScene(refdef->vieworg, 0.016f);
 
         const bool hasHl = se::overlay::HasEntityHighlights();
         if (hasHl || g_hasActiveOutlineDraws.load(std::memory_order_relaxed)) {

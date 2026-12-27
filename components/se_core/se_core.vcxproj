@@ -90,8 +90,11 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="se_async_worker.hpp" />
     <ClInclude Include="se_audio_dsp.hpp" />
     <ClInclude Include="se_audio_engine.hpp" />
+    <ClInclude Include="se_client_ents.hpp" />
+    <ClInclude Include="se_collections.hpp" />
     <ClInclude Include="se_compiler_arena.hpp" />
     <ClInclude Include="se_config.hpp" />
     <ClInclude Include="se_core.hpp" />
@@ -118,6 +121,7 @@
     <ClInclude Include="se_script_registry.hpp" />
     <ClInclude Include="se_sha256.hpp" />
     <ClInclude Include="se_sound_override.hpp" />
+    <ClInclude Include="se_spatial.hpp" />
     <ClInclude Include="se_stdlib.hpp" />
     <ClInclude Include="se_ui_state.hpp" />
     <ClInclude Include="se_version.hpp" />
@@ -125,10 +129,14 @@
     <ClInclude Include="se_world_ai_state.hpp" />
     <ClInclude Include="se_zone_routing.hpp" />
     <ClInclude Include="..\shared\stb_truetype.h" />
+    <ClInclude Include="..\shared\lz4\lz4.h" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="se_async_worker.cpp" />
     <ClCompile Include="se_audio_dsp.cpp" />
     <ClCompile Include="se_audio_engine.cpp" />
+    <ClCompile Include="se_client_ents.cpp" />
+    <ClCompile Include="se_collections.cpp" />
     <ClCompile Include="se_compiler_arena.cpp" />
     <ClCompile Include="se_config.cpp" />
     <ClCompile Include="se_core.cpp" />
@@ -155,10 +163,15 @@
     <ClCompile Include="se_script_registry.cpp" />
     <ClCompile Include="se_sha256.cpp" />
     <ClCompile Include="se_sound_override.cpp" />
+    <ClCompile Include="se_spatial.cpp" />
     <ClCompile Include="se_stdlib.cpp" />
     <ClCompile Include="se_ui_state.cpp" />
     <ClCompile Include="se_weapon_profiles.cpp" />
     <ClCompile Include="se_world_ai_state.cpp" />
+    <ClCompile Include="..\shared\lz4\lz4.c">
+      <WarningLevel>Level2</WarningLevel>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

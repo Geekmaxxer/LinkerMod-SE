@@ -94,3 +94,7 @@ on_srv_msg(channel, payload)
 - **Weapon Overrides & Profiles:** `SE_LoadWeaponOverride`, `SE_CreateWeaponProfile`, `SE_ApplyWeaponProfile`, `SE_ClearWeaponProfile`, `SE_GetWeaponProfile`
 - **LocalizedStrings & StringTables:** `SE_SetLocalizedString`, `SE_ClearLocalizedString`, `SE_LoadLocalizedFile`, `SE_LoadStringTable`, `SE_UnloadStringTable`, `SE_TableLookup`
 - **FX Modulation & TrueType Fonts:** `SE_PlayFxEx`, `SE_SetFxTint`, `SE_ClearFxTint`, `SE_LoadFont`, `SE_UnloadFont`, `SE_HasFont`, `SE_DrawFontText`, `SE_ClearFontText`
+
+### Client-Side Visual Entities, Off-VM Collections & LZ4 (v2.1.0)
+- **Client-Side Visual Entities:** `SE_ClientEntSpawn`, `SE_ClientEntDelete`, `SE_ClientEntDeleteAll`, `SE_ClientEntGetCount`, `SE_ClientEntSetModel`, `SE_ClientEntSetOrigin`, `SE_ClientEntSetAngles`, `SE_ClientEntSetScale`, `SE_ClientEntMoveTo`, `SE_ClientEntRotateTo`, `SE_ClientEntAttach`, `SE_ClientEntPlayAnim`, `SE_ClientEntSetOutline`, `SE_ClientEntSetRadiusTrigger`
+- **Off-VM Collections & LZ4:** `SE_Map*`, `SE_List*`, `SE_Set*`, `SE_PQueue*`, `SE_CompressLZ4`, `SE_DecompressLZ4`

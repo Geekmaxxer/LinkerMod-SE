@@ -4,6 +4,7 @@
 #include "se_plugin_bridge.hpp"
 #include "se_audio_bridge.hpp"
 #include "se_autoload.hpp"
+#include "se_client_ent_bridge.hpp"
 #include "se_coop_bridge.hpp"
 #include "se_debug_bridge.hpp"
 #include "se_gameplay_bridge.hpp"
@@ -13,6 +14,7 @@
 #include "se_stdlib_bridge.hpp"
 #include "se_telemetry.hpp"
 #include "se_ui_bridge.hpp"
+#include "se_vm_utils_bridge.hpp"
 #include "se_world_bridge.hpp"
 
 #include "../se_core/se_event_registry.hpp"
@@ -152,6 +154,8 @@ void __cdecl hk_Scr_ShutdownSystem(scriptInstance_t inst, unsigned int sys, int 
     }
 
     if (inst == SCRIPTINSTANCE_SERVER || inst == SCRIPTINSTANCE_CLIENT) {
+        SE_ShutdownClientEnts(inst);
+        SE_ShutdownVmUtils(inst);
         SE_ShutdownDebug(inst);
         SE_ShutdownUi(inst);
         SE_PluginDispatchMapShutdown(static_cast<int>(inst), static_cast<int>(sys));
@@ -172,6 +176,8 @@ void __cdecl hk_Scr_ShutdownSystem(scriptInstance_t inst, unsigned int sys, int 
 
 void __cdecl hk_SV_MapRestart() {
     SE_TickOnActiveQueue();
+    SE_ClientEntsTickServer(0.05f);
+    SE_VmUtilsTickServer();
     const int restartPending = *reinterpret_cast<const int*>(0x027F7064u);
     const bool svRunning = (com_sv_running != nullptr && com_sv_running->current.enabled);
     if (restartPending != 0 && svRunning) {

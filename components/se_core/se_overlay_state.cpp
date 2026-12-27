@@ -600,7 +600,7 @@ void ClearWorldPrimitives() {
 }
 
 bool SetEntityHighlight(int entNum, const float color[4], bool throughWalls, float width) {
-    if (entNum < 0 || entNum >= 1024 || !color) return false;
+    if (entNum < 0 || entNum >= 1536 || !color) return false;
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (g_entityHighlights.find(entNum) == g_entityHighlights.end() &&
         g_entityHighlights.size() >= kMaxEntityHighlights) {
@@ -635,7 +635,7 @@ bool HasEntityHighlights() {
 
 bool TryGetEntityHighlight(int entNum, EntityHighlight& outHighlight) {
     if (!g_hasEntityHighlights.load(std::memory_order_acquire)) return false;
-    if (entNum < 0 || entNum >= 1024) return false;
+    if (entNum < 0 || entNum >= 1536) return false;
     std::lock_guard<std::mutex> lock(g_stateMutex);
     auto it = g_entityHighlights.find(entNum);
     if (it == g_entityHighlights.end()) return false;
