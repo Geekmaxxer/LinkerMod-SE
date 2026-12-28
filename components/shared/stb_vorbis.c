@@ -1240,12 +1240,24 @@ static int vorbis_validate(uint8 *data)
 // (formula implied by specification)
 static int lookup1_values(int entries, int dim)
 {
-   int r = (int) floor(exp((float) log((float) entries) / dim));
-   if ((int) floor(pow((float) r+1, dim)) <= entries)   // (int) cast for MinGW warning;
-      ++r;                                              // floor() to avoid _ftol() when non-CRT
-   if (pow((float) r+1, dim) <= entries)
+   double r_d, p_next, p_cur;
+   int r;
+   if (entries < 0 || dim <= 0)
       return -1;
-   if ((int) floor(pow((float) r, dim)) > entries)
+   if (entries == 0)
+      return 0;
+   r_d = floor(exp(log((double) entries) / (double) dim));
+   if (!isfinite(r_d) || r_d < 0.0 || r_d > (double) INT_MAX)
+      return -1;
+   r = (int) r_d;
+   p_next = floor(pow((double) r + 1.0, (double) dim));
+   if (r < INT_MAX && isfinite(p_next) && p_next >= 0.0 && p_next <= (double) entries)
+      ++r;
+   p_next = pow((double) r + 1.0, (double) dim);
+   if (isfinite(p_next) && p_next <= (double) entries)
+      return -1;
+   p_cur = floor(pow((double) r, (double) dim));
+   if (!isfinite(p_cur) || p_cur < 0.0 || p_cur > (double) entries)
       return -1;
    return r;
 }

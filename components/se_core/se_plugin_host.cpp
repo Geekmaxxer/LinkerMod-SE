@@ -238,6 +238,17 @@ std::string GetPluginNameById(std::uint32_t pluginId) {
     return "<unknown>";
 }
 
+std::uint32_t FindPluginIdByModuleHandle(const void* moduleHandle) {
+    if (!moduleHandle) return 0u;
+    std::lock_guard<std::mutex> lock(g_pluginMutex);
+    for (const auto& p : g_plugins) {
+        if (p.moduleHandle == moduleHandle) {
+            return p.id;
+        }
+    }
+    return 0u;
+}
+
 std::uint32_t GetPluginApiVersionById(std::uint32_t pluginId) {
     if (pluginId == 0u) return 0u;
     std::lock_guard<std::mutex> lock(g_pluginMutex);
@@ -289,7 +300,8 @@ std::uint32_t GetCurrentLoadingPluginId() {
     return t_loadingPluginId;
 }
 
-std::uint32_t AddCallback(CallbackKind kind, void* fn, void* userData, void* fn2) {
+std::uint32_t AddCallback(CallbackKind kind, void* fn, void* userData,
+                          void* fn2, std::uint32_t pluginIdOverride) {
     const auto idx = static_cast<std::size_t>(kind);
     if (idx >= static_cast<std::size_t>(CallbackKind::Count)) return 0u;
     if (!fn && !fn2) return 0u;
@@ -298,7 +310,7 @@ std::uint32_t AddCallback(CallbackKind kind, void* fn, void* userData, void* fn2
     const std::uint32_t handle = g_nextCbHandle++;
     CallbackEntry entry{};
     entry.handle = handle;
-    entry.pluginId = t_loadingPluginId;
+    entry.pluginId = (pluginIdOverride != 0u) ? pluginIdOverride : t_loadingPluginId;
     entry.kind = kind;
     entry.fn = fn;
     entry.fn2 = fn2;

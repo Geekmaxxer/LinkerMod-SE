@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -132,17 +133,88 @@ std::string ToLowerAscii(const char* s) {
     return out;
 }
 
-float GetParamNumber(unsigned int idx, scriptInstance_t inst, float fallback = 0.0f) {
-    if (se::vm::GetNumParam(inst) <= idx) return fallback;
+int SafeFloatToInt(float v, int fallback = 0, int minVal = INT_MIN, int maxVal = INT_MAX) {
+    if (!std::isfinite(v)) return fallback;
+    const double d = static_cast<double>(v);
+    if (d <= static_cast<double>(minVal)) return minVal;
+    if (d >= static_cast<double>(maxVal)) return maxVal;
+    return static_cast<int>(d);
+}
+
+std::uint32_t SafeFloatToUInt32(float v, std::uint32_t fallback = 0u, std::uint32_t maxVal = 600000u) {
+    if (!std::isfinite(v) || v <= 0.0f) return fallback;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>(maxVal)) return maxVal;
+    return static_cast<std::uint32_t>(d);
+}
+
+bool IsStringType(int t) {
+    return t == se::vm::kVarString || t == se::vm::kVarIString;
+}
+
+bool TryGetStringParam(unsigned int idx, scriptInstance_t inst, const char*& outStr) {
+    outStr = nullptr;
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    if (!IsStringType(se::vm::GetType(idx, inst))) return false;
+    outStr = se::vm::GetString(idx, inst);
+    return outStr != nullptr;
+}
+
+bool TryGetFiniteFloatParam(unsigned int idx, scriptInstance_t inst, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
-    if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
-    return fallback;
+    if (t == se::vm::kVarFloat) {
+        const float f = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(f)) return false;
+        outVal = f;
+        return true;
+    }
+    if (t == se::vm::kVarInteger) {
+        outVal = static_cast<float>(se::vm::GetInt(idx, inst));
+        return true;
+    }
+    return false;
+}
+
+bool TryGetIntParam(unsigned int idx, scriptInstance_t inst, int& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    const int t = se::vm::GetType(idx, inst);
+    if (t == se::vm::kVarInteger) {
+        outVal = se::vm::GetInt(idx, inst);
+        return true;
+    }
+    if (t == se::vm::kVarFloat) {
+        const float f = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(f)) return false;
+        outVal = SafeFloatToInt(f, 0);
+        return true;
+    }
+    return false;
+}
+
+bool TryGetVectorParam(unsigned int idx, scriptInstance_t inst, float outVec[3]) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    if (se::vm::GetType(idx, inst) != se::vm::kVarVector) return false;
+    se::vm::GetVector(idx, outVec, inst);
+    return std::isfinite(outVec[0]) && std::isfinite(outVec[1]) && std::isfinite(outVec[2]);
+}
+
+bool IsArrayOrStructObject(scriptInstance_t inst, unsigned int objId) {
+    if (objId == 0u) return false;
+    const unsigned int objType = se::vm::GetObjectType(inst, objId);
+    return objType == se::vm::kObjTypeArray || objType == se::vm::kObjTypeStruct;
+}
+
+float GetParamNumber(unsigned int idx, scriptInstance_t inst, float fallback = 0.0f) {
+    float v = fallback;
+    return TryGetFiniteFloatParam(idx, inst, v) ? v : fallback;
 }
 
 gentity_s* ResolveEntityRef(scr_entref_t entref) {
-    if (entref.classnum != 0 || entref.entnum >= MAX_GENTITIES) return nullptr;
-    return &g_entities[entref.entnum];
+    if (entref.classnum != 0u || entref.entnum >= MAX_GENTITIES) return nullptr;
+    gentity_s* ent = &g_entities[entref.entnum];
+    if (reinterpret_cast<const std::uint8_t*>(ent)[0xDDu] == 0u) return nullptr;
+    return ent;
 }
 
 // =========================================================================
@@ -510,7 +582,7 @@ bool TryInitiateDynamicMantle(void* pm, playerState_s* ps,
         (rt.mantleEnd[1] - rt.mantleStart[1]) * (rt.mantleEnd[1] - rt.mantleStart[1]) +
         (rt.mantleEnd[2] - rt.mantleStart[2]) * (rt.mantleEnd[2] - rt.mantleStart[2]));
     const float speed = (prof.mantleSpeed > 30.0f) ? prof.mantleSpeed : 220.0f;
-    rt.mantleDurationMs = (std::max)(120, (std::min)(1200, static_cast<int>((dist / speed) * 1000.0f)));
+    rt.mantleDurationMs = SafeFloatToInt((dist / speed) * 1000.0f, 300, 120, 1200);
     return true;
 }
 
@@ -830,10 +902,7 @@ int __cdecl hk_PM_GetSprintLeft(playerState_s* ps) {
     const int clientNum = static_cast<unsigned char>(ps->clientNum);
     const auto mods = se::gameplay::GetCombinedCustomPerkModifiers(clientNum);
     if (std::fabs(mods.sprintScale - 1.0f) < 0.001f) return base;
-    int scaled = static_cast<int>(static_cast<float>(base) * mods.sprintScale);
-    if (scaled < 0) scaled = 0;
-    if (scaled > 0x3FFF) scaled = 0x3FFF;
-    return scaled;
+    return SafeFloatToInt(static_cast<float>(base) * mods.sprintScale, base, 0, 0x3FFF);
 }
 
 // =========================================================================
@@ -1123,34 +1192,38 @@ std::uintptr_t __cdecl hk_Actor_Think(gentity_s* entity) {
 // =========================================================================
 
 void __cdecl GScr_SE_SetMovePhysics() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u) {
+    const char* prop = nullptr;
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, prop)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* prop = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     const std::string low = ToLowerAscii(prop);
     if (low == "gravityvec" || low == "gravity_vec") {
-        if (se::vm::GetType(1, SCRIPTINSTANCE_SERVER) == se::vm::kVarVector) {
-            float v[3]{};
-            se::vm::GetVector(1, v, SCRIPTINSTANCE_SERVER);
+        float v[3]{};
+        if (TryGetVectorParam(1, SCRIPTINSTANCE_SERVER, v)) {
             se::vm::AddBool(se::gameplay::SetGlobalMoveGravityVec(v[0], v[1], v[2]), SCRIPTINSTANCE_SERVER);
             return;
         }
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const float val = GetParamNumber(1, SCRIPTINSTANCE_SERVER, 0.0f);
-    se::vm::AddBool(se::gameplay::SetGlobalMoveProp(prop ? prop : "", val), SCRIPTINSTANCE_SERVER);
+    float val = 0.0f;
+    if (!TryGetFiniteFloatParam(1, SCRIPTINSTANCE_SERVER, val)) {
+        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+        return;
+    }
+    se::vm::AddBool(se::gameplay::SetGlobalMoveProp(prop, val), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_GetMovePhysics() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
+    const char* prop = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, prop)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* prop = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     bool valid = false;
-    const float val = se::gameplay::GetGlobalMoveProp(prop ? prop : "", &valid);
+    const float val = se::gameplay::GetGlobalMoveProp(prop, &valid);
     if (!valid) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
@@ -1165,25 +1238,29 @@ void __cdecl GScr_SE_ResetMovePhysics() {
 
 void __cdecl PlayerCmd_SE_SetPlayerMovePhysics(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
-    if (!ent || !ent->client || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u) {
+    const char* prop = nullptr;
+    if (!ent || !ent->client || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, prop)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     const int cid = static_cast<unsigned char>(ent->client->ps.clientNum);
-    const char* prop = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     const std::string low = ToLowerAscii(prop);
     if (low == "gravityvec" || low == "gravity_vec") {
-        if (se::vm::GetType(1, SCRIPTINSTANCE_SERVER) == se::vm::kVarVector) {
-            float v[3]{};
-            se::vm::GetVector(1, v, SCRIPTINSTANCE_SERVER);
+        float v[3]{};
+        if (TryGetVectorParam(1, SCRIPTINSTANCE_SERVER, v)) {
             se::vm::AddBool(se::gameplay::SetPlayerMoveGravityVec(cid, v[0], v[1], v[2]), SCRIPTINSTANCE_SERVER);
             return;
         }
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const float val = GetParamNumber(1, SCRIPTINSTANCE_SERVER, 0.0f);
-    se::vm::AddBool(se::gameplay::SetPlayerMoveProp(cid, prop ? prop : "", val), SCRIPTINSTANCE_SERVER);
+    float val = 0.0f;
+    if (!TryGetFiniteFloatParam(1, SCRIPTINSTANCE_SERVER, val)) {
+        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+        return;
+    }
+    se::vm::AddBool(se::gameplay::SetPlayerMoveProp(cid, prop, val), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl PlayerCmd_SE_ClearPlayerMovePhysics(scr_entref_t entref) {
@@ -1198,7 +1275,8 @@ void __cdecl PlayerCmd_SE_ClearPlayerMovePhysics(scr_entref_t entref) {
 
 template <se::events::EventType EvType>
 void __cdecl GScr_SE_OnMantleEvent() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u ||
+        se::vm::GetType(0, SCRIPTINSTANCE_SERVER) != se::vm::kVarFunction) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -1217,11 +1295,11 @@ void __cdecl GScr_SE_OnMantleEvent() {
 
 void __cdecl GScr_SE_SetWeaponSprayPattern() {
     const unsigned int argc = se::vm::GetNumParam(SCRIPTINSTANCE_SERVER);
-    if (argc < 2u) {
+    const char* weapName = nullptr;
+    if (argc < 2u || !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* weapName = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     const int weapIdx = BG_FindWeaponIndexForName(weapName);
     if (weapIdx <= 0) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
@@ -1232,6 +1310,10 @@ void __cdecl GScr_SE_SetWeaponSprayPattern() {
         return;
     }
     const unsigned int arrId = se::vm::GetObject(1, SCRIPTINSTANCE_SERVER);
+    if (!IsArrayOrStructObject(SCRIPTINSTANCE_SERVER, arrId)) {
+        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+        return;
+    }
     std::vector<se::vm::ChildVarEntry> children;
     if (!se::vm::ReadArrayOrStructChildren(SCRIPTINSTANCE_SERVER, arrId, children)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
@@ -1242,7 +1324,8 @@ void __cdecl GScr_SE_SetWeaponSprayPattern() {
     });
     std::vector<std::pair<float, float>> offsets;
     for (const auto& ch : children) {
-        if (ch.valueType == se::vm::kVarVector && ch.u.vectorValue != nullptr) {
+        if (ch.valueType == se::vm::kVarVector && ch.u.vectorValue != nullptr &&
+            std::isfinite(ch.u.vectorValue[0]) && std::isfinite(ch.u.vectorValue[1])) {
             offsets.emplace_back(ch.u.vectorValue[0], ch.u.vectorValue[1]);
         }
     }
@@ -1253,11 +1336,12 @@ void __cdecl GScr_SE_SetWeaponSprayPattern() {
 }
 
 void __cdecl GScr_SE_ClearWeaponSprayPattern() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
+    const char* weapName = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
+    const int weapIdx = BG_FindWeaponIndexForName(weapName);
     if (weapIdx > 0) {
         se::gameplay::ClearWeaponSprayPattern(static_cast<std::uint32_t>(weapIdx));
     }
@@ -1265,27 +1349,31 @@ void __cdecl GScr_SE_ClearWeaponSprayPattern() {
 }
 
 void __cdecl GScr_SE_SetWeaponBallistics() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 3u) {
+    const char* weapName = nullptr;
+    const char* prop = nullptr;
+    float val = 0.0f;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, prop) ||
+        !TryGetFiniteFloatParam(2, SCRIPTINSTANCE_SERVER, val)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
+    const int weapIdx = BG_FindWeaponIndexForName(weapName);
     if (weapIdx <= 0) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* prop = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    const float val = GetParamNumber(2, SCRIPTINSTANCE_SERVER, 0.0f);
-    se::vm::AddBool(se::gameplay::SetWeaponBallisticsProp(static_cast<std::uint32_t>(weapIdx), prop ? prop : "", val),
+    se::vm::AddBool(se::gameplay::SetWeaponBallisticsProp(static_cast<std::uint32_t>(weapIdx), prop, val),
                     SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_ClearWeaponBallistics() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
+    const char* weapName = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
+    const int weapIdx = BG_FindWeaponIndexForName(weapName);
     if (weapIdx > 0) {
         se::gameplay::ClearWeaponBallistics(static_cast<std::uint32_t>(weapIdx));
     }
@@ -1293,12 +1381,15 @@ void __cdecl GScr_SE_ClearWeaponBallistics() {
 }
 
 void __cdecl GScr_SE_GetWeaponProp() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u) {
+    const char* weapName = nullptr;
+    const char* propName = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, propName)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
-    const WeapFieldSpec* spec = FindWeapField(se::vm::GetString(1, SCRIPTINSTANCE_SERVER));
+    const int weapIdx = BG_FindWeaponIndexForName(weapName);
+    const WeapFieldSpec* spec = FindWeapField(propName);
     if (weapIdx <= 0 || !spec) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
@@ -1318,12 +1409,17 @@ void __cdecl GScr_SE_GetWeaponProp() {
 }
 
 void __cdecl GScr_SE_SetWeaponProp() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 3u) {
+    const char* weapName = nullptr;
+    const char* propName = nullptr;
+    float val = 0.0f;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, propName) ||
+        !TryGetFiniteFloatParam(2, SCRIPTINSTANCE_SERVER, val)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
-    const WeapFieldSpec* spec = FindWeapField(se::vm::GetString(1, SCRIPTINSTANCE_SERVER));
+    const int weapIdx = BG_FindWeaponIndexForName(weapName);
+    const WeapFieldSpec* spec = FindWeapField(propName);
     if (weapIdx <= 0 || !spec) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
@@ -1335,23 +1431,31 @@ void __cdecl GScr_SE_SetWeaponProp() {
     }
     auto* base = spec->inVariant ? reinterpret_cast<std::uint8_t*>(wvd) : reinterpret_cast<std::uint8_t*>(wvd->weapDef);
     void* ptr = base + spec->offset;
-    const float val = GetParamNumber(2, SCRIPTINSTANCE_SERVER, 0.0f);
-    if (!std::isfinite(val)) {
-        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
-        return;
-    }
     RecordWeapBackupIfNeeded(static_cast<std::uint32_t>(weapIdx), ptr, spec->kind);
     switch (spec->kind) {
-    case WeapFieldKind::Int32:   *reinterpret_cast<int*>(ptr) = static_cast<int>(val); break;
-    case WeapFieldKind::Float32: *reinterpret_cast<float*>(ptr) = val; break;
-    case WeapFieldKind::Bool8:   *reinterpret_cast<std::uint8_t*>(ptr) = (val != 0.0f) ? 1u : 0u; break;
+    case WeapFieldKind::Int32:
+        *reinterpret_cast<int*>(ptr) = SafeFloatToInt(val, 0, -1000000, 1000000);
+        break;
+    case WeapFieldKind::Float32: {
+        const float clamped = (std::max)(-1e6f, (std::min)(1e6f, val));
+        *reinterpret_cast<float*>(ptr) = clamped;
+        break;
+    }
+    case WeapFieldKind::Bool8:
+        *reinterpret_cast<std::uint8_t*>(ptr) = (val != 0.0f) ? 1u : 0u;
+        break;
     }
     se::vm::AddBool(true, SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_ResetWeaponDef() {
     if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 1u && se::vm::IsDefined(0, SCRIPTINSTANCE_SERVER)) {
-        const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
+        const char* weapName = nullptr;
+        if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName)) {
+            se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+            return;
+        }
+        const int weapIdx = BG_FindWeaponIndexForName(weapName);
         if (weapIdx > 0) {
             RevertWeapBackupsForWeapon(static_cast<std::uint32_t>(weapIdx));
             se::vm::AddBool(true, SCRIPTINSTANCE_SERVER);
@@ -1367,41 +1471,55 @@ void __cdecl GScr_SE_ResetWeaponDef() {
 void __cdecl PlayerCmd_SE_SetPlayerWeaponMod(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
     const unsigned int argc = se::vm::GetNumParam(SCRIPTINSTANCE_SERVER);
-    if (!ent || !ent->client || argc < 2u) {
+    const char* weapName = nullptr;
+    if (!ent || !ent->client || argc < 2u ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     const int cid = static_cast<unsigned char>(ent->client->ps.clientNum);
-    const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
+    const int weapIdx = BG_FindWeaponIndexForName(weapName);
     if (weapIdx <= 0) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     if (argc >= 3u) {
-        const char* prop = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-        const float val = GetParamNumber(2, SCRIPTINSTANCE_SERVER, 1.0f);
-        se::vm::AddBool(se::gameplay::SetPlayerWeaponModProp(cid, static_cast<std::uint32_t>(weapIdx), prop ? prop : "", val),
+        const char* prop = nullptr;
+        float val = 1.0f;
+        if (!TryGetStringParam(1, SCRIPTINSTANCE_SERVER, prop) ||
+            !TryGetFiniteFloatParam(2, SCRIPTINSTANCE_SERVER, val)) {
+            se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+            return;
+        }
+        se::vm::AddBool(se::gameplay::SetPlayerWeaponModProp(cid, static_cast<std::uint32_t>(weapIdx), prop, val),
                         SCRIPTINSTANCE_SERVER);
         return;
     }
     // 2-arg form: (weaponName, associativeArrayOrStruct)
     if (se::vm::GetType(1, SCRIPTINSTANCE_SERVER) == se::vm::kVarPointer) {
         const unsigned int objId = se::vm::GetObject(1, SCRIPTINSTANCE_SERVER);
-        std::vector<se::vm::ChildVarEntry> children;
-        if (se::vm::ReadArrayOrStructChildren(SCRIPTINSTANCE_SERVER, objId, children)) {
-            bool anyOk = false;
-            for (const auto& ch : children) {
-                if (!ch.isStringKey) continue;
-                float val = 1.0f;
-                if (ch.valueType == se::vm::kVarFloat) val = ch.u.floatValue;
-                else if (ch.valueType == se::vm::kVarInteger) val = static_cast<float>(ch.u.intValue);
-                else continue;
-                if (se::gameplay::SetPlayerWeaponModProp(cid, static_cast<std::uint32_t>(weapIdx), ch.stringKey, val)) {
-                    anyOk = true;
+        if (IsArrayOrStructObject(SCRIPTINSTANCE_SERVER, objId)) {
+            std::vector<se::vm::ChildVarEntry> children;
+            if (se::vm::ReadArrayOrStructChildren(SCRIPTINSTANCE_SERVER, objId, children)) {
+                bool anyOk = false;
+                for (const auto& ch : children) {
+                    if (!ch.isStringKey) continue;
+                    float val = 1.0f;
+                    if (ch.valueType == se::vm::kVarFloat) {
+                        if (!std::isfinite(ch.u.floatValue)) continue;
+                        val = ch.u.floatValue;
+                    } else if (ch.valueType == se::vm::kVarInteger) {
+                        val = static_cast<float>(ch.u.intValue);
+                    } else {
+                        continue;
+                    }
+                    if (se::gameplay::SetPlayerWeaponModProp(cid, static_cast<std::uint32_t>(weapIdx), ch.stringKey, val)) {
+                        anyOk = true;
+                    }
                 }
+                se::vm::AddBool(anyOk, SCRIPTINSTANCE_SERVER);
+                return;
             }
-            se::vm::AddBool(anyOk, SCRIPTINSTANCE_SERVER);
-            return;
         }
     }
     se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
@@ -1409,14 +1527,17 @@ void __cdecl PlayerCmd_SE_SetPlayerWeaponMod(scr_entref_t entref) {
 
 void __cdecl PlayerCmd_SE_GetPlayerWeaponMod(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
-    if (!ent || !ent->client || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u) {
+    const char* weapName = nullptr;
+    const char* prop = nullptr;
+    if (!ent || !ent->client ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, prop)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
     const int cid = static_cast<unsigned char>(ent->client->ps.clientNum);
-    const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
-    const char* prop = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    if (weapIdx <= 0 || !prop) {
+    const int weapIdx = BG_FindWeaponIndexForName(weapName);
+    if (weapIdx <= 0) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -1437,7 +1558,12 @@ void __cdecl PlayerCmd_SE_ClearPlayerWeaponMod(scr_entref_t entref) {
     }
     const int cid = static_cast<unsigned char>(ent->client->ps.clientNum);
     if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 1u && se::vm::IsDefined(0, SCRIPTINSTANCE_SERVER)) {
-        const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
+        const char* weapName = nullptr;
+        if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName)) {
+            se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+            return;
+        }
+        const int weapIdx = BG_FindWeaponIndexForName(weapName);
         if (weapIdx > 0) se::gameplay::ClearPlayerWeaponMod(cid, static_cast<std::uint32_t>(weapIdx));
     } else {
         se::gameplay::ClearAllPlayerWeaponMods(cid);
@@ -1447,14 +1573,17 @@ void __cdecl PlayerCmd_SE_ClearPlayerWeaponMod(scr_entref_t entref) {
 
 void __cdecl PlayerCmd_SE_SetWeaponCamo(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
-    if (!ent || !ent->client || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u) {
+    const char* weapName = nullptr;
+    const char* relPath = nullptr;
+    if (!ent || !ent->client ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, relPath) || !relPath[0]) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     const int cid = static_cast<unsigned char>(ent->client->ps.clientNum);
-    const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
-    const char* relPath = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    if (weapIdx <= 0 || !relPath || !relPath[0]) {
+    const int weapIdx = BG_FindWeaponIndexForName(weapName);
+    if (weapIdx <= 0) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -1471,12 +1600,13 @@ void __cdecl PlayerCmd_SE_SetWeaponCamo(scr_entref_t entref) {
 
 void __cdecl PlayerCmd_SE_GetWeaponCamo(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
-    if (!ent || !ent->client || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
+    const char* weapName = nullptr;
+    if (!ent || !ent->client || !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName)) {
         se::vm::AddString("", SCRIPTINSTANCE_SERVER);
         return;
     }
     const int cid = static_cast<unsigned char>(ent->client->ps.clientNum);
-    const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
+    const int weapIdx = BG_FindWeaponIndexForName(weapName);
     if (weapIdx <= 0) {
         se::vm::AddString("", SCRIPTINSTANCE_SERVER);
         return;
@@ -1493,7 +1623,12 @@ void __cdecl PlayerCmd_SE_ClearWeaponCamo(scr_entref_t entref) {
     }
     const int cid = static_cast<unsigned char>(ent->client->ps.clientNum);
     if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 1u && se::vm::IsDefined(0, SCRIPTINSTANCE_SERVER)) {
-        const int weapIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
+        const char* weapName = nullptr;
+        if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName)) {
+            se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+            return;
+        }
+        const int weapIdx = BG_FindWeaponIndexForName(weapName);
         if (weapIdx > 0) se::gameplay::ClearPlayerWeaponCamo(cid, static_cast<std::uint32_t>(weapIdx));
     } else {
         se::gameplay::ClearAllPlayerWeaponCamos(cid);
@@ -1505,11 +1640,18 @@ void __cdecl PlayerCmd_SE_ClearWeaponCamo(scr_entref_t entref) {
 bool ParseHandLeft(unsigned int paramIdx) {
     if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) <= paramIdx) return false;
     const int t = se::vm::GetType(paramIdx, SCRIPTINSTANCE_SERVER);
-    if (t == se::vm::kVarString) {
+    if (IsStringType(t)) {
         const std::string low = ToLowerAscii(se::vm::GetString(paramIdx, SCRIPTINSTANCE_SERVER));
         return (low == "left" || low == "l" || low == "1" || low == "lh");
     }
-    return se::vm::GetInt(paramIdx, SCRIPTINSTANCE_SERVER) != 0;
+    if (t == se::vm::kVarInteger) {
+        return se::vm::GetInt(paramIdx, SCRIPTINSTANCE_SERVER) != 0;
+    }
+    if (t == se::vm::kVarFloat) {
+        const float f = se::vm::GetFloat(paramIdx, SCRIPTINSTANCE_SERVER);
+        return std::isfinite(f) && f != 0.0f;
+    }
+    return false;
 }
 
 unsigned int ResolveHandWeaponIndex(unsigned int baseIdx, bool leftHand) {
@@ -1524,11 +1666,17 @@ unsigned int ResolveHandWeaponIndex(unsigned int baseIdx, bool leftHand) {
 
 void __cdecl PlayerCmd_GetWeaponClipAmmoHand(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
-    if (!ent || !ent->client || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u) {
+    const char* weapName = nullptr;
+    if (!ent || !ent->client || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName)) {
         se::vm::AddInt(-1, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int baseIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
+    const int baseIdx = BG_FindWeaponIndexForName(weapName);
+    if (baseIdx <= 0) {
+        se::vm::AddInt(-1, SCRIPTINSTANCE_SERVER);
+        return;
+    }
     const bool leftHand = ParseHandLeft(1u);
     const unsigned int targetIdx = ResolveHandWeaponIndex(static_cast<unsigned int>(baseIdx), leftHand);
     if (targetIdx == 0u) {
@@ -1546,13 +1694,20 @@ void __cdecl PlayerCmd_GetWeaponClipAmmoHand(scr_entref_t entref) {
 
 void __cdecl PlayerCmd_SetWeaponClipAmmoHand(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
-    if (!ent || !ent->client || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 3u) {
+    const char* weapName = nullptr;
+    int count = 0;
+    if (!ent || !ent->client || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 3u ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weapName) ||
+        !TryGetIntParam(2, SCRIPTINSTANCE_SERVER, count)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int baseIdx = BG_FindWeaponIndexForName(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
+    const int baseIdx = BG_FindWeaponIndexForName(weapName);
+    if (baseIdx <= 0) {
+        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+        return;
+    }
     const bool leftHand = ParseHandLeft(1u);
-    int count = se::vm::GetInt(2, SCRIPTINSTANCE_SERVER);
     if (count < 0) count = 0;
     const unsigned int targetIdx = ResolveHandWeaponIndex(static_cast<unsigned int>(baseIdx), leftHand);
     if (targetIdx == 0u) {
@@ -1582,13 +1737,14 @@ void __cdecl Builtin_SE_SetCameraOffset() {
     if (se::vm::GetNumParam(Inst) < 1u) return;
     float v[3]{};
     if (se::vm::GetType(0, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(0, v, Inst);
+        if (!TryGetVectorParam(0, Inst, v)) return;
         const bool local = (se::vm::GetNumParam(Inst) >= 2u) ? (GetParamNumber(1, Inst, 1.0f) != 0.0f) : true;
         se::gameplay::SetCameraOffset(v[0], v[1], v[2], local);
     } else if (se::vm::GetNumParam(Inst) >= 3u) {
-        const float x = GetParamNumber(0, Inst, 0.0f);
-        const float y = GetParamNumber(1, Inst, 0.0f);
-        const float z = GetParamNumber(2, Inst, 0.0f);
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        if (!TryGetFiniteFloatParam(0, Inst, x) ||
+            !TryGetFiniteFloatParam(1, Inst, y) ||
+            !TryGetFiniteFloatParam(2, Inst, z)) return;
         const bool local = (se::vm::GetNumParam(Inst) >= 4u) ? (GetParamNumber(3, Inst, 1.0f) != 0.0f) : true;
         se::gameplay::SetCameraOffset(x, y, z, local);
     }
@@ -1599,23 +1755,29 @@ void __cdecl Builtin_SE_SetCameraAnglesOffset() {
     if (se::vm::GetNumParam(Inst) < 1u) return;
     float v[3]{};
     if (se::vm::GetType(0, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(0, v, Inst);
+        if (!TryGetVectorParam(0, Inst, v)) return;
         se::gameplay::SetCameraAnglesOffset(v[0], v[1], v[2]);
     } else if (se::vm::GetNumParam(Inst) >= 3u) {
-        se::gameplay::SetCameraAnglesOffset(GetParamNumber(0, Inst), GetParamNumber(1, Inst), GetParamNumber(2, Inst));
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        if (!TryGetFiniteFloatParam(0, Inst, x) ||
+            !TryGetFiniteFloatParam(1, Inst, y) ||
+            !TryGetFiniteFloatParam(2, Inst, z)) return;
+        se::gameplay::SetCameraAnglesOffset(x, y, z);
     }
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetCameraRoll() {
-    if (se::vm::GetNumParam(Inst) < 1u) return;
-    se::gameplay::SetCameraRoll(GetParamNumber(0, Inst, 0.0f));
+    float v = 0.0f;
+    if (!TryGetFiniteFloatParam(0, Inst, v)) return;
+    se::gameplay::SetCameraRoll(v);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetCameraFOV() {
-    if (se::vm::GetNumParam(Inst) < 1u) return;
-    se::gameplay::SetCameraFOV(GetParamNumber(0, Inst, 0.0f));
+    float v = 0.0f;
+    if (!TryGetFiniteFloatParam(0, Inst, v)) return;
+    se::gameplay::SetCameraFOV(v);
 }
 
 template <scriptInstance_t Inst>
@@ -1625,19 +1787,18 @@ void __cdecl Builtin_SE_LerpCamera() {
     float off[3]{}, ang[3]{};
     const float* pOff = nullptr;
     const float* pAng = nullptr;
-    if (se::vm::GetType(0, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(0, off, Inst);
+    if (TryGetVectorParam(0, Inst, off)) {
         pOff = off;
     }
-    if (se::vm::GetType(1, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(1, ang, Inst);
+    if (TryGetVectorParam(1, Inst, ang)) {
         pAng = ang;
     }
     const float roll = GetParamNumber(2, Inst, 0.0f);
     const float fov = GetParamNumber(3, Inst, 0.0f);
-    const auto durMs = static_cast<std::uint32_t>((std::max)(0.0f, GetParamNumber(4, Inst, 0.0f)));
-    const auto easing = (argc >= 6u && se::vm::GetType(5, Inst) == se::vm::kVarString)
-        ? se::gameplay::ParseEasingMode(se::vm::GetString(5, Inst))
+    const std::uint32_t durMs = SafeFloatToUInt32(GetParamNumber(4, Inst, 0.0f), 0u, 600000u);
+    const char* easingStr = nullptr;
+    const auto easing = (argc >= 6u && TryGetStringParam(5, Inst, easingStr))
+        ? se::gameplay::ParseEasingMode(easingStr)
         : se::gameplay::EasingMode::SmoothStep;
     se::gameplay::LerpCamera(pOff, pAng, roll, fov, durMs, easing, NowSteadyMs());
 }
@@ -1652,10 +1813,14 @@ void __cdecl Builtin_SE_SetViewmodelOffset() {
     if (se::vm::GetNumParam(Inst) < 1u) return;
     float v[3]{};
     if (se::vm::GetType(0, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(0, v, Inst);
+        if (!TryGetVectorParam(0, Inst, v)) return;
         se::gameplay::SetViewmodelOffset(v[0], v[1], v[2]);
     } else if (se::vm::GetNumParam(Inst) >= 3u) {
-        se::gameplay::SetViewmodelOffset(GetParamNumber(0, Inst), GetParamNumber(1, Inst), GetParamNumber(2, Inst));
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        if (!TryGetFiniteFloatParam(0, Inst, x) ||
+            !TryGetFiniteFloatParam(1, Inst, y) ||
+            !TryGetFiniteFloatParam(2, Inst, z)) return;
+        se::gameplay::SetViewmodelOffset(x, y, z);
     }
 }
 
@@ -1664,23 +1829,29 @@ void __cdecl Builtin_SE_SetViewmodelAngles() {
     if (se::vm::GetNumParam(Inst) < 1u) return;
     float v[3]{};
     if (se::vm::GetType(0, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(0, v, Inst);
+        if (!TryGetVectorParam(0, Inst, v)) return;
         se::gameplay::SetViewmodelAngles(v[0], v[1], v[2]);
     } else if (se::vm::GetNumParam(Inst) >= 3u) {
-        se::gameplay::SetViewmodelAngles(GetParamNumber(0, Inst), GetParamNumber(1, Inst), GetParamNumber(2, Inst));
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        if (!TryGetFiniteFloatParam(0, Inst, x) ||
+            !TryGetFiniteFloatParam(1, Inst, y) ||
+            !TryGetFiniteFloatParam(2, Inst, z)) return;
+        se::gameplay::SetViewmodelAngles(x, y, z);
     }
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetViewmodelFOV() {
-    if (se::vm::GetNumParam(Inst) < 1u) return;
-    se::gameplay::SetViewmodelFOV(GetParamNumber(0, Inst, 0.0f));
+    float v = 0.0f;
+    if (!TryGetFiniteFloatParam(0, Inst, v)) return;
+    se::gameplay::SetViewmodelFOV(v);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetViewmodelBobScale() {
-    if (se::vm::GetNumParam(Inst) < 1u) return;
-    se::gameplay::SetViewmodelBobScale(GetParamNumber(0, Inst, 1.0f));
+    float v = 1.0f;
+    if (!TryGetFiniteFloatParam(0, Inst, v)) return;
+    se::gameplay::SetViewmodelBobScale(v);
 }
 
 template <scriptInstance_t Inst>
@@ -1690,18 +1861,17 @@ void __cdecl Builtin_SE_LerpViewmodel() {
     float off[3]{}, ang[3]{};
     const float* pOff = nullptr;
     const float* pAng = nullptr;
-    if (se::vm::GetType(0, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(0, off, Inst);
+    if (TryGetVectorParam(0, Inst, off)) {
         pOff = off;
     }
-    if (se::vm::GetType(1, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(1, ang, Inst);
+    if (TryGetVectorParam(1, Inst, ang)) {
         pAng = ang;
     }
     const float fov = GetParamNumber(2, Inst, 0.0f);
-    const auto durMs = static_cast<std::uint32_t>((std::max)(0.0f, GetParamNumber(3, Inst, 0.0f)));
-    const auto easing = (argc >= 5u && se::vm::GetType(4, Inst) == se::vm::kVarString)
-        ? se::gameplay::ParseEasingMode(se::vm::GetString(4, Inst))
+    const std::uint32_t durMs = SafeFloatToUInt32(GetParamNumber(3, Inst, 0.0f), 0u, 600000u);
+    const char* easingStr = nullptr;
+    const auto easing = (argc >= 5u && TryGetStringParam(4, Inst, easingStr))
+        ? se::gameplay::ParseEasingMode(easingStr)
         : se::gameplay::EasingMode::SmoothStep;
     se::gameplay::LerpViewmodel(pOff, pAng, fov, durMs, easing, NowSteadyMs());
 }
@@ -1713,54 +1883,95 @@ void __cdecl Builtin_SE_ResetViewmodel() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ViewmodelHidePart() {
-    if (se::vm::GetNumParam(Inst) < 1u) {
+    const char* tag = nullptr;
+    if (!TryGetStringParam(0, Inst, tag)) {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* tag = se::vm::GetString(0, Inst);
-    se::vm::AddBool(se::gameplay::HideViewmodelPart(tag ? tag : ""), Inst);
+    se::vm::AddBool(se::gameplay::HideViewmodelPart(tag), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ViewmodelShowPart() {
-    if (se::vm::GetNumParam(Inst) < 1u) {
+    const char* tag = nullptr;
+    if (!TryGetStringParam(0, Inst, tag)) {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* tag = se::vm::GetString(0, Inst);
-    se::vm::AddBool(se::gameplay::ShowViewmodelPart(tag ? tag : ""), Inst);
+    se::vm::AddBool(se::gameplay::ShowViewmodelPart(tag), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ViewmodelAttachModel() {
     const unsigned int argc = se::vm::GetNumParam(Inst);
-    if (argc < 2u) {
+    const char* model = nullptr;
+    const char* tag = nullptr;
+    if (argc < 2u || !TryGetStringParam(0, Inst, model) || !TryGetStringParam(1, Inst, tag)) {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* model = se::vm::GetString(0, Inst);
-    const char* tag = se::vm::GetString(1, Inst);
     float off[3]{0.0f, 0.0f, 0.0f};
     float ang[3]{0.0f, 0.0f, 0.0f};
-    if (argc >= 3u && se::vm::GetType(2, Inst) == se::vm::kVarVector) se::vm::GetVector(2, off, Inst);
-    if (argc >= 4u && se::vm::GetType(3, Inst) == se::vm::kVarVector) se::vm::GetVector(3, ang, Inst);
-    se::vm::AddBool(se::gameplay::AttachViewmodelModel(model ? model : "", tag ? tag : "", off, ang), Inst);
+    if (argc >= 3u && se::vm::IsDefined(2, Inst)) {
+        if (!TryGetVectorParam(2, Inst, off)) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
+    }
+    if (argc >= 4u && se::vm::IsDefined(3, Inst)) {
+        if (!TryGetVectorParam(3, Inst, ang)) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
+    }
+    se::vm::AddBool(se::gameplay::AttachViewmodelModel(model, tag, off, ang), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ViewmodelDetachModel() {
-    if (se::vm::GetNumParam(Inst) < 1u) {
+    const char* target = nullptr;
+    if (!TryGetStringParam(0, Inst, target)) {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* target = se::vm::GetString(0, Inst);
-    se::vm::AddBool(se::gameplay::DetachViewmodelModel(target ? target : ""), Inst);
+    se::vm::AddBool(se::gameplay::DetachViewmodelModel(target), Inst);
 }
 
-void __cdecl PlayerCmd_SE_ViewmodelHidePart(scr_entref_t)    { Builtin_SE_ViewmodelHidePart<SCRIPTINSTANCE_SERVER>(); }
-void __cdecl PlayerCmd_SE_ViewmodelShowPart(scr_entref_t)    { Builtin_SE_ViewmodelShowPart<SCRIPTINSTANCE_SERVER>(); }
-void __cdecl PlayerCmd_SE_ViewmodelAttachModel(scr_entref_t) { Builtin_SE_ViewmodelAttachModel<SCRIPTINSTANCE_SERVER>(); }
-void __cdecl PlayerCmd_SE_ViewmodelDetachModel(scr_entref_t) { Builtin_SE_ViewmodelDetachModel<SCRIPTINSTANCE_SERVER>(); }
+void __cdecl PlayerCmd_SE_ViewmodelHidePart(scr_entref_t entref) {
+    gentity_s* ent = ResolveEntityRef(entref);
+    if (!ent || !ent->client) {
+        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+        return;
+    }
+    Builtin_SE_ViewmodelHidePart<SCRIPTINSTANCE_SERVER>();
+}
+
+void __cdecl PlayerCmd_SE_ViewmodelShowPart(scr_entref_t entref) {
+    gentity_s* ent = ResolveEntityRef(entref);
+    if (!ent || !ent->client) {
+        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+        return;
+    }
+    Builtin_SE_ViewmodelShowPart<SCRIPTINSTANCE_SERVER>();
+}
+
+void __cdecl PlayerCmd_SE_ViewmodelAttachModel(scr_entref_t entref) {
+    gentity_s* ent = ResolveEntityRef(entref);
+    if (!ent || !ent->client) {
+        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+        return;
+    }
+    Builtin_SE_ViewmodelAttachModel<SCRIPTINSTANCE_SERVER>();
+}
+
+void __cdecl PlayerCmd_SE_ViewmodelDetachModel(scr_entref_t entref) {
+    gentity_s* ent = ResolveEntityRef(entref);
+    if (!ent || !ent->client) {
+        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+        return;
+    }
+    Builtin_SE_ViewmodelDetachModel<SCRIPTINSTANCE_SERVER>();
+}
 
 // =========================================================================
 // GSC Builtins: Unlimited Custom Perks
@@ -1768,32 +1979,44 @@ void __cdecl PlayerCmd_SE_ViewmodelDetachModel(scr_entref_t) { Builtin_SE_Viewmo
 
 void __cdecl GScr_SE_RegisterPerk() {
     const unsigned int argc = se::vm::GetNumParam(SCRIPTINSTANCE_SERVER);
-    if (argc < 1u) {
+    const char* name = nullptr;
+    if (argc < 1u || !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, name) || !name || !name[0]) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* name = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    if (!se::gameplay::RegisterCustomPerk(name ? name : "")) {
+    if (!se::gameplay::RegisterCustomPerk(name)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     if (argc >= 3u) {
-        const char* prop = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-        const float val = GetParamNumber(2, SCRIPTINSTANCE_SERVER, 1.0f);
-        se::vm::AddBool(se::gameplay::SetCustomPerkModifier(name, prop ? prop : "", val), SCRIPTINSTANCE_SERVER);
+        const char* prop = nullptr;
+        float val = 1.0f;
+        if (!TryGetStringParam(1, SCRIPTINSTANCE_SERVER, prop) ||
+            !TryGetFiniteFloatParam(2, SCRIPTINSTANCE_SERVER, val)) {
+            se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+            return;
+        }
+        se::vm::AddBool(se::gameplay::SetCustomPerkModifier(name, prop, val), SCRIPTINSTANCE_SERVER);
         return;
     }
     if (argc == 2u && se::vm::GetType(1, SCRIPTINSTANCE_SERVER) == se::vm::kVarPointer) {
         const unsigned int objId = se::vm::GetObject(1, SCRIPTINSTANCE_SERVER);
-        std::vector<se::vm::ChildVarEntry> children;
-        if (se::vm::ReadArrayOrStructChildren(SCRIPTINSTANCE_SERVER, objId, children)) {
-            for (const auto& ch : children) {
-                if (!ch.isStringKey) continue;
-                float val = 1.0f;
-                if (ch.valueType == se::vm::kVarFloat) val = ch.u.floatValue;
-                else if (ch.valueType == se::vm::kVarInteger) val = static_cast<float>(ch.u.intValue);
-                else continue;
-                se::gameplay::SetCustomPerkModifier(name, ch.stringKey, val);
+        if (IsArrayOrStructObject(SCRIPTINSTANCE_SERVER, objId)) {
+            std::vector<se::vm::ChildVarEntry> children;
+            if (se::vm::ReadArrayOrStructChildren(SCRIPTINSTANCE_SERVER, objId, children)) {
+                for (const auto& ch : children) {
+                    if (!ch.isStringKey) continue;
+                    float val = 1.0f;
+                    if (ch.valueType == se::vm::kVarFloat) {
+                        if (!std::isfinite(ch.u.floatValue)) continue;
+                        val = ch.u.floatValue;
+                    } else if (ch.valueType == se::vm::kVarInteger) {
+                        val = static_cast<float>(ch.u.intValue);
+                    } else {
+                        continue;
+                    }
+                    se::gameplay::SetCustomPerkModifier(name, ch.stringKey, val);
+                }
             }
         }
     }
@@ -1801,25 +2024,28 @@ void __cdecl GScr_SE_RegisterPerk() {
 }
 
 void __cdecl GScr_SE_SetPerkModifier() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 3u) {
+    const char* name = nullptr;
+    const char* prop = nullptr;
+    float val = 1.0f;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, name) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, prop) ||
+        !TryGetFiniteFloatParam(2, SCRIPTINSTANCE_SERVER, val)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* name = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* prop = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    const float val = GetParamNumber(2, SCRIPTINSTANCE_SERVER, 1.0f);
-    se::vm::AddBool(se::gameplay::SetCustomPerkModifier(name ? name : "", prop ? prop : "", val), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::gameplay::SetCustomPerkModifier(name, prop, val), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_GetPerkModifier() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u) {
+    const char* name = nullptr;
+    const char* prop = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, name) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, prop)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* name = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* prop = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
     bool valid = false;
-    const float val = se::gameplay::GetCustomPerkModifier(name ? name : "", prop ? prop : "", &valid);
+    const float val = se::gameplay::GetCustomPerkModifier(name, prop, &valid);
     if (!valid) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
@@ -1828,12 +2054,12 @@ void __cdecl GScr_SE_GetPerkModifier() {
 }
 
 void __cdecl GScr_SE_IsCustomPerkRegistered() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
+    const char* name = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, name)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* name = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    se::vm::AddBool(se::gameplay::IsCustomPerkRegistered(name ? name : ""), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::gameplay::IsCustomPerkRegistered(name), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl PlayerCmd_GetPerks(scr_entref_t entref) {
@@ -1925,13 +2151,14 @@ void __cdecl ActorCmd_SetMoveMode(scr_entref_t entref) {
         return;
     }
     std::uint8_t val = 0xFFu;
-    if (se::vm::GetType(0, SCRIPTINSTANCE_SERVER) == se::vm::kVarString) {
+    const int t0 = se::vm::GetType(0, SCRIPTINSTANCE_SERVER);
+    if (IsStringType(t0)) {
         const std::string low = ToLowerAscii(se::vm::GetString(0, SCRIPTINSTANCE_SERVER));
         if (low == "stop") val = 0u;
         else if (low == "stop_soon") val = 1u;
         else if (low == "walk") val = 2u;
         else if (low == "run") val = 3u;
-    } else {
+    } else if (t0 == se::vm::kVarInteger) {
         const int iv = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
         if (iv >= 0 && iv <= 3) val = static_cast<std::uint8_t>(iv);
     }
@@ -2018,11 +2245,12 @@ void __cdecl ActorCmd_SE_GetAnimTime(scr_entref_t entref) {
 
 void __cdecl ActorCmd_SetActorFrozen(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
-    if (!ent || !GetActorPtr(ent) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
+    float rawFrozen = 0.0f;
+    if (!ent || !GetActorPtr(ent) || !TryGetFiniteFloatParam(0, SCRIPTINSTANCE_SERVER, rawFrozen)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const bool frozen = (GetParamNumber(0, SCRIPTINSTANCE_SERVER, 0.0f) != 0.0f);
+    const bool frozen = (rawFrozen != 0.0f);
     se::vm::AddBool(se::gameplay::SetActorFrozen(entref.entnum, frozen), SCRIPTINSTANCE_SERVER);
 }
 
@@ -2142,14 +2370,31 @@ bool ValidatePathNodePtr(pathnode_t* node) {
     return idx < count;
 }
 
+pathnode_t* ResolvePathNodeParam(unsigned int idx) {
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) <= idx) return nullptr;
+    if (se::vm::GetType(idx, SCRIPTINSTANCE_SERVER) != se::vm::kVarPointer) return nullptr;
+    const unsigned int objId = se::vm::GetObject(idx, SCRIPTINSTANCE_SERVER);
+    if (objId == 0u || se::vm::GetObjectType(SCRIPTINSTANCE_SERVER, objId) != se::vm::kObjTypeEntity) {
+        return nullptr;
+    }
+    const scr_entref_t ref = se::vm::GetEntityRef(idx, SCRIPTINSTANCE_SERVER);
+    if (ref.classnum != 2u) return nullptr;
+    const unsigned int count = g_path.actualNodeCount;
+    if (!gameWorldCurrent || !gameWorldCurrent->path.nodes || count == 0u || count > PATH_MAX_NODES || ref.entnum >= count) {
+        return nullptr;
+    }
+    pathnode_t* node = kScr_GetPathnode(idx, static_cast<int>(SCRIPTINSTANCE_SERVER));
+    return ValidatePathNodePtr(node) ? node : nullptr;
+}
+
 void __cdecl GScr_SE_ConnectPathNodes() {
     if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    pathnode_t* a = kScr_GetPathnode(0u, static_cast<int>(SCRIPTINSTANCE_SERVER));
-    pathnode_t* b = kScr_GetPathnode(1u, static_cast<int>(SCRIPTINSTANCE_SERVER));
-    if (!ValidatePathNodePtr(a) || !ValidatePathNodePtr(b) || a == b) {
+    pathnode_t* a = ResolvePathNodeParam(0u);
+    pathnode_t* b = ResolvePathNodeParam(1u);
+    if (!a || !b || a == b) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -2162,9 +2407,9 @@ void __cdecl GScr_SE_DisconnectPathNodes() {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    pathnode_t* a = kScr_GetPathnode(0u, static_cast<int>(SCRIPTINSTANCE_SERVER));
-    pathnode_t* b = kScr_GetPathnode(1u, static_cast<int>(SCRIPTINSTANCE_SERVER));
-    if (!ValidatePathNodePtr(a) || !ValidatePathNodePtr(b) || a == b) {
+    pathnode_t* a = ResolvePathNodeParam(0u);
+    pathnode_t* b = ResolvePathNodeParam(1u);
+    if (!a || !b || a == b) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }

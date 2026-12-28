@@ -31,49 +31,124 @@ static bool IsEnvTruthy(const char* name)
 	return val[0] == '1' || val[0] == 'y' || val[0] == 'Y' || val[0] == 't' || val[0] == 'T';
 }
 
+static bool ParseIniBoolVal(const std::string& lowerVal, bool& outVal)
+{
+	if (lowerVal == "1" || lowerVal == "true" || lowerVal == "yes" || lowerVal == "on")
+	{
+		outVal = true;
+		return true;
+	}
+	if (lowerVal == "0" || lowerVal == "false" || lowerVal == "no" || lowerVal == "off")
+	{
+		outVal = false;
+		return true;
+	}
+	return false;
+}
+
 static bool IsDisabledByIni(const char* exeDir)
 {
 	if (!exeDir || !exeDir[0])
 		return false;
-	std::string iniPath = std::string(exeDir) + "\\linkermod-se.ini";
-	std::ifstream file(iniPath);
+
+	// Prefer documented primary config path <exeDir>\linkermod-se\linkermod-se.ini,
+	// falling back to legacy root <exeDir>\linkermod-se.ini if not found.
+	std::ifstream file(std::string(exeDir) + "\\linkermod-se\\linkermod-se.ini");
 	if (!file.is_open())
-		return false;
+	{
+		file.open(std::string(exeDir) + "\\linkermod-se.ini");
+		if (!file.is_open())
+			return false;
+	}
+
+	auto trim = [](std::string& s) {
+		while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+		while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+	};
+	auto toLower = [](std::string& s) {
+		for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	};
+
+	bool hasProxyEnabled = false;
+	bool proxyEnabled = true;
+	bool hasGeneralEnabled = false;
+	bool generalEnabled = true;
+	bool dllExplicitlyDisabled = false;
 
 	std::string line;
 	std::string section;
+	bool firstLine = true;
 	while (std::getline(file, line))
 	{
 		if (!line.empty() && line.back() == '\r')
 			line.pop_back();
+		if (firstLine)
+		{
+			firstLine = false;
+			if (line.size() >= 3 &&
+				static_cast<unsigned char>(line[0]) == 0xEF &&
+				static_cast<unsigned char>(line[1]) == 0xBB &&
+				static_cast<unsigned char>(line[2]) == 0xBF)
+			{
+				line.erase(0, 3);
+			}
+		}
 		const auto comment = line.find_first_of("#;");
 		if (comment != std::string::npos)
 			line.erase(comment);
-		auto trim = [](std::string& s) {
-			while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
-			while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-		};
 		trim(line);
 		if (line.empty()) continue;
-		if (line.front() == '[' && line.back() == ']')
+		if (line.front() == '[' && line.back() == ']' && line.size() >= 2)
 		{
 			section = line.substr(1, line.size() - 2);
 			trim(section);
-			for (char& c : section) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			toLower(section);
 			continue;
 		}
-		if (section != "general") continue;
+		if (section != "proxy" && section != "general") continue;
 		const auto eq = line.find('=');
 		if (eq == std::string::npos) continue;
 		std::string key = line.substr(0, eq);
 		std::string val = line.substr(eq + 1);
 		trim(key);
 		trim(val);
-		for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-		for (char& c : val) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-		if (key == "enabled" && (val == "0" || val == "false" || val == "no" || val == "off"))
-			return true;
+		toLower(key);
+		toLower(val);
+
+		if (section == "proxy")
+		{
+			bool b = true;
+			if ((key == "enabled" || key == "enable") && ParseIniBoolVal(val, b))
+			{
+				hasProxyEnabled = true;
+				proxyEnabled = b;
+			}
+			else if (key == "dll" && (val.empty() || val == "0" || val == "false" || val == "no" || val == "off" || val == "none" || val == "disabled"))
+			{
+				dllExplicitlyDisabled = true;
+			}
+		}
+		else if (section == "general")
+		{
+			bool b = true;
+			if ((key == "enabled" || key == "enable") && ParseIniBoolVal(val, b))
+			{
+				hasGeneralEnabled = true;
+				generalEnabled = b;
+			}
+			else if (key == "dll" && (val.empty() || val == "0" || val == "false" || val == "no" || val == "off" || val == "none" || val == "disabled"))
+			{
+				dllExplicitlyDisabled = true;
+			}
+		}
 	}
+
+	if (dllExplicitlyDisabled)
+		return true;
+	if (hasProxyEnabled && !proxyEnabled)
+		return true;
+	if (hasGeneralEnabled && !generalEnabled)
+		return true;
 	return false;
 }
 

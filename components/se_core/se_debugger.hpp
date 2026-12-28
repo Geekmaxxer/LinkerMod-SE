@@ -49,9 +49,13 @@ struct PausedContext {
     std::uintptr_t codepos = 0;
     int call_depth = 0;
     unsigned int local_id = 0;
+    unsigned int thread_id = 0;
     std::string file;
     std::uint32_t line = 0;
 };
+
+using TapFaultCallback = void(*)(std::uint32_t pluginId, const char* context,
+                                 unsigned long excCode, const void* excAddr);
 
 // Normalizes a source file path for breakpoint matching (lowercase, forward slashes).
 std::string NormalizeBreakpointFile(std::string_view rawFile);
@@ -72,13 +76,16 @@ public:
     bool HasUnresolvedBreakpoints(int inst) const;
 
     // Evaluates whether execution should pause at (inst, codePos, callDepth).
-    // Optionally accepts resolvedFile/resolvedLine for unresolved breakpoints or line-level stepping.
+    // Optionally accepts resolvedFile/resolvedLine for unresolved breakpoints or line-level stepping,
+    // and threadId (root thread localId) to keep stepping pinned to the stepped thread.
     BreakHit ShouldBreakAt(int inst, std::uintptr_t codePos, int callDepth,
-                           std::string_view resolvedFile = {}, std::uint32_t resolvedLine = 0);
+                           std::string_view resolvedFile = {}, std::uint32_t resolvedLine = 0,
+                           unsigned int threadId = 0u);
 
     // Pause / step state machine
     void EnterPause(int inst, std::uintptr_t codePos, int callDepth,
-                    unsigned int localId, std::string_view file, std::uint32_t line);
+                    unsigned int localId, std::string_view file, std::uint32_t line,
+                    unsigned int threadId = 0u);
     void ExitPause();
     bool IsPaused() const;
     bool IsResumeRequested() const;
@@ -93,12 +100,15 @@ public:
     void RequestEmergencyResume();
 
     // Callback registries (unified handle space for UnregisterTap / LmseDebugApi::UnregisterCallback)
-    std::uint32_t RegisterBreakpointHitTap(LmseBreakpointHitCb cb, void* userData);
-    std::uint32_t RegisterConsoleTap(LmseConsoleOutputCb cb, void* userData);
-    std::uint32_t RegisterScriptReloadTap(LmseScriptReloadCb cb, void* userData);
+    std::uint32_t RegisterBreakpointHitTap(LmseBreakpointHitCb cb, void* userData, std::uint32_t pluginId = 0u);
+    std::uint32_t RegisterConsoleTap(LmseConsoleOutputCb cb, void* userData, std::uint32_t pluginId = 0u);
+    std::uint32_t RegisterScriptReloadTap(LmseScriptReloadCb cb, void* userData, std::uint32_t pluginId = 0u);
     bool UnregisterConsoleTap(std::uint32_t handle);
     bool UnregisterScriptReloadTap(std::uint32_t handle);
     bool UnregisterTap(std::uint32_t handle);
+    bool RemoveTapByHandle(std::uint32_t handle);
+    void RemoveTapsForPlugin(std::uint32_t pluginId);
+    void SetTapFaultCallback(TapFaultCallback cb);
 
     bool HasConsoleTaps() const;
 
@@ -115,24 +125,29 @@ public:
 private:
     struct BpTapEntry {
         std::uint32_t handle = 0;
+        std::uint32_t pluginId = 0;
         LmseBreakpointHitCb cb = nullptr;
         void* userData = nullptr;
     };
 
     struct ConsoleTapEntry {
         std::uint32_t handle = 0;
+        std::uint32_t pluginId = 0;
         LmseConsoleOutputCb cb = nullptr;
         void* userData = nullptr;
     };
 
     struct ReloadTapEntry {
         std::uint32_t handle = 0;
+        std::uint32_t pluginId = 0;
         LmseScriptReloadCb cb = nullptr;
         void* userData = nullptr;
     };
 
     void RefreshActiveFlagUnlocked();
     void RefreshConsoleTapFlagUnlocked();
+    void HandleTapFault(std::uint32_t handle, std::uint32_t pluginId, const char* context,
+                        unsigned long excCode, const void* excAddr);
 
     mutable std::mutex mutex_;
     std::vector<Breakpoint> breakpoints_;
@@ -141,6 +156,9 @@ private:
     StepMode step_mode_ = StepMode::None;
     int step_inst_ = -1;
     int step_target_depth_ = 0;
+    unsigned int step_thread_id_ = 0u;
+    std::string step_origin_file_;
+    std::uint32_t step_origin_line_ = 0u;
 
     std::uintptr_t skip_once_codepos_ = 0;
     int skip_once_inst_ = -1;
@@ -157,6 +175,7 @@ private:
     std::vector<ConsoleTapEntry> console_taps_;
     std::vector<ReloadTapEntry> reload_taps_;
     std::atomic<std::uint32_t> console_tap_count_{0u};
+    std::atomic<TapFaultCallback> tap_fault_cb_{nullptr};
 };
 
 DebuggerState& GlobalDebugger();

@@ -121,6 +121,7 @@ struct PluginUiCallback {
     std::uint32_t handle = 0u;
     LmseUiDrawCb fn = nullptr;
     void* user_data = nullptr;
+    std::uint32_t pluginId = 0u;
 };
 
 // Pure helpers (100% host-testable)
@@ -201,8 +202,10 @@ std::vector<UiEvent> DrainEvents();
 std::size_t PendingEventCount();
 
 // Plugin UI draw callback registry
-std::uint32_t RegisterPluginCallback(LmseUiDrawCb cb, void* userData);
+std::uint32_t RegisterPluginCallback(LmseUiDrawCb cb, void* userData,
+                                     std::uint32_t pluginId = 0u);
 bool UnregisterPluginCallback(std::uint32_t handle);
+void RemovePluginCallbacksForPlugin(std::uint32_t pluginId);
 std::vector<PluginUiCallback> SnapshotPluginCallbacks();
 std::size_t PluginCallbackCount();
 void ClearPluginCallbacks();

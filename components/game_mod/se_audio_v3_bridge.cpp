@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -183,20 +184,64 @@ void ClearTraceCacheHandle(std::uint32_t handle) {
 // VM Argument & Return Helpers
 // =========================================================================
 
-float ReadNumArg(scriptInstance_t inst, unsigned int idx, float defVal) {
-    if (se::vm::GetNumParam(inst) <= idx) return defVal;
+int SafeFloatToInt(float v, int defVal) noexcept {
+    if (!std::isfinite(v)) return defVal;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
+bool TryReadFiniteNumArg(scriptInstance_t inst, unsigned int idx, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
-    if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
-    return defVal;
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(v)) return false;
+        outVal = v;
+        return true;
+    }
+    if (t == se::vm::kVarInteger) {
+        outVal = static_cast<float>(se::vm::GetInt(idx, inst));
+        return true;
+    }
+    return false;
+}
+
+bool ReadOptionalFiniteNumArg(scriptInstance_t inst, unsigned int idx, float defVal, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx || se::vm::GetType(idx, inst) == se::vm::kVarUndefined) {
+        outVal = defVal;
+        return true;
+    }
+    return TryReadFiniteNumArg(inst, idx, outVal);
 }
 
 int ReadIntArg(scriptInstance_t inst, unsigned int idx, int defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), defVal);
     return defVal;
+}
+
+bool TryReadIntArg(scriptInstance_t inst, unsigned int idx, int& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    const int t = se::vm::GetType(idx, inst);
+    if (t == se::vm::kVarInteger) {
+        outVal = se::vm::GetInt(idx, inst);
+        return true;
+    }
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(v)) return false;
+        outVal = SafeFloatToInt(v, 0);
+        return true;
+    }
+    return false;
 }
 
 template <scriptInstance_t Inst>
@@ -217,15 +262,23 @@ void __cdecl Builtin_SE_AudioSetOcclusion() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const int rawHandle = ReadIntArg(Inst, 0u, 0);
-    if (rawHandle <= 0) {
+    int rawHandle = 0;
+    int enabledInt = 0;
+    if (!TryReadIntArg(Inst, 0u, rawHandle) || rawHandle <= 0 ||
+        !TryReadIntArg(Inst, 1u, enabledInt)) {
         se::vm::AddBool(false, Inst);
         return;
     }
+    float cutoffHz = se::audio_v3::kDefaultOccludedCutoffHz;
+    float gainScale = se::audio_v3::kDefaultOccludedGainScale;
+    if (!ReadOptionalFiniteNumArg(Inst, 2u, se::audio_v3::kDefaultOccludedCutoffHz, cutoffHz) ||
+        !ReadOptionalFiniteNumArg(Inst, 3u, se::audio_v3::kDefaultOccludedGainScale, gainScale)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+
     const auto handle = static_cast<std::uint32_t>(rawHandle);
-    const bool enabled = (ReadIntArg(Inst, 1u, 0) != 0);
-    const float cutoffHz = ReadNumArg(Inst, 2u, se::audio_v3::kDefaultOccludedCutoffHz);
-    const float gainScale = ReadNumArg(Inst, 3u, se::audio_v3::kDefaultOccludedGainScale);
+    const bool enabled = (enabledInt != 0);
 
     const bool ok = se::audio_v3::SetOcclusion(handle, enabled, cutoffHz, gainScale);
     if (!enabled) {
@@ -243,13 +296,14 @@ void __cdecl Builtin_SE_AudioSetDoppler() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const int rawHandle = ReadIntArg(Inst, 0u, 0);
-    if (rawHandle <= 0) {
+    int rawHandle = 0;
+    float factor = 0.0f;
+    if (!TryReadIntArg(Inst, 0u, rawHandle) || rawHandle <= 0 ||
+        !TryReadFiniteNumArg(Inst, 1u, factor)) {
         se::vm::AddBool(false, Inst);
         return;
     }
     const auto handle = static_cast<std::uint32_t>(rawHandle);
-    const float factor = ReadNumArg(Inst, 1u, 0.0f);
     const float basePitch = se::audio_v3::GetVoiceBasePitch(handle);
 
     const bool ok = se::audio_v3::SetDoppler(handle, factor);
@@ -339,9 +393,12 @@ void SE_AudioV3UpdateOnGameFrame(float dtSec) {
 
     for (std::size_t i = 0u; i < count; ++i) {
         const std::uint32_t h = handles[i];
-        if (!se::audio::Engine().IsPlaying(h)) {
+        if (!se::audio::Engine().VoiceExists(h)) {
             se::audio_v3::ClearVoice(h);
             ClearTraceCacheHandle(h);
+            continue;
+        }
+        if (!se::audio::Engine().IsPlaying(h)) {
             continue;
         }
 

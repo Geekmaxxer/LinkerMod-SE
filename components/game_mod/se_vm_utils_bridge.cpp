@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -41,6 +42,29 @@ std::mutex g_asyncCbMutex;
 std::unordered_map<std::uint32_t, AsyncCallbackRec> g_asyncCallbacks;
 std::atomic<std::uint32_t> g_nextAsyncJobId{1u};
 
+bool IsFiniteVec3(const float v[3]) noexcept {
+    return v != nullptr && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+int SafeFloatToInt(float v, int defVal) noexcept {
+    if (!std::isfinite(v)) return defVal;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
+const char* ReadStringArgSafe(unsigned int idx, scriptInstance_t inst) {
+    if (idx >= se::vm::GetNumParam(inst)) return nullptr;
+    const int t = se::vm::GetType(idx, inst);
+    if (t != se::vm::kVarString && t != se::vm::kVarIString) return nullptr;
+    return se::vm::GetString(idx, inst);
+}
+
 se::collections::ColValue ReadColValueArg(unsigned int idx, scriptInstance_t inst) {
     using se::collections::ColValue;
     if (idx >= se::vm::GetNumParam(inst)) return ColValue::MakeNull();
@@ -48,8 +72,10 @@ se::collections::ColValue ReadColValueArg(unsigned int idx, scriptInstance_t ins
     switch (t) {
     case se::vm::kVarInteger:
         return ColValue::MakeInt(se::vm::GetInt(idx, inst));
-    case se::vm::kVarFloat:
-        return ColValue::MakeFloat(static_cast<double>(se::vm::GetFloat(idx, inst)));
+    case se::vm::kVarFloat: {
+        const float f = se::vm::GetFloat(idx, inst);
+        return std::isfinite(f) ? ColValue::MakeFloat(static_cast<double>(f)) : ColValue::MakeNull();
+    }
     case se::vm::kVarString:
     case se::vm::kVarIString: {
         const char* s = se::vm::GetString(idx, inst);
@@ -58,7 +84,7 @@ se::collections::ColValue ReadColValueArg(unsigned int idx, scriptInstance_t ins
     case se::vm::kVarVector: {
         float v[3]{0.0f, 0.0f, 0.0f};
         se::vm::GetVector(idx, v, inst);
-        return ColValue::MakeVec3(v);
+        return IsFiniteVec3(v) ? ColValue::MakeVec3(v) : ColValue::MakeNull();
     }
     default:
         return ColValue::MakeNull();
@@ -94,16 +120,42 @@ int ReadIntArg(unsigned int idx, scriptInstance_t inst, int defVal = 0) {
     if (idx >= se::vm::GetNumParam(inst)) return defVal;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), defVal);
     return defVal;
 }
 
-float ReadFloatArg(unsigned int idx, scriptInstance_t inst, float defVal = 0.0f) {
-    if (idx >= se::vm::GetNumParam(inst)) return defVal;
+std::uint32_t ReadHandleArg(unsigned int idx, scriptInstance_t inst) {
+    const int raw = ReadIntArg(idx, inst, 0);
+    return (raw > 0) ? static_cast<std::uint32_t>(raw) : 0u;
+}
+
+bool TryReadFiniteFloatArg(unsigned int idx, scriptInstance_t inst, float& outVal) {
+    if (idx >= se::vm::GetNumParam(inst)) return false;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
-    if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
-    return defVal;
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(v)) return false;
+        outVal = v;
+        return true;
+    }
+    if (t == se::vm::kVarInteger) {
+        outVal = static_cast<float>(se::vm::GetInt(idx, inst));
+        return true;
+    }
+    return false;
+}
+
+bool ReadOptionalFiniteFloatArg(unsigned int idx, scriptInstance_t inst, float defVal, float& outVal) {
+    if (idx >= se::vm::GetNumParam(inst) || se::vm::GetType(idx, inst) == se::vm::kVarUndefined) {
+        outVal = defVal;
+        return true;
+    }
+    return TryReadFiniteFloatArg(idx, inst, outVal);
+}
+
+float ReadFloatArg(unsigned int idx, scriptInstance_t inst, float defVal = 0.0f) {
+    float v = defVal;
+    return TryReadFiniteFloatArg(idx, inst, v) ? v : defVal;
 }
 
 // =========================================================================
@@ -118,8 +170,8 @@ void __cdecl Builtin_SE_MapCreate() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_MapSet() {
     if (se::vm::GetNumParam(Inst) < 3u) { se::vm::AddBool(false, Inst); return; }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
-    const char* k = se::vm::GetString(1u, Inst);
+    const auto h = ReadHandleArg(0u, Inst);
+    const char* k = ReadStringArgSafe(1u, Inst);
     if (!k) { se::vm::AddBool(false, Inst); return; }
     se::vm::AddBool(se::collections::MapSet(h, k, ReadColValueArg(2u, Inst)), Inst);
 }
@@ -127,8 +179,8 @@ void __cdecl Builtin_SE_MapSet() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_MapGet() {
     if (se::vm::GetNumParam(Inst) < 2u) { se::vm::AddUndefined(Inst); return; }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
-    const char* k = se::vm::GetString(1u, Inst);
+    const auto h = ReadHandleArg(0u, Inst);
+    const char* k = ReadStringArgSafe(1u, Inst);
     se::collections::ColValue val{};
     if (!k || !se::collections::MapGet(h, k, val)) {
         if (se::vm::GetNumParam(Inst) >= 3u) {
@@ -144,22 +196,22 @@ void __cdecl Builtin_SE_MapGet() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_MapHas() {
     if (se::vm::GetNumParam(Inst) < 2u) { se::vm::AddBool(false, Inst); return; }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
-    const char* k = se::vm::GetString(1u, Inst);
+    const auto h = ReadHandleArg(0u, Inst);
+    const char* k = ReadStringArgSafe(1u, Inst);
     se::vm::AddBool(k ? se::collections::MapHas(h, k) : false, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_MapRemove() {
     if (se::vm::GetNumParam(Inst) < 2u) { se::vm::AddBool(false, Inst); return; }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
-    const char* k = se::vm::GetString(1u, Inst);
+    const auto h = ReadHandleArg(0u, Inst);
+    const char* k = ReadStringArgSafe(1u, Inst);
     se::vm::AddBool(k ? se::collections::MapRemove(h, k) : false, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_MapKeys() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     const auto keys = se::collections::MapKeys(h);
     se::vm::MakeArray(Inst);
     for (const auto& k : keys) {
@@ -170,25 +222,25 @@ void __cdecl Builtin_SE_MapKeys() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_MapSize() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     se::vm::AddInt(static_cast<int>(se::collections::MapSize(h)), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_MapClear() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     se::vm::AddBool(se::collections::MapClear(h), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_MapDestroy() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     se::vm::AddBool(se::collections::MapDestroy(h), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_MapToJson() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     const bool pretty = ReadIntArg(1u, Inst, 0) != 0;
     std::string out;
     if (!se::collections::MapToJson(h, out, pretty)) {
@@ -210,13 +262,13 @@ void __cdecl Builtin_SE_ListCreate() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ListPush() {
     if (se::vm::GetNumParam(Inst) < 2u) { se::vm::AddBool(false, Inst); return; }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     se::vm::AddBool(se::collections::ListPush(h, ReadColValueArg(1u, Inst)), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ListPop() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     se::collections::ColValue v{};
     if (!se::collections::ListPop(h, v)) { se::vm::AddUndefined(Inst); return; }
     PushColValueReturn(v, Inst);
@@ -225,7 +277,7 @@ void __cdecl Builtin_SE_ListPop() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ListGet() {
     if (se::vm::GetNumParam(Inst) < 2u) { se::vm::AddUndefined(Inst); return; }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     const int idx = ReadIntArg(1u, Inst, -1);
     se::collections::ColValue v{};
     if (idx < 0 || !se::collections::ListGet(h, static_cast<std::size_t>(idx), v)) {
@@ -238,7 +290,7 @@ void __cdecl Builtin_SE_ListGet() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ListSet() {
     if (se::vm::GetNumParam(Inst) < 3u) { se::vm::AddBool(false, Inst); return; }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     const int idx = ReadIntArg(1u, Inst, -1);
     if (idx < 0) { se::vm::AddBool(false, Inst); return; }
     se::vm::AddBool(se::collections::ListSet(h, static_cast<std::size_t>(idx), ReadColValueArg(2u, Inst)), Inst);
@@ -246,14 +298,14 @@ void __cdecl Builtin_SE_ListSet() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ListSort() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     const bool desc = ReadIntArg(1u, Inst, 0) != 0;
     se::vm::AddBool(se::collections::ListSort(h, desc), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ListSlice() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     const int s = ReadIntArg(1u, Inst, 0);
     const int e = ReadIntArg(2u, Inst, static_cast<int>(se::collections::ListSize(h)));
     const auto slice = se::collections::ListSlice(h, s, e);
@@ -266,17 +318,17 @@ void __cdecl Builtin_SE_ListSlice() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ListSize() {
-    se::vm::AddInt(static_cast<int>(se::collections::ListSize(static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0)))), Inst);
+    se::vm::AddInt(static_cast<int>(se::collections::ListSize(ReadHandleArg(0u, Inst))), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ListClear() {
-    se::vm::AddBool(se::collections::ListClear(static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0))), Inst);
+    se::vm::AddBool(se::collections::ListClear(ReadHandleArg(0u, Inst)), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ListDestroy() {
-    se::vm::AddBool(se::collections::ListDestroy(static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0))), Inst);
+    se::vm::AddBool(se::collections::ListDestroy(ReadHandleArg(0u, Inst)), Inst);
 }
 
 // =========================================================================
@@ -291,30 +343,30 @@ void __cdecl Builtin_SE_SetCreate() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetAdd() {
     if (se::vm::GetNumParam(Inst) < 2u) { se::vm::AddBool(false, Inst); return; }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
-    const char* k = se::vm::GetString(1u, Inst);
+    const auto h = ReadHandleArg(0u, Inst);
+    const char* k = ReadStringArgSafe(1u, Inst);
     se::vm::AddBool(k ? se::collections::SetAdd(h, k) : false, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetHas() {
     if (se::vm::GetNumParam(Inst) < 2u) { se::vm::AddBool(false, Inst); return; }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
-    const char* k = se::vm::GetString(1u, Inst);
+    const auto h = ReadHandleArg(0u, Inst);
+    const char* k = ReadStringArgSafe(1u, Inst);
     se::vm::AddBool(k ? se::collections::SetHas(h, k) : false, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetRemove() {
     if (se::vm::GetNumParam(Inst) < 2u) { se::vm::AddBool(false, Inst); return; }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
-    const char* k = se::vm::GetString(1u, Inst);
+    const auto h = ReadHandleArg(0u, Inst);
+    const char* k = ReadStringArgSafe(1u, Inst);
     se::vm::AddBool(k ? se::collections::SetRemove(h, k) : false, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetToArray() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     const auto items = se::collections::SetToArray(h);
     se::vm::MakeArray(Inst);
     for (const auto& s : items) {
@@ -325,17 +377,17 @@ void __cdecl Builtin_SE_SetToArray() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetSize() {
-    se::vm::AddInt(static_cast<int>(se::collections::SetSize(static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0)))), Inst);
+    se::vm::AddInt(static_cast<int>(se::collections::SetSize(ReadHandleArg(0u, Inst))), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetClear() {
-    se::vm::AddBool(se::collections::SetClear(static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0))), Inst);
+    se::vm::AddBool(se::collections::SetClear(ReadHandleArg(0u, Inst)), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetDestroy() {
-    se::vm::AddBool(se::collections::SetDestroy(static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0))), Inst);
+    se::vm::AddBool(se::collections::SetDestroy(ReadHandleArg(0u, Inst)), Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -346,14 +398,15 @@ void __cdecl Builtin_SE_PQueueCreate() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_PQueuePush() {
     if (se::vm::GetNumParam(Inst) < 3u) { se::vm::AddBool(false, Inst); return; }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
-    const float prio = ReadFloatArg(1u, Inst, 0.0f);
+    const auto h = ReadHandleArg(0u, Inst);
+    float prio = 0.0f;
+    if (!TryReadFiniteFloatArg(1u, Inst, prio)) { se::vm::AddBool(false, Inst); return; }
     se::vm::AddBool(se::collections::PQueuePush(h, prio, ReadColValueArg(2u, Inst)), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_PQueuePop() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     se::collections::ColValue v{};
     float prio = 0.0f;
     if (!se::collections::PQueuePop(h, v, prio)) { se::vm::AddUndefined(Inst); return; }
@@ -362,7 +415,7 @@ void __cdecl Builtin_SE_PQueuePop() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_PQueuePeek() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0));
+    const auto h = ReadHandleArg(0u, Inst);
     se::collections::ColValue v{};
     float prio = 0.0f;
     if (!se::collections::PQueuePeek(h, v, prio)) { se::vm::AddUndefined(Inst); return; }
@@ -371,17 +424,17 @@ void __cdecl Builtin_SE_PQueuePeek() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_PQueueSize() {
-    se::vm::AddInt(static_cast<int>(se::collections::PQueueSize(static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0)))), Inst);
+    se::vm::AddInt(static_cast<int>(se::collections::PQueueSize(ReadHandleArg(0u, Inst))), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_PQueueClear() {
-    se::vm::AddBool(se::collections::PQueueClear(static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0))), Inst);
+    se::vm::AddBool(se::collections::PQueueClear(ReadHandleArg(0u, Inst)), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_PQueueDestroy() {
-    se::vm::AddBool(se::collections::PQueueDestroy(static_cast<std::uint32_t>(ReadIntArg(0u, Inst, 0))), Inst);
+    se::vm::AddBool(se::collections::PQueueDestroy(ReadHandleArg(0u, Inst)), Inst);
 }
 
 // =========================================================================
@@ -468,14 +521,17 @@ void __cdecl GScr_SE_SpatialQueryRadius() {
         se::vm::MakeArray(SCRIPTINSTANCE_SERVER);
         return;
     }
+    float org[3]{};
+    se::vm::GetVector(0u, org, SCRIPTINSTANCE_SERVER);
+    float radius = 256.0f;
+    if (!IsFiniteVec3(org) || !TryReadFiniteFloatArg(1u, SCRIPTINSTANCE_SERVER, radius)) {
+        se::vm::MakeArray(SCRIPTINSTANCE_SERVER);
+        return;
+    }
     if (se::spatial::GlobalSpatialHash().IsEmpty()) {
         RebuildSpatialIndexFromLiveEntities();
     }
-    float org[3]{};
-    se::vm::GetVector(0u, org, SCRIPTINSTANCE_SERVER);
-    const float radius = ReadFloatArg(1u, SCRIPTINSTANCE_SERVER, 256.0f);
-    const char* filterStr = (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 3u)
-        ? se::vm::GetString(2u, SCRIPTINSTANCE_SERVER) : nullptr;
+    const char* filterStr = ReadStringArgSafe(2u, SCRIPTINSTANCE_SERVER);
     const auto hits = se::spatial::GlobalSpatialHash().QueryRadius(org, radius, ParseCategoryMask(filterStr));
     PushSpatialHitsAsEntityArray(hits);
 }
@@ -486,15 +542,18 @@ void __cdecl GScr_SE_SpatialGetNearest() {
         se::vm::MakeArray(SCRIPTINSTANCE_SERVER);
         return;
     }
+    float org[3]{};
+    se::vm::GetVector(0u, org, SCRIPTINSTANCE_SERVER);
+    float maxDist = 2048.0f;
+    if (!IsFiniteVec3(org) || !ReadOptionalFiniteFloatArg(2u, SCRIPTINSTANCE_SERVER, 2048.0f, maxDist)) {
+        se::vm::MakeArray(SCRIPTINSTANCE_SERVER);
+        return;
+    }
     if (se::spatial::GlobalSpatialHash().IsEmpty()) {
         RebuildSpatialIndexFromLiveEntities();
     }
-    float org[3]{};
-    se::vm::GetVector(0u, org, SCRIPTINSTANCE_SERVER);
     const int count = (std::max)(1, (std::min)(128, ReadIntArg(1u, SCRIPTINSTANCE_SERVER, 8)));
-    const float maxDist = ReadFloatArg(2u, SCRIPTINSTANCE_SERVER, 2048.0f);
-    const char* filterStr = (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 4u)
-        ? se::vm::GetString(3u, SCRIPTINSTANCE_SERVER) : nullptr;
+    const char* filterStr = ReadStringArgSafe(3u, SCRIPTINSTANCE_SERVER);
     const auto hits = se::spatial::GlobalSpatialHash().GetNearest(org, static_cast<std::size_t>(count), maxDist, ParseCategoryMask(filterStr));
     PushSpatialHitsAsEntityArray(hits);
 }
@@ -506,24 +565,28 @@ void __cdecl GScr_SE_SpatialGetVisibleInFov() {
         se::vm::MakeArray(SCRIPTINSTANCE_SERVER);
         return;
     }
-    if (se::spatial::GlobalSpatialHash().IsEmpty()) {
-        RebuildSpatialIndexFromLiveEntities();
-    }
     float eye[3]{};
     float fwd[3]{};
     se::vm::GetVector(0u, eye, SCRIPTINSTANCE_SERVER);
-    const float radius = ReadFloatArg(1u, SCRIPTINSTANCE_SERVER, 512.0f);
-    const float fovDeg = ReadFloatArg(2u, SCRIPTINSTANCE_SERVER, 90.0f);
     se::vm::GetVector(3u, fwd, SCRIPTINSTANCE_SERVER);
-    const char* filterStr = (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 5u)
-        ? se::vm::GetString(4u, SCRIPTINSTANCE_SERVER) : nullptr;
+    float radius = 512.0f;
+    float fovDeg = 90.0f;
+    if (!IsFiniteVec3(eye) || !IsFiniteVec3(fwd) ||
+        !TryReadFiniteFloatArg(1u, SCRIPTINSTANCE_SERVER, radius) ||
+        !TryReadFiniteFloatArg(2u, SCRIPTINSTANCE_SERVER, fovDeg)) {
+        se::vm::MakeArray(SCRIPTINSTANCE_SERVER);
+        return;
+    }
+    if (se::spatial::GlobalSpatialHash().IsEmpty()) {
+        RebuildSpatialIndexFromLiveEntities();
+    }
+    const char* filterStr = ReadStringArgSafe(4u, SCRIPTINSTANCE_SERVER);
     const auto hits = se::spatial::GlobalSpatialHash().GetVisibleInFov(eye, radius, fovDeg, fwd, ParseCategoryMask(filterStr));
     PushSpatialHitsAsEntityArray(hits);
 }
 
 void __cdecl GScr_SE_GetWorldAnchors() {
-    const char* kindFilter = (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 1u)
-        ? se::vm::GetString(0u, SCRIPTINSTANCE_SERVER) : nullptr;
+    const char* kindFilter = ReadStringArgSafe(0u, SCRIPTINSTANCE_SERVER);
     std::string filterLower;
     if (kindFilter && kindFilter[0]) {
         filterLower = kindFilter;
@@ -570,11 +633,20 @@ void __cdecl GScr_SE_FindSafePlacementNear() {
     }
     float org[3]{};
     se::vm::GetVector(0u, org, SCRIPTINSTANCE_SERVER);
-    const float minR = ReadFloatArg(1u, SCRIPTINSTANCE_SERVER, 32.0f);
-    const float maxR = ReadFloatArg(2u, SCRIPTINSTANCE_SERVER, 256.0f);
-    const float clearance = ReadFloatArg(3u, SCRIPTINSTANCE_SERVER, 24.0f);
+    float minR = 32.0f;
+    float maxR = 256.0f;
+    float clearance = 24.0f;
+    if (!IsFiniteVec3(org) ||
+        !ReadOptionalFiniteFloatArg(1u, SCRIPTINSTANCE_SERVER, 32.0f, minR) ||
+        !ReadOptionalFiniteFloatArg(2u, SCRIPTINSTANCE_SERVER, 256.0f, maxR) ||
+        !ReadOptionalFiniteFloatArg(3u, SCRIPTINSTANCE_SERVER, 24.0f, clearance) ||
+        minR < 0.0f || maxR < minR || clearance < 0.0f) {
+        se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
+        return;
+    }
 
     auto traceFloor = [](const float probePos[3], float& outFloorZ) -> bool {
+        if (!IsFiniteVec3(probePos)) return false;
         alignas(16) std::uint8_t colCtx[0x28]{};
         kColContextInit(colCtx);
         trace_t tr{};
@@ -585,10 +657,11 @@ void __cdecl GScr_SE_FindSafePlacementNear() {
         kG_TraceCapsule(&tr, start, zero, zero, end, 1023, 0x02810011, colCtx);
         if (tr.fraction >= 0.999f || tr.fraction <= 0.001f) return false;
         outFloorZ = start[2] + (end[2] - start[2]) * tr.fraction;
-        return true;
+        return std::isfinite(outFloorZ);
     };
 
     auto traceClear = [](const float pos[3], float rad) -> bool {
+        if (!IsFiniteVec3(pos) || !std::isfinite(rad) || rad < 0.0f) return false;
         alignas(16) std::uint8_t colCtx[0x28]{};
         kColContextInit(colCtx);
         trace_t tr{};
@@ -627,7 +700,7 @@ void __cdecl GScr_SE_GetLoadedWeaponRoster() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_CompressLZ4() {
     if (se::vm::GetNumParam(Inst) < 1u) { se::vm::AddString("", Inst); return; }
-    const char* s = se::vm::GetString(0u, Inst);
+    const char* s = ReadStringArgSafe(0u, Inst);
     std::string b64;
     if (!s || !se::async_worker::CompressLZ4Base64(s, b64)) {
         se::vm::AddString("", Inst);
@@ -639,7 +712,7 @@ void __cdecl Builtin_SE_CompressLZ4() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_DecompressLZ4() {
     if (se::vm::GetNumParam(Inst) < 1u) { se::vm::AddString("", Inst); return; }
-    const char* s = se::vm::GetString(0u, Inst);
+    const char* s = ReadStringArgSafe(0u, Inst);
     std::string raw;
     if (!s || !se::async_worker::DecompressLZ4Base64(s, raw)) {
         se::vm::AddString("", Inst);
@@ -663,8 +736,8 @@ void RegisterAsyncCallback(std::uint32_t jobId, unsigned int fn, scriptInstance_
 void __cdecl GScr_SE_AsyncWriteFile() {
     SE_EnsureSandboxRootConfigured();
     if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u) { se::vm::AddInt(0, SCRIPTINSTANCE_SERVER); return; }
-    const char* rel = se::vm::GetString(0u, SCRIPTINSTANCE_SERVER);
-    const char* data = se::vm::GetString(1u, SCRIPTINSTANCE_SERVER);
+    const char* rel = ReadStringArgSafe(0u, SCRIPTINSTANCE_SERVER);
+    const char* data = ReadStringArgSafe(1u, SCRIPTINSTANCE_SERVER);
     const unsigned int cb = TryReadCallbackArg(2u, SCRIPTINSTANCE_SERVER);
     const bool compress = ReadIntArg(3u, SCRIPTINSTANCE_SERVER, 0) != 0;
     if (!rel || !rel[0] || !data) { se::vm::AddInt(0, SCRIPTINSTANCE_SERVER); return; }
@@ -685,7 +758,7 @@ void __cdecl GScr_SE_AsyncWriteFile() {
 void __cdecl GScr_SE_AsyncReadFile() {
     SE_EnsureSandboxRootConfigured();
     if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) { se::vm::AddInt(0, SCRIPTINSTANCE_SERVER); return; }
-    const char* rel = se::vm::GetString(0u, SCRIPTINSTANCE_SERVER);
+    const char* rel = ReadStringArgSafe(0u, SCRIPTINSTANCE_SERVER);
     const unsigned int cb = TryReadCallbackArg(1u, SCRIPTINSTANCE_SERVER);
     const bool decomp = ReadIntArg(2u, SCRIPTINSTANCE_SERVER, 0) != 0;
     if (!rel || !rel[0]) { se::vm::AddInt(0, SCRIPTINSTANCE_SERVER); return; }
@@ -705,7 +778,7 @@ void __cdecl GScr_SE_AsyncReadFile() {
 
 void __cdecl GScr_SE_AsyncJsonParse() {
     if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) { se::vm::AddInt(0, SCRIPTINSTANCE_SERVER); return; }
-    const char* txt = se::vm::GetString(0u, SCRIPTINSTANCE_SERVER);
+    const char* txt = ReadStringArgSafe(0u, SCRIPTINSTANCE_SERVER);
     const unsigned int cb = TryReadCallbackArg(1u, SCRIPTINSTANCE_SERVER);
     if (!txt) { se::vm::AddInt(0, SCRIPTINSTANCE_SERVER); return; }
 
@@ -724,7 +797,7 @@ void __cdecl GScr_SE_AsyncJsonParse() {
 
 void __cdecl GScr_SE_AsyncJsonStringify() {
     if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) { se::vm::AddInt(0, SCRIPTINSTANCE_SERVER); return; }
-    const char* txt = se::vm::GetString(0u, SCRIPTINSTANCE_SERVER);
+    const char* txt = ReadStringArgSafe(0u, SCRIPTINSTANCE_SERVER);
     const unsigned int cb = TryReadCallbackArg(1u, SCRIPTINSTANCE_SERVER);
     const bool pretty = ReadIntArg(2u, SCRIPTINSTANCE_SERVER, 0) != 0;
     if (!txt) { se::vm::AddInt(0, SCRIPTINSTANCE_SERVER); return; }
@@ -745,7 +818,7 @@ void __cdecl GScr_SE_AsyncJsonStringify() {
 void __cdecl GScr_SE_AsyncHashFile() {
     SE_EnsureSandboxRootConfigured();
     if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) { se::vm::AddInt(0, SCRIPTINSTANCE_SERVER); return; }
-    const char* rel = se::vm::GetString(0u, SCRIPTINSTANCE_SERVER);
+    const char* rel = ReadStringArgSafe(0u, SCRIPTINSTANCE_SERVER);
     const unsigned int cb = TryReadCallbackArg(1u, SCRIPTINSTANCE_SERVER);
     if (!rel || !rel[0]) { se::vm::AddInt(0, SCRIPTINSTANCE_SERVER); return; }
 

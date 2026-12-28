@@ -403,9 +403,16 @@ std::vector<CameraState> SnapshotAllCameras() {
 }
 
 void AnglesToViewAxis(const float anglesDeg[3], float outAxis[3][3]) noexcept {
-    const double pitch = static_cast<double>(anglesDeg[0]) * (kPi / 180.0);
-    const double yaw = static_cast<double>(anglesDeg[1]) * (kPi / 180.0);
-    const double roll = static_cast<double>(anglesDeg[2]) * (kPi / 180.0);
+    const double pitchDeg = (anglesDeg != nullptr && std::isfinite(anglesDeg[0]))
+        ? static_cast<double>(anglesDeg[0]) : 0.0;
+    const double yawDeg = (anglesDeg != nullptr && std::isfinite(anglesDeg[1]))
+        ? static_cast<double>(anglesDeg[1]) : 0.0;
+    const double rollDeg = (anglesDeg != nullptr && std::isfinite(anglesDeg[2]))
+        ? static_cast<double>(anglesDeg[2]) : 0.0;
+
+    const double pitch = pitchDeg * (kPi / 180.0);
+    const double yaw = yawDeg * (kPi / 180.0);
+    const double roll = rollDeg * (kPi / 180.0);
 
     const double sp = std::sin(pitch);
     const double cp = std::cos(pitch);

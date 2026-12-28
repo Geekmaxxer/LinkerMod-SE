@@ -20,6 +20,8 @@ inline constexpr std::uint32_t kMaxChunksPerMessage = 1024u;
 
 inline constexpr std::size_t kDefaultMaxActiveMessagesPerSender = 8u;
 inline constexpr std::size_t kDefaultMaxBufferedBytesPerSender = 131072u;
+inline constexpr std::size_t kChunkMetadataOverheadBytes = 32u;
+inline constexpr std::size_t kMaxTrackedSenders = 64u;
 inline constexpr std::uint32_t kDefaultMaxChunksPerWindowPerSender = 1024u;
 inline constexpr std::uint64_t kDefaultRateWindowMs = 1000u;
 inline constexpr std::uint64_t kDefaultTimeoutMs = 10000u;
@@ -101,6 +103,7 @@ private:
         std::vector<std::string> chunks;
         std::vector<std::uint8_t> received;
         std::size_t totalBytes = 0u;
+        std::size_t overheadBytes = 0u;
         std::uint64_t createdMs = 0u;
         std::uint64_t lastUpdateMs = 0u;
     };
@@ -108,6 +111,7 @@ private:
     struct SenderState {
         std::unordered_map<std::uint32_t, PendingMessage> activeMessages;
         std::size_t bufferedBytes = 0u;
+        std::size_t overheadBytes = 0u;
         std::uint64_t rateWindowStartMs = 0u;
         std::uint32_t rateWindowChunks = 0u;
     };

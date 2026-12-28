@@ -1,6 +1,7 @@
 #include "se_sha256.hpp"
 
 #include <array>
+#include <cassert>
 #include <cstring>
 #include <fstream>
 
@@ -33,38 +34,48 @@ public:
 
     void Update(const std::uint8_t* data, std::size_t len) {
         if (!data || len == 0) return;
+        assert(buf_len_ < 64u);
+        if (buf_len_ >= 64u) {
+            buf_len_ = 0u;
+        }
         total_bits_ += static_cast<std::uint64_t>(len) * 8u;
         std::size_t i = 0;
         if (buf_len_ > 0) {
-            while (i < len && buf_len_ < 64) {
+            while (i < len && buf_len_ < 64u) {
                 buf_[buf_len_++] = data[i++];
             }
-            if (buf_len_ == 64) {
+            if (buf_len_ == 64u) {
                 Compress(buf_.data());
-                buf_len_ = 0;
+                buf_len_ = 0u;
             }
         }
-        while (i + 64 <= len) {
+        while (i + 64u <= len) {
             Compress(data + i);
-            i += 64;
+            i += 64u;
         }
-        while (i < len) {
+        while (i < len && buf_len_ < 64u) {
             buf_[buf_len_++] = data[i++];
         }
     }
 
     std::string FinalHex() {
-        buf_[buf_len_++] = 0x80u;
-        if (buf_len_ > 56) {
-            while (buf_len_ < 64) buf_[buf_len_++] = 0u;
-            Compress(buf_.data());
-            buf_len_ = 0;
+        assert(buf_len_ < 64u);
+        if (buf_len_ >= 64u) {
+            buf_len_ = 0u;
         }
-        while (buf_len_ < 56) buf_[buf_len_++] = 0u;
-        for (int shift = 56; shift >= 0; shift -= 8) {
-            buf_[buf_len_++] = static_cast<std::uint8_t>((total_bits_ >> shift) & 0xffu);
+        buf_[buf_len_++] = 0x80u;
+        if (buf_len_ > 56u) {
+            while (buf_len_ < 64u) buf_[buf_len_++] = 0u;
+            Compress(buf_.data());
+            buf_len_ = 0u;
+        }
+        while (buf_len_ < 56u) buf_[buf_len_++] = 0u;
+        for (std::size_t j = 0u; j < 8u; ++j) {
+            const int shift = static_cast<int>((7u - j) * 8u);
+            buf_[56u + j] = static_cast<std::uint8_t>((total_bits_ >> shift) & 0xffu);
         }
         Compress(buf_.data());
+        buf_len_ = 0u;
 
         static constexpr char kHex[] = "0123456789abcdef";
         std::string out;
@@ -149,7 +160,7 @@ std::string Sha256File(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     if (!file.is_open()) return {};
     Sha256Context ctx;
-    std::array<char, 65536> buffer{};
+    std::array<char, 8192> buffer{};
     while (file.good()) {
         file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const std::streamsize got = file.gcount();

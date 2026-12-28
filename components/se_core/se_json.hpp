@@ -34,6 +34,13 @@ struct JsonValue {
     std::vector<JsonValue> arrayVal;
     std::vector<std::pair<std::string, JsonValue>> objectVal;
 
+    JsonValue() = default;
+    JsonValue(const JsonValue&) = default;
+    JsonValue& operator=(const JsonValue&) = default;
+    JsonValue(JsonValue&&) noexcept = default;
+    JsonValue& operator=(JsonValue&&) noexcept = default;
+    ~JsonValue();
+
     static JsonValue MakeNull() { return JsonValue{}; }
     static JsonValue MakeBool(bool v) { JsonValue j; j.type = Type::Bool; j.boolVal = v; return j; }
     static JsonValue MakeInt(std::int64_t v) { JsonValue j; j.type = Type::Int; j.intVal = v; return j; }

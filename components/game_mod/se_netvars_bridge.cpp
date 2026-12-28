@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -88,6 +89,13 @@ void EnsureLocalHandshakeInitialized() {
 // VM Conversion Helpers
 // =========================================================================
 
+const char* ReadStringArgSafe(scriptInstance_t inst, unsigned int idx) {
+    if (se::vm::GetNumParam(inst) <= idx) return nullptr;
+    const int t = se::vm::GetType(idx, inst);
+    if (t != se::vm::kVarString && t != se::vm::kVarIString) return nullptr;
+    return se::vm::GetString(idx, inst);
+}
+
 // Parses entOrGlobal: undefined, level (struct), or -1 -> global (-1); entity or int [0..1023] -> entNum.
 bool ParseScopeArg(scriptInstance_t inst, unsigned int idx, int& outEntNum) {
     if (se::vm::GetNumParam(inst) <= idx) {
@@ -132,9 +140,12 @@ bool ReadNetVarValueArg(scriptInstance_t inst, unsigned int idx, se::netvars::Ne
     case se::vm::kVarInteger:
         outVal = se::netvars::NetVarValue::MakeInt(static_cast<std::int64_t>(se::vm::GetInt(idx, inst)));
         return true;
-    case se::vm::kVarFloat:
-        outVal = se::netvars::NetVarValue::MakeFloat(static_cast<double>(se::vm::GetFloat(idx, inst)));
+    case se::vm::kVarFloat: {
+        const float f = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(f)) return false;
+        outVal = se::netvars::NetVarValue::MakeFloat(static_cast<double>(f));
         return se::netvars::IsValidValue(outVal);
+    }
     case se::vm::kVarString:
     case se::vm::kVarIString: {
         const char* s = se::vm::GetString(idx, inst);
@@ -144,6 +155,7 @@ bool ReadNetVarValueArg(scriptInstance_t inst, unsigned int idx, se::netvars::Ne
     case se::vm::kVarVector: {
         float v[3]{0.0f, 0.0f, 0.0f};
         se::vm::GetVector(idx, v, inst);
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) return false;
         outVal = se::netvars::NetVarValue::MakeVec3(v[0], v[1], v[2]);
         return se::netvars::IsValidValue(outVal);
     }
@@ -339,7 +351,7 @@ void __cdecl Builtin_SE_SetNetVar() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* key = se::vm::GetString(1, Inst);
+    const char* key = ReadStringArgSafe(Inst, 1);
     if (!key || !*key) {
         se::vm::AddBool(false, Inst);
         return;
@@ -370,7 +382,7 @@ void __cdecl Builtin_SE_GetNetVar() {
     const char* key = nullptr;
     const bool validScope = ParseScopeArg(Inst, 0, entNum);
     if (validScope) {
-        key = se::vm::GetString(1, Inst);
+        key = ReadStringArgSafe(Inst, 1);
     }
 
     const auto& store = (Inst == SCRIPTINSTANCE_CLIENT)
@@ -404,7 +416,7 @@ void __cdecl Builtin_SE_HasNetVar() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* key = se::vm::GetString(1, Inst);
+    const char* key = ReadStringArgSafe(Inst, 1);
     if (!key || !*key) {
         se::vm::AddBool(false, Inst);
         return;
@@ -431,7 +443,7 @@ void __cdecl Builtin_SE_DeleteNetVar() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* key = se::vm::GetString(1, Inst);
+    const char* key = ReadStringArgSafe(Inst, 1);
     if (!key || !*key) {
         se::vm::AddBool(false, Inst);
         return;

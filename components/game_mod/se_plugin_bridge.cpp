@@ -4,10 +4,12 @@
 #include "se_events.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
+#include "se_ui_bridge.hpp"
 
 #include "../../sdk/include/lmse/lmse_api.h"
 #include "../se_core/se_audio_engine.hpp"
 #include "../se_core/se_core.hpp"
+#include "../se_core/se_debugger.hpp"
 #include "../se_core/se_executable.hpp"
 #include "../se_core/se_log.hpp"
 #include "../se_core/se_manifest.hpp"
@@ -52,140 +54,187 @@ namespace {
 // Pure-C SEH Trampolines (ZERO C++ objects with destructors inside __try)
 // =========================================================================
 
-bool SehCallQuery(LmsePluginQueryFn fn, LmsePluginInfo* info, int* outRet, DWORD* outExc) {
+struct SehExceptionInfo {
+    DWORD code = 0;
+    const void* address = nullptr;
+    std::uintptr_t faultAddr = 0;
+    ULONG_PTR accessOp = 0;
+    bool hasFaultAddr = false;
+};
+
+int CaptureSehFilter(EXCEPTION_POINTERS* ep, SehExceptionInfo* out) {
+    if (out) {
+        *out = SehExceptionInfo{};
+        if (ep && ep->ExceptionRecord) {
+            out->code = ep->ExceptionRecord->ExceptionCode;
+            out->address = ep->ExceptionRecord->ExceptionAddress;
+            if ((out->code == EXCEPTION_ACCESS_VIOLATION || out->code == EXCEPTION_IN_PAGE_ERROR) &&
+                ep->ExceptionRecord->NumberParameters >= 2) {
+                out->hasFaultAddr = true;
+                out->accessOp = ep->ExceptionRecord->ExceptionInformation[0];
+                out->faultAddr = static_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+            }
+        }
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+bool SehCallQuery(LmsePluginQueryFn fn, LmsePluginInfo* info, int* outRet, SehExceptionInfo* outExc) {
     *outRet = 0;
-    *outExc = 0;
+    if (outExc) *outExc = SehExceptionInfo{};
     __try {
         *outRet = fn(info);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        *outExc = GetExceptionCode();
+    } __except (CaptureSehFilter(GetExceptionInformation(), outExc)) {
         return false;
     }
 }
 
-bool SehCallLoad(LmsePluginLoadFn fn, const LmseHostApi* api, int* outRet, DWORD* outExc) {
+bool SehCallLoad(LmsePluginLoadFn fn, const LmseHostApi* api, int* outRet, SehExceptionInfo* outExc) {
     *outRet = 0;
-    *outExc = 0;
+    if (outExc) *outExc = SehExceptionInfo{};
     __try {
         *outRet = fn(api);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        *outExc = GetExceptionCode();
+    } __except (CaptureSehFilter(GetExceptionInformation(), outExc)) {
         return false;
     }
 }
 
-bool SehCallUnload(LmsePluginUnloadFn fn, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallUnload(LmsePluginUnloadFn fn, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try {
         fn();
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        *outExc = GetExceptionCode();
+    } __except (CaptureSehFilter(GetExceptionInformation(), outExc)) {
         return false;
     }
 }
 
-bool SehCallScriptFunc(LmseScriptFunc fn, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallScriptFunc(LmseScriptFunc fn, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try {
         fn();
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        *outExc = GetExceptionCode();
+    } __except (CaptureSehFilter(GetExceptionInformation(), outExc)) {
         return false;
     }
 }
 
-bool SehCallScriptMethod(LmseScriptMethod fn, LmseEntRef ref, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallScriptMethod(LmseScriptMethod fn, LmseEntRef ref, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try {
         fn(ref);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        *outExc = GetExceptionCode();
+    } __except (CaptureSehFilter(GetExceptionInformation(), outExc)) {
         return false;
     }
 }
 
-bool SehCallMapLoad(LmseMapLoadCb fn, const char* mapName, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallMapLoad(LmseMapLoadCb fn, const char* mapName, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(mapName, ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-bool SehCallMapShutdown(LmseMapShutdownCb fn, int inst, int sys, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallMapShutdown(LmseMapShutdownCb fn, int inst, int sys, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(inst, sys, ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-bool SehCallPreMapRestart(LmsePreMapRestartCb fn, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallPreMapRestart(LmsePreMapRestartCb fn, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-bool SehCallFrameTick(LmseFrameTickCb fn, float dt, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallFrameTick(LmseFrameTickCb fn, float dt, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(dt, ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-bool SehCallPmove(LmsePmoveCb fn, void* pm, void* ps, int cid, int isCli, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallPmove(LmsePmoveCb fn, void* pm, void* ps, int cid, int isCli, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(pm, ps, cid, isCli, ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-bool SehCallCalcView(LmseCalcViewCb fn, int lcn, float org[3], float ang[3], float* fov, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallCalcView(LmseCalcViewCb fn, int lcn, float org[3], float ang[3], float* fov, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(lcn, org, ang, fov, ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-bool SehCallCalcViewmodel(LmseCalcViewmodelCb fn, int lcn, float gun[7], void* ps, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallCalcViewmodel(LmseCalcViewmodelCb fn, int lcn, float gun[7], void* ps, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(lcn, gun, ps, ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-bool SehCallBulletFire(LmseBulletFireCb fn, int att, uint32_t weap, float* dmg, float* spr, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallBulletFire(LmseBulletFireCb fn, int att, uint32_t weap, float* dmg, float* spr, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(att, weap, dmg, spr, ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-bool SehCallNetMessage(LmseNetMessageCb fn, int fromSrv, int cid, const char* ch, const char* pay, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallNetMessage(LmseNetMessageCb fn, int fromSrv, int cid, const char* ch, const char* pay, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(fromSrv, cid, ch, pay, ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-bool SehCallRenderDraw(LmseRenderDrawCb fn, const LmseRenderDrawInfo* info, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallRenderDraw(LmseRenderDrawCb fn, const LmseRenderDrawInfo* info, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(info, ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-bool SehCallDeviceEvent(LmseDeviceEventCb fn, void* dev, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallDeviceEvent(LmseDeviceEventCb fn, void* dev, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(dev, ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-bool SehCallCommand(LmseCommandCb fn, const char* args, void* ud, DWORD* outExc) {
-    *outExc = 0;
+bool SehCallCommand(LmseCommandCb fn, const char* args, void* ud, SehExceptionInfo* outExc) {
+    if (outExc) *outExc = SehExceptionInfo{};
     __try { fn(args, ud); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { *outExc = GetExceptionCode(); return false; }
+    __except (CaptureSehFilter(GetExceptionInformation(), outExc)) { return false; }
 }
 
-void HandlePluginFault(std::uint32_t pluginId, const char* phase, DWORD excCode) {
-    const std::string pname = se::plugins::GetPluginNameById(pluginId);
-    se::plugins::MarkPluginFaulted(pluginId);
-    se::log::Error("plugins", "SEH exception 0x%08X caught in plugin '%s' during %s; plugin disabled",
-                   static_cast<unsigned int>(excCode), pname.c_str(), phase ? phase : "callback");
+void HandlePluginFault(std::uint32_t pluginId, const char* context,
+                       const SehExceptionInfo& exc, const void* fallbackCbAddr = nullptr) {
+    std::uint32_t resolvedId = pluginId;
+    if (resolvedId == 0u && exc.address) {
+        resolvedId = SE_ResolvePluginIdFromAddress(exc.address);
+    }
+    if (resolvedId == 0u && fallbackCbAddr) {
+        resolvedId = SE_ResolvePluginIdFromAddress(fallbackCbAddr);
+    }
+
+    const std::string pname = se::plugins::GetPluginNameById(resolvedId);
+    if (resolvedId != 0u) {
+        se::plugins::MarkPluginFaulted(resolvedId);
+        SE_UiRemovePluginCallbacks(resolvedId);
+        se::debugger::GlobalDebugger().RemoveTapsForPlugin(resolvedId);
+    }
+
+    const char* safeCtx = (context && context[0]) ? context : "callback";
+    if (exc.hasFaultAddr) {
+        se::log::Error("plugins",
+            "SEH fault plugin='%s' id=%u context=%s exc=0x%08lX addr=0x%p av_op=%lu av_addr=0x%p; plugin disabled",
+            pname.c_str(), static_cast<unsigned int>(resolvedId), safeCtx,
+            static_cast<unsigned long>(exc.code), exc.address,
+            static_cast<unsigned long>(exc.accessOp),
+            reinterpret_cast<const void*>(exc.faultAddr));
+    } else {
+        se::log::Error("plugins",
+            "SEH fault plugin='%s' id=%u context=%s exc=0x%08lX addr=0x%p; plugin disabled",
+            pname.c_str(), static_cast<unsigned int>(resolvedId), safeCtx,
+            static_cast<unsigned long>(exc.code), exc.address);
+    }
+    se::log::Flush();
 }
 
 // =========================================================================
@@ -214,22 +263,48 @@ std::size_t g_methodSlotCount = 0u;
 
 template <std::size_t Idx>
 void __cdecl PluginFuncThunk() {
-    const auto& slot = g_funcSlots[Idx];
-    if (!slot.fn || se::plugins::IsPluginFaulted(slot.pluginId)) return;
-    DWORD exc = 0;
-    if (!SehCallScriptFunc(slot.fn, &exc)) {
-        HandlePluginFault(slot.pluginId, slot.name.c_str(), exc);
+    std::uint32_t pid = 0u;
+    LmseScriptFunc fn = nullptr;
+    std::string slotName;
+    {
+        std::lock_guard<std::mutex> lock(g_slotMutex);
+        const auto& slot = g_funcSlots[Idx];
+        pid = slot.pluginId;
+        fn = slot.fn;
+        slotName = slot.name;
+    }
+    if (!fn || (pid != 0u && se::plugins::IsPluginFaulted(pid))) return;
+    SehExceptionInfo exc{};
+    if (!SehCallScriptFunc(fn, &exc)) {
+        {
+            std::lock_guard<std::mutex> lock(g_slotMutex);
+            g_funcSlots[Idx].fn = nullptr;
+        }
+        HandlePluginFault(pid, slotName.c_str(), exc, reinterpret_cast<const void*>(fn));
     }
 }
 
 template <std::size_t Idx>
 void __cdecl PluginMethodThunk(scr_entref_t entref) {
-    const auto& slot = g_methodSlots[Idx];
-    if (!slot.fn || se::plugins::IsPluginFaulted(slot.pluginId)) return;
+    std::uint32_t pid = 0u;
+    LmseScriptMethod fn = nullptr;
+    std::string slotName;
+    {
+        std::lock_guard<std::mutex> lock(g_slotMutex);
+        const auto& slot = g_methodSlots[Idx];
+        pid = slot.pluginId;
+        fn = slot.fn;
+        slotName = slot.name;
+    }
+    if (!fn || (pid != 0u && se::plugins::IsPluginFaulted(pid))) return;
     LmseEntRef ref{entref.entnum, entref.classnum};
-    DWORD exc = 0;
-    if (!SehCallScriptMethod(slot.fn, ref, &exc)) {
-        HandlePluginFault(slot.pluginId, slot.name.c_str(), exc);
+    SehExceptionInfo exc{};
+    if (!SehCallScriptMethod(fn, ref, &exc)) {
+        {
+            std::lock_guard<std::mutex> lock(g_slotMutex);
+            g_methodSlots[Idx].fn = nullptr;
+        }
+        HandlePluginFault(pid, slotName.c_str(), exc, reinterpret_cast<const void*>(fn));
     }
 }
 
@@ -268,8 +343,19 @@ bool g_cmdsFlushed = false;
 
 template <std::size_t Idx>
 void __cdecl PluginCmdThunk() {
-    const auto& slot = g_pluginCmds[Idx];
-    if (!slot.cb || se::plugins::IsPluginFaulted(slot.pluginId)) return;
+    std::uint32_t pid = 0u;
+    LmseCommandCb cb = nullptr;
+    void* ud = nullptr;
+    std::string cmdName;
+    {
+        std::lock_guard<std::mutex> lock(g_cmdMutex);
+        const auto& slot = g_pluginCmds[Idx];
+        pid = slot.pluginId;
+        cb = slot.cb;
+        ud = slot.userData;
+        cmdName = slot.name;
+    }
+    if (!cb || (pid != 0u && se::plugins::IsPluginFaulted(pid))) return;
     const int argc = Cmd_Argc();
     std::string joined;
     for (int i = 1; i < argc; ++i) {
@@ -277,9 +363,13 @@ void __cdecl PluginCmdThunk() {
         const char* a = Cmd_Argv(i);
         if (a) joined.append(a);
     }
-    DWORD exc = 0;
-    if (!SehCallCommand(slot.cb, joined.c_str(), slot.userData, &exc)) {
-        HandlePluginFault(slot.pluginId, slot.name.c_str(), exc);
+    SehExceptionInfo exc{};
+    if (!SehCallCommand(cb, joined.c_str(), ud, &exc)) {
+        {
+            std::lock_guard<std::mutex> lock(g_cmdMutex);
+            g_pluginCmds[Idx].cb = nullptr;
+        }
+        HandlePluginFault(pid, cmdName.c_str(), exc, reinterpret_cast<const void*>(cb));
     }
 }
 
@@ -320,7 +410,7 @@ int LMSE_CALL Api_RegisterServerFunc(const char* name, LmseScriptFunc fn) {
     std::lock_guard<std::mutex> lock(g_slotMutex);
     if (g_funcSlotCount >= kMaxPluginScriptSlots) return 0;
     const std::size_t idx = g_funcSlotCount;
-    g_funcSlots[idx] = {se::plugins::GetCurrentLoadingPluginId(), fn, name};
+    g_funcSlots[idx] = {SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(fn)), fn, name};
     if (!se::script_reg::Register(se::script_reg::Domain::ServerFunc, name, kFuncThunks[idx])) {
         g_funcSlots[idx] = {};
         return 0;
@@ -334,7 +424,7 @@ int LMSE_CALL Api_RegisterClientFunc(const char* name, LmseScriptFunc fn) {
     std::lock_guard<std::mutex> lock(g_slotMutex);
     if (g_funcSlotCount >= kMaxPluginScriptSlots) return 0;
     const std::size_t idx = g_funcSlotCount;
-    g_funcSlots[idx] = {se::plugins::GetCurrentLoadingPluginId(), fn, name};
+    g_funcSlots[idx] = {SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(fn)), fn, name};
     if (!se::script_reg::Register(se::script_reg::Domain::ClientFunc, name, kFuncThunks[idx])) {
         g_funcSlots[idx] = {};
         return 0;
@@ -348,7 +438,7 @@ int LMSE_CALL Api_RegisterServerMethod(const char* name, LmseScriptMethod fn) {
     std::lock_guard<std::mutex> lock(g_slotMutex);
     if (g_methodSlotCount >= kMaxPluginScriptSlots) return 0;
     const std::size_t idx = g_methodSlotCount;
-    g_methodSlots[idx] = {se::plugins::GetCurrentLoadingPluginId(), fn, name};
+    g_methodSlots[idx] = {SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(fn)), fn, name};
     if (!se::script_reg::Register(se::script_reg::Domain::ServerMethod, name, kMethodThunks[idx])) {
         g_methodSlots[idx] = {};
         return 0;
@@ -362,7 +452,7 @@ int LMSE_CALL Api_RegisterClientMethod(const char* name, LmseScriptMethod fn) {
     std::lock_guard<std::mutex> lock(g_slotMutex);
     if (g_methodSlotCount >= kMaxPluginScriptSlots) return 0;
     const std::size_t idx = g_methodSlotCount;
-    g_methodSlots[idx] = {se::plugins::GetCurrentLoadingPluginId(), fn, name};
+    g_methodSlots[idx] = {SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(fn)), fn, name};
     if (!se::script_reg::Register(se::script_reg::Domain::ClientMethod, name, kMethodThunks[idx])) {
         g_methodSlots[idx] = {};
         return 0;
@@ -421,16 +511,46 @@ const LmseScriptApi g_scriptApi = {
 // =========================================================================
 
 int LMSE_CALL Api_EventUnregister(uint32_t handle) { return se::plugins::RemoveCallback(handle) ? 1 : 0; }
-uint32_t LMSE_CALL Api_OnMapLoad(LmseMapLoadCb cb, void* ud) { return se::plugins::AddCallback(se::plugins::CallbackKind::MapLoad, reinterpret_cast<void*>(cb), ud); }
-uint32_t LMSE_CALL Api_OnMapShutdown(LmseMapShutdownCb cb, void* ud) { return se::plugins::AddCallback(se::plugins::CallbackKind::MapShutdown, reinterpret_cast<void*>(cb), ud); }
-uint32_t LMSE_CALL Api_OnPreMapRestart(LmsePreMapRestartCb cb, void* ud) { return se::plugins::AddCallback(se::plugins::CallbackKind::PreMapRestart, reinterpret_cast<void*>(cb), ud); }
-uint32_t LMSE_CALL Api_OnFrameTick(LmseFrameTickCb cb, void* ud) { return se::plugins::AddCallback(se::plugins::CallbackKind::FrameTick, reinterpret_cast<void*>(cb), ud); }
-uint32_t LMSE_CALL Api_OnPmovePre(LmsePmoveCb cb, void* ud) { return se::plugins::AddCallback(se::plugins::CallbackKind::PmovePre, reinterpret_cast<void*>(cb), ud); }
-uint32_t LMSE_CALL Api_OnPmovePost(LmsePmoveCb cb, void* ud) { return se::plugins::AddCallback(se::plugins::CallbackKind::PmovePost, reinterpret_cast<void*>(cb), ud); }
-uint32_t LMSE_CALL Api_OnCalcView(LmseCalcViewCb cb, void* ud) { return se::plugins::AddCallback(se::plugins::CallbackKind::CalcView, reinterpret_cast<void*>(cb), ud); }
-uint32_t LMSE_CALL Api_OnCalcViewmodel(LmseCalcViewmodelCb cb, void* ud) { return se::plugins::AddCallback(se::plugins::CallbackKind::CalcViewmodel, reinterpret_cast<void*>(cb), ud); }
-uint32_t LMSE_CALL Api_OnBulletFire(LmseBulletFireCb cb, void* ud) { return se::plugins::AddCallback(se::plugins::CallbackKind::BulletFire, reinterpret_cast<void*>(cb), ud); }
-uint32_t LMSE_CALL Api_OnNetMessage(LmseNetMessageCb cb, void* ud) { return se::plugins::AddCallback(se::plugins::CallbackKind::NetMessage, reinterpret_cast<void*>(cb), ud); }
+uint32_t LMSE_CALL Api_OnMapLoad(LmseMapLoadCb cb, void* ud) {
+    return se::plugins::AddCallback(se::plugins::CallbackKind::MapLoad, reinterpret_cast<void*>(cb), ud, nullptr,
+                                    SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb)));
+}
+uint32_t LMSE_CALL Api_OnMapShutdown(LmseMapShutdownCb cb, void* ud) {
+    return se::plugins::AddCallback(se::plugins::CallbackKind::MapShutdown, reinterpret_cast<void*>(cb), ud, nullptr,
+                                    SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb)));
+}
+uint32_t LMSE_CALL Api_OnPreMapRestart(LmsePreMapRestartCb cb, void* ud) {
+    return se::plugins::AddCallback(se::plugins::CallbackKind::PreMapRestart, reinterpret_cast<void*>(cb), ud, nullptr,
+                                    SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb)));
+}
+uint32_t LMSE_CALL Api_OnFrameTick(LmseFrameTickCb cb, void* ud) {
+    return se::plugins::AddCallback(se::plugins::CallbackKind::FrameTick, reinterpret_cast<void*>(cb), ud, nullptr,
+                                    SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb)));
+}
+uint32_t LMSE_CALL Api_OnPmovePre(LmsePmoveCb cb, void* ud) {
+    return se::plugins::AddCallback(se::plugins::CallbackKind::PmovePre, reinterpret_cast<void*>(cb), ud, nullptr,
+                                    SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb)));
+}
+uint32_t LMSE_CALL Api_OnPmovePost(LmsePmoveCb cb, void* ud) {
+    return se::plugins::AddCallback(se::plugins::CallbackKind::PmovePost, reinterpret_cast<void*>(cb), ud, nullptr,
+                                    SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb)));
+}
+uint32_t LMSE_CALL Api_OnCalcView(LmseCalcViewCb cb, void* ud) {
+    return se::plugins::AddCallback(se::plugins::CallbackKind::CalcView, reinterpret_cast<void*>(cb), ud, nullptr,
+                                    SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb)));
+}
+uint32_t LMSE_CALL Api_OnCalcViewmodel(LmseCalcViewmodelCb cb, void* ud) {
+    return se::plugins::AddCallback(se::plugins::CallbackKind::CalcViewmodel, reinterpret_cast<void*>(cb), ud, nullptr,
+                                    SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb)));
+}
+uint32_t LMSE_CALL Api_OnBulletFire(LmseBulletFireCb cb, void* ud) {
+    return se::plugins::AddCallback(se::plugins::CallbackKind::BulletFire, reinterpret_cast<void*>(cb), ud, nullptr,
+                                    SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb)));
+}
+uint32_t LMSE_CALL Api_OnNetMessage(LmseNetMessageCb cb, void* ud) {
+    return se::plugins::AddCallback(se::plugins::CallbackKind::NetMessage, reinterpret_cast<void*>(cb), ud, nullptr,
+                                    SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb)));
+}
 int LMSE_CALL Api_SendToClient(int cid, const char* ch, const char* pay) { return SE_SendNetMessageToClient(cid, ch, pay) ? 1 : 0; }
 int LMSE_CALL Api_SendToServer(const char* ch, const char* pay) { return SE_SendNetMessageToServer(ch, pay) ? 1 : 0; }
 
@@ -456,11 +576,14 @@ const LmseEventApi g_eventApi = {
 // =========================================================================
 
 uint32_t LMSE_CALL Api_RegisterDrawCb(LmseRenderDrawCb cb, void* ud) {
-    return se::plugins::AddCallback(se::plugins::CallbackKind::D3D9Draw, reinterpret_cast<void*>(cb), ud);
+    return se::plugins::AddCallback(se::plugins::CallbackKind::D3D9Draw, reinterpret_cast<void*>(cb), ud, nullptr,
+                                    SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb)));
 }
 uint32_t LMSE_CALL Api_RegisterDeviceResetCb(LmseDeviceEventCb onLost, LmseDeviceEventCb onReset, void* ud) {
+    const void* probeAddr = onLost ? reinterpret_cast<const void*>(onLost) : reinterpret_cast<const void*>(onReset);
     return se::plugins::AddCallback(se::plugins::CallbackKind::D3D9DeviceReset,
-                                    reinterpret_cast<void*>(onLost), ud, reinterpret_cast<void*>(onReset));
+                                    reinterpret_cast<void*>(onLost), ud, reinterpret_cast<void*>(onReset),
+                                    SE_ResolvePluginIdFromAddress(probeAddr));
 }
 int LMSE_CALL Api_RenderUnregister(uint32_t handle) { return se::plugins::RemoveCallback(handle) ? 1 : 0; }
 
@@ -658,10 +781,10 @@ static int TryReadClientBoneOriginSeh(int entNum, std::uint16_t tagAtom, float o
         if (!std::isfinite(t[0]) || !std::isfinite(t[1]) || !std::isfinite(t[2])) return 0;
 
         // Verify world-space transform is coherent with entity pose origin (reject uninitialized zero skels)
-        const float dx = t[0] - entOrg[0];
-        const float dy = t[1] - entOrg[1];
-        const float dz = t[2] - entOrg[2];
-        const float distSq = dx * dx + dy * dy + dz * dz;
+        const float deltaX = t[0] - entOrg[0];
+        const float deltaY = t[1] - entOrg[1];
+        const float deltaZ = t[2] - entOrg[2];
+        const float distSq = deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ;
         if (distSq <= 180.0f * 180.0f && (t[0] != 0.0f || t[1] != 0.0f || t[2] != 0.0f)) {
             outOrigin[0] = t[0];
             outOrigin[1] = t[1];
@@ -933,22 +1056,22 @@ int LMSE_CALL Api_DvarSetString(const char* name, const char* val) {
 }
 int LMSE_CALL Api_DvarRegBool(const char* name, int def, int archive) {
     if (!name || !name[0]) return 0;
-    const unsigned int flags = DVAR_EXTERNAL | (archive ? DVAR_ARCHIVE : 0u);
+    const unsigned short flags = static_cast<unsigned short>(DVAR_EXTERNAL | (archive ? DVAR_ARCHIVE : 0u));
     return Dvar_RegisterBool(name, def != 0, flags, "LinkerMod-SE plugin dvar") != nullptr ? 1 : 0;
 }
 int LMSE_CALL Api_DvarRegInt(const char* name, int32_t def, int32_t mn, int32_t mx, int archive) {
     if (!name || !name[0]) return 0;
-    const unsigned int flags = DVAR_EXTERNAL | (archive ? DVAR_ARCHIVE : 0u);
+    const unsigned short flags = static_cast<unsigned short>(DVAR_EXTERNAL | (archive ? DVAR_ARCHIVE : 0u));
     return Dvar_RegisterInt(name, def, mn, mx, flags, "LinkerMod-SE plugin dvar") != nullptr ? 1 : 0;
 }
 int LMSE_CALL Api_DvarRegFloat(const char* name, float def, float mn, float mx, int archive) {
     if (!name || !name[0]) return 0;
-    const unsigned int flags = DVAR_EXTERNAL | (archive ? DVAR_ARCHIVE : 0u);
+    const unsigned short flags = static_cast<unsigned short>(DVAR_EXTERNAL | (archive ? DVAR_ARCHIVE : 0u));
     return Dvar_RegisterFloat(name, def, mn, mx, flags, "LinkerMod-SE plugin dvar") != nullptr ? 1 : 0;
 }
 int LMSE_CALL Api_DvarRegString(const char* name, const char* def, int archive) {
     if (!name || !name[0]) return 0;
-    const unsigned int flags = DVAR_EXTERNAL | (archive ? DVAR_ARCHIVE : 0u);
+    const unsigned short flags = static_cast<unsigned short>(DVAR_EXTERNAL | (archive ? DVAR_ARCHIVE : 0u));
     return Dvar_RegisterString(name, def ? def : "", flags, "LinkerMod-SE plugin dvar") != nullptr ? 1 : 0;
 }
 int LMSE_CALL Api_DvarReset(const char* name) {
@@ -963,7 +1086,7 @@ int LMSE_CALL Api_RegisterCommand(const char* name, LmseCommandCb cb, void* ud) 
     if (g_pluginCmdCount >= kMaxPluginCmds) return 0;
     const std::size_t idx = g_pluginCmdCount++;
     auto& slot = g_pluginCmds[idx];
-    slot.pluginId = se::plugins::GetCurrentLoadingPluginId();
+    slot.pluginId = SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb));
     slot.cb = cb;
     slot.userData = ud;
     slot.name = name;
@@ -1027,10 +1150,10 @@ const LmseMemoryApi g_memoryApi = {
 // Root LmseHostApi Instance
 // =========================================================================
 
-void LMSE_CALL Api_HostLog(int level, const char* subsystem, const char* msg) {
+void LMSE_CALL Api_HostLog(int logLevel, const char* subsystem, const char* msg) {
     const char* sub = (subsystem && subsystem[0]) ? subsystem : "plugin";
     const char* txt = msg ? msg : "";
-    switch (level) {
+    switch (logLevel) {
     case LMSE_LOG_DEBUG: se::log::Debug(sub, "%s", txt); break;
     case LMSE_LOG_WARN:  se::log::Warn(sub, "%s", txt); break;
     case LMSE_LOG_ERROR: se::log::Error(sub, "%s", txt); break;
@@ -1138,10 +1261,20 @@ void SE_LoadPlugins() {
         LmsePluginInfo info{};
         info.structSize = sizeof(LmsePluginInfo);
         int queryRet = 0;
-        DWORD exc = 0;
+        SehExceptionInfo exc{};
         if (!SehCallQuery(queryFn, &info, &queryRet, &exc)) {
-            se::log::Error("plugins", "SEH exception 0x%08X in LMSE_PluginQuery path=%s",
-                           static_cast<unsigned int>(exc), pathStr.c_str());
+            if (exc.hasFaultAddr) {
+                se::log::Error("plugins",
+                    "SEH fault context=LMSE_PluginQuery exc=0x%08lX addr=0x%p av_op=%lu av_addr=0x%p path=%s",
+                    static_cast<unsigned long>(exc.code), exc.address,
+                    static_cast<unsigned long>(exc.accessOp),
+                    reinterpret_cast<const void*>(exc.faultAddr), pathStr.c_str());
+            } else {
+                se::log::Error("plugins",
+                    "SEH fault context=LMSE_PluginQuery exc=0x%08lX addr=0x%p path=%s",
+                    static_cast<unsigned long>(exc.code), exc.address, pathStr.c_str());
+            }
+            se::log::Flush();
             FreeLibrary(mod);
             continue;
         }
@@ -1159,7 +1292,7 @@ void SE_LoadPlugins() {
         }
 
         se::plugins::PluginRecord rec{};
-        rec.name = info.name;
+        rec.name = info.name ? info.name : "";
         rec.author = info.author ? info.author : "";
         rec.version = info.version ? info.version : "0.0.0";
         rec.description = info.description ? info.description : "";
@@ -1181,7 +1314,7 @@ void SE_LoadPlugins() {
 
         se::plugins::SetCurrentLoadingPluginId(pluginId);
         int loadRet = 0;
-        exc = 0;
+        exc = SehExceptionInfo{};
         const LmseHostApi* hostApiForPlugin =
             (info.apiVersion == 1u) ? &g_hostApiV1 :
             (info.apiVersion == 2u) ? &g_hostApiV2 : &g_hostApiV3;
@@ -1189,12 +1322,14 @@ void SE_LoadPlugins() {
         se::plugins::SetCurrentLoadingPluginId(0u);
 
         if (!okSeh) {
-            HandlePluginFault(pluginId, "LMSE_PluginLoad", exc);
+            HandlePluginFault(pluginId, "LMSE_PluginLoad", exc, reinterpret_cast<const void*>(loadFn));
             continue;
         }
         if (loadRet == 0) {
             se::log::Warn("plugins", "LMSE_PluginLoad returned 0 for '%s'; disabling callbacks", rec.name.c_str());
             se::plugins::MarkPluginFaulted(pluginId);
+            SE_UiRemovePluginCallbacks(pluginId);
+            se::debugger::GlobalDebugger().RemoveTapsForPlugin(pluginId);
             continue;
         }
 
@@ -1226,19 +1361,76 @@ void SE_UnloadPlugins(bool processTerminating) {
     se::plugins::ClearAllCallbacks();
     const auto list = se::plugins::ListPlugins();
     for (auto it = list.rbegin(); it != list.rend(); ++it) {
+        if (it->id != 0u) {
+            SE_UiRemovePluginCallbacks(it->id);
+            se::debugger::GlobalDebugger().RemoveTapsForPlugin(it->id);
+        }
         if (!it->faulted && it->unloadFn) {
-            DWORD exc = 0;
+            SehExceptionInfo exc{};
             if (!SehCallUnload(it->unloadFn, &exc)) {
-                se::log::Error("plugins", "SEH exception 0x%08X in LMSE_PluginUnload for '%s'",
-                               static_cast<unsigned int>(exc), it->name.c_str());
+                if (exc.hasFaultAddr) {
+                    se::log::Error("plugins",
+                        "SEH fault plugin='%s' id=%u context=LMSE_PluginUnload exc=0x%08lX addr=0x%p av_op=%lu av_addr=0x%p",
+                        it->name.c_str(), static_cast<unsigned int>(it->id),
+                        static_cast<unsigned long>(exc.code), exc.address,
+                        static_cast<unsigned long>(exc.accessOp),
+                        reinterpret_cast<const void*>(exc.faultAddr));
+                } else {
+                    se::log::Error("plugins",
+                        "SEH fault plugin='%s' id=%u context=LMSE_PluginUnload exc=0x%08lX addr=0x%p",
+                        it->name.c_str(), static_cast<unsigned int>(it->id),
+                        static_cast<unsigned long>(exc.code), exc.address);
+                }
+                se::log::Flush();
             }
         }
         if (!processTerminating && it->moduleHandle) {
             FreeLibrary(static_cast<HMODULE>(it->moduleHandle));
         }
     }
+    {
+        std::lock_guard<std::mutex> lock(g_slotMutex);
+        for (auto& s : g_funcSlots) s = PluginFuncSlot{};
+        for (auto& s : g_methodSlots) s = PluginMethodSlot{};
+        g_funcSlotCount = 0u;
+        g_methodSlotCount = 0u;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_cmdMutex);
+        for (auto& c : g_pluginCmds) {
+            c.pluginId = 0u;
+            c.cb = nullptr;
+            c.userData = nullptr;
+            c.name.clear();
+            c.registered = false;
+        }
+        g_pluginCmdCount = 0u;
+        g_cmdsFlushed = false;
+    }
     se::plugins::ResetHostState();
     g_pluginsLoaded = false;
+}
+
+std::uint32_t SE_ResolvePluginIdFromAddress(const void* addr) {
+    const std::uint32_t loadingId = se::plugins::GetCurrentLoadingPluginId();
+    if (loadingId != 0u) return loadingId;
+    if (!addr) return 0u;
+
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(addr), &mod) && mod != nullptr) {
+        return se::plugins::FindPluginIdByModuleHandle(static_cast<const void*>(mod));
+    }
+    return 0u;
+}
+
+void SE_MarkPluginFaultedWithAddress(std::uint32_t pluginId, const char* context,
+                                     unsigned long excCode, const void* excAddr) {
+    SehExceptionInfo exc{};
+    exc.code = static_cast<DWORD>(excCode);
+    exc.address = excAddr;
+    HandlePluginFault(pluginId, context, exc, excAddr);
 }
 
 void SE_PrintPluginsToConsole() {
@@ -1262,9 +1454,11 @@ void SE_PrintPluginsToConsole() {
 void SE_PluginDispatchMapLoad(const char* mapName) {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::MapLoad)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::MapLoad)) {
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallMapLoad(reinterpret_cast<LmseMapLoadCb>(e.fn), mapName ? mapName : "", e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnMapLoad", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnMapLoad", exc, e.fn);
         }
     }
 }
@@ -1272,9 +1466,11 @@ void SE_PluginDispatchMapLoad(const char* mapName) {
 void SE_PluginDispatchMapShutdown(int scriptInstance, int systemShutdown) {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::MapShutdown)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::MapShutdown)) {
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallMapShutdown(reinterpret_cast<LmseMapShutdownCb>(e.fn), scriptInstance, systemShutdown, e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnMapShutdown", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnMapShutdown", exc, e.fn);
         }
     }
 }
@@ -1282,9 +1478,11 @@ void SE_PluginDispatchMapShutdown(int scriptInstance, int systemShutdown) {
 void SE_PluginDispatchPreMapRestart() {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::PreMapRestart)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::PreMapRestart)) {
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallPreMapRestart(reinterpret_cast<LmsePreMapRestartCb>(e.fn), e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnPreMapRestart", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnPreMapRestart", exc, e.fn);
         }
     }
 }
@@ -1292,9 +1490,11 @@ void SE_PluginDispatchPreMapRestart() {
 void SE_PluginDispatchFrameTick(float dtSec) {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::FrameTick)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::FrameTick)) {
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallFrameTick(reinterpret_cast<LmseFrameTickCb>(e.fn), dtSec, e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnFrameTick", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnFrameTick", exc, e.fn);
         }
     }
 }
@@ -1302,9 +1502,11 @@ void SE_PluginDispatchFrameTick(float dtSec) {
 void SE_PluginDispatchPmovePre(void* pm, void* ps, int clientNum, int isClient) {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::PmovePre)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::PmovePre)) {
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallPmove(reinterpret_cast<LmsePmoveCb>(e.fn), pm, ps, clientNum, isClient, e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnPmovePre", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnPmovePre", exc, e.fn);
         }
     }
 }
@@ -1312,9 +1514,11 @@ void SE_PluginDispatchPmovePre(void* pm, void* ps, int clientNum, int isClient) 
 void SE_PluginDispatchPmovePost(void* pm, void* ps, int clientNum, int isClient) {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::PmovePost)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::PmovePost)) {
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallPmove(reinterpret_cast<LmsePmoveCb>(e.fn), pm, ps, clientNum, isClient, e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnPmovePost", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnPmovePost", exc, e.fn);
         }
     }
 }
@@ -1322,9 +1526,11 @@ void SE_PluginDispatchPmovePost(void* pm, void* ps, int clientNum, int isClient)
 void SE_PluginDispatchCalcView(int localClientNum, float viewOrg[3], float viewAngles[3], float* fovOverride) {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::CalcView)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::CalcView)) {
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallCalcView(reinterpret_cast<LmseCalcViewCb>(e.fn), localClientNum, viewOrg, viewAngles, fovOverride, e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnCalcView", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnCalcView", exc, e.fn);
         }
     }
 }
@@ -1332,9 +1538,11 @@ void SE_PluginDispatchCalcView(int localClientNum, float viewOrg[3], float viewA
 void SE_PluginDispatchCalcViewmodel(int localClientNum, float gunOrientation[7], void* ps) {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::CalcViewmodel)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::CalcViewmodel)) {
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallCalcViewmodel(reinterpret_cast<LmseCalcViewmodelCb>(e.fn), localClientNum, gunOrientation, ps, e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnCalcViewmodel", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnCalcViewmodel", exc, e.fn);
         }
     }
 }
@@ -1342,9 +1550,11 @@ void SE_PluginDispatchCalcViewmodel(int localClientNum, float gunOrientation[7],
 void SE_PluginDispatchBulletFire(int attackerEntNum, std::uint32_t weaponIndex, float* damageScale, float* spreadScale) {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::BulletFire)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::BulletFire)) {
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallBulletFire(reinterpret_cast<LmseBulletFireCb>(e.fn), attackerEntNum, weaponIndex, damageScale, spreadScale, e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnBulletFire", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnBulletFire", exc, e.fn);
         }
     }
 }
@@ -1352,10 +1562,12 @@ void SE_PluginDispatchBulletFire(int attackerEntNum, std::uint32_t weaponIndex, 
 void SE_PluginDispatchNetMessage(int fromServer, int clientNum, const char* channel, const char* payload) {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::NetMessage)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::NetMessage)) {
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallNetMessage(reinterpret_cast<LmseNetMessageCb>(e.fn), fromServer, clientNum,
                                channel ? channel : "", payload ? payload : "", e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnNetMessage", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnNetMessage", exc, e.fn);
         }
     }
 }
@@ -1378,9 +1590,11 @@ void SE_PluginDispatchD3D9Draw(void* d3d9Device, std::uint32_t vpWidth, std::uin
     dvar_s* clPaused = Dvar_FindVar("cl_paused");
     info.isPaused = (clPaused && clPaused->current.integer != 0) ? 1 : 0;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::D3D9Draw)) {
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallRenderDraw(reinterpret_cast<LmseRenderDrawCb>(e.fn), &info, e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnD3D9Draw", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnD3D9Draw", exc, e.fn);
         }
     }
 }
@@ -1389,9 +1603,11 @@ void SE_PluginDispatchD3D9DeviceLost(void* d3d9Device) {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::D3D9DeviceReset)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::D3D9DeviceReset)) {
         if (!e.fn) continue;
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallDeviceEvent(reinterpret_cast<LmseDeviceEventCb>(e.fn), d3d9Device, e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnD3D9Lost", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnD3D9Lost", exc, e.fn);
         }
     }
 }
@@ -1400,9 +1616,11 @@ void SE_PluginDispatchD3D9DeviceReset(void* d3d9Device) {
     if (!se::plugins::HasCallbacks(se::plugins::CallbackKind::D3D9DeviceReset)) return;
     for (const auto& e : se::plugins::SnapshotCallbacks(se::plugins::CallbackKind::D3D9DeviceReset)) {
         if (!e.fn2) continue;
-        DWORD exc = 0;
+        if (se::plugins::IsPluginFaulted(e.pluginId)) continue;
+        SehExceptionInfo exc{};
         if (!SehCallDeviceEvent(reinterpret_cast<LmseDeviceEventCb>(e.fn2), d3d9Device, e.userData, &exc)) {
-            HandlePluginFault(e.pluginId, "OnD3D9Reset", exc);
+            se::plugins::RemoveCallback(e.handle);
+            HandlePluginFault(e.pluginId, "OnD3D9Reset", exc, e.fn2);
         }
     }
 }

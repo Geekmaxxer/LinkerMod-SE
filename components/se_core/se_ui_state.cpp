@@ -27,13 +27,16 @@ std::atomic<std::uint32_t> g_renderPassCount{0u};
 std::atomic<std::uint32_t> g_eventsDispatchedCount{0u};
 
 float Clamp01(float v) {
-    if (v < 0.0f) return 0.0f;
+    if (!std::isfinite(v) || v < 0.0f) return 0.0f;
     if (v > 1.0f) return 1.0f;
     return v;
 }
 
 float ClampRange(float v, float lo, float hi) {
+    if (!std::isfinite(lo)) lo = 0.0f;
+    if (!std::isfinite(hi)) hi = 1.0f;
     if (hi < lo) std::swap(lo, hi);
+    if (!std::isfinite(v)) return lo;
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
@@ -137,10 +140,10 @@ std::uint32_t ParseWindowFlags(std::string_view flagsStr) {
 }
 
 int ComputeRadialSector(float dx, float dy, float innerDeadzone, int itemCount) {
-    if (itemCount <= 0) return -1;
-    const float dz = (innerDeadzone > 0.0f) ? innerDeadzone : 0.0f;
+    if (itemCount <= 0 || !std::isfinite(dx) || !std::isfinite(dy)) return -1;
+    const float dz = (std::isfinite(innerDeadzone) && innerDeadzone > 0.0f) ? innerDeadzone : 0.0f;
     const float distSq = dx * dx + dy * dy;
-    if (distSq <= dz * dz || distSq <= 1e-6f) {
+    if (!std::isfinite(distSq) || distSq <= dz * dz || distSq <= 1e-6f) {
         return -1;
     }
 
@@ -174,7 +177,10 @@ bool CreateUiWindow(std::string_view id, std::string_view title,
                     float x, float y, float w, float h,
                     std::uint32_t flags, bool visible, bool interactive,
                     int ownerInst) {
-    if (id.empty()) return false;
+    if (id.empty() || !std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(w) || !std::isfinite(h)) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
 
     if (Window* existing = FindWindowLocked(id)) {
@@ -244,7 +250,10 @@ bool SetWindowTitle(std::string_view id, std::string_view title) {
 }
 
 bool SetWindowRect(std::string_view id, float x, float y, float w, float h) {
-    if (id.empty()) return false;
+    if (id.empty() || !std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(w) || !std::isfinite(h)) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
     Window* win = FindWindowLocked(id);
     if (!win) return false;
@@ -327,6 +336,7 @@ bool AddText(std::string_view winId, std::string_view elemId, std::string_view t
 
 bool AddButton(std::string_view winId, std::string_view elemId, std::string_view label,
                float width, float height, std::string_view parentTabId) {
+    if (!std::isfinite(width) || !std::isfinite(height)) return false;
     Widget w{};
     w.id.assign(elemId);
     w.kind = WidgetKind::Button;
@@ -340,6 +350,7 @@ bool AddButton(std::string_view winId, std::string_view elemId, std::string_view
 
 bool AddSlider(std::string_view winId, std::string_view elemId, std::string_view label,
                float minVal, float maxVal, float value, std::string_view parentTabId) {
+    if (!std::isfinite(minVal) || !std::isfinite(maxVal) || !std::isfinite(value)) return false;
     if (maxVal < minVal) std::swap(minVal, maxVal);
     Widget w{};
     w.id.assign(elemId);
@@ -391,6 +402,7 @@ bool AddCombo(std::string_view winId, std::string_view elemId, std::string_view 
 bool AddProgressBar(std::string_view winId, std::string_view elemId, float fraction,
                     std::string_view label, const float rgb[3],
                     std::string_view parentTabId) {
+    if (!std::isfinite(fraction)) return false;
     Widget w{};
     w.id.assign(elemId);
     w.kind = WidgetKind::ProgressBar;
@@ -415,7 +427,10 @@ bool AddProgressBar(std::string_view winId, std::string_view elemId, float fract
 bool AddImage(std::string_view winId, std::string_view elemId, std::string_view relPath,
               const std::filesystem::path& absPath, float width, float height,
               std::string_view parentTabId) {
-    if (relPath.empty() || width <= 0.0f || height <= 0.0f) return false;
+    if (relPath.empty() || !std::isfinite(width) || !std::isfinite(height) ||
+        width <= 0.0f || height <= 0.0f) {
+        return false;
+    }
     Widget w{};
     w.id.assign(elemId);
     w.kind = WidgetKind::Image;
@@ -479,7 +494,7 @@ bool AddTab(std::string_view winId, std::string_view tabBarId, std::string_view 
 bool AddRadialWheel(std::string_view winId, std::string_view elemId,
                     const std::vector<std::string>& items, float radius,
                     int selectedIdx, bool open) {
-    if (items.empty()) return false;
+    if (items.empty() || !std::isfinite(radius)) return false;
     Widget w{};
     w.id.assign(elemId);
     w.kind = WidgetKind::RadialWheel;
@@ -506,6 +521,7 @@ bool SetWidgetText(std::string_view winId, std::string_view elemId, std::string_
 }
 
 bool SetWidgetFloatValue(std::string_view winId, std::string_view elemId, float value) {
+    if (!std::isfinite(value)) return false;
     std::lock_guard<std::mutex> lock(g_mutex);
     Window* win = FindWindowLocked(winId);
     if (!win) return false;
@@ -721,7 +737,9 @@ bool SyncWidgetFromRender(std::string_view winId, std::string_view elemId,
         w->bool_val = boolVal;
         break;
     default:
-        w->float_val = floatVal;
+        if (std::isfinite(floatVal)) {
+            w->float_val = floatVal;
+        }
         w->int_val = intVal;
         w->bool_val = boolVal;
         break;
@@ -738,8 +756,12 @@ void SetTheme(const Theme& theme) {
         sanitized.border[i] = Clamp01(sanitized.border[i]);
         sanitized.text[i] = Clamp01(sanitized.text[i]);
     }
-    sanitized.rounding = ClampRange(sanitized.rounding, 0.0f, 24.0f);
-    sanitized.font_scale = ClampRange(sanitized.font_scale, 0.5f, 3.0f);
+    sanitized.rounding = std::isfinite(sanitized.rounding)
+        ? ClampRange(sanitized.rounding, 0.0f, 24.0f)
+        : 6.0f;
+    sanitized.font_scale = std::isfinite(sanitized.font_scale)
+        ? ClampRange(sanitized.font_scale, 0.5f, 3.0f)
+        : 1.0f;
     sanitized.custom_active = true;
     g_theme = sanitized;
 }
@@ -790,13 +812,13 @@ std::size_t PendingEventCount() {
     return g_eventQueue.size();
 }
 
-std::uint32_t RegisterPluginCallback(LmseUiDrawCb cb, void* userData) {
+std::uint32_t RegisterPluginCallback(LmseUiDrawCb cb, void* userData, std::uint32_t pluginId) {
     if (!cb) return 0u;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_pluginCallbacks.size() >= kMaxPluginCallbacks) return 0u;
     const std::uint32_t handle = g_nextPluginHandle++;
     if (g_nextPluginHandle == 0u) g_nextPluginHandle = 1u;
-    g_pluginCallbacks.push_back(PluginUiCallback{handle, cb, userData});
+    g_pluginCallbacks.push_back(PluginUiCallback{handle, cb, userData, pluginId});
     RecalculateActiveCountsLocked();
     return handle;
 }
@@ -812,6 +834,21 @@ bool UnregisterPluginCallback(std::uint32_t handle) {
         }
     }
     return false;
+}
+
+void RemovePluginCallbacksForPlugin(std::uint32_t pluginId) {
+    if (pluginId == 0u) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const std::size_t prevSize = g_pluginCallbacks.size();
+    g_pluginCallbacks.erase(
+        std::remove_if(g_pluginCallbacks.begin(), g_pluginCallbacks.end(),
+                       [pluginId](const PluginUiCallback& cb) {
+                           return cb.pluginId == pluginId;
+                       }),
+        g_pluginCallbacks.end());
+    if (g_pluginCallbacks.size() != prevSize) {
+        RecalculateActiveCountsLocked();
+    }
 }
 
 std::vector<PluginUiCallback> SnapshotPluginCallbacks() {

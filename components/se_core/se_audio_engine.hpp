@@ -110,6 +110,7 @@ public:
     std::uint32_t GetPositionMs(std::uint32_t handle) const;
     double GetVoiceFramePos(std::uint32_t handle) const;
     bool IsPlaying(std::uint32_t handle) const;
+    bool VoiceExists(std::uint32_t handle) const;
     std::size_t ActiveVoiceCount() const;
 
     // Wave 11 DSP Engine v2 API (matches LmseAudioApi v2 tail + GSC/CSC builtins)
@@ -206,5 +207,10 @@ private:
 };
 
 AudioEngine& Engine();
+
+// Signals that the host DLL is running DLL_PROCESS_DETACH under the OS Loader Lock.
+// Prevents ~AudioEngine() / StopOutputThread() from calling join() or FreeLibrary()
+// under Loader Lock while preserving clean thread join during normal Shutdown().
+void NotifyProcessDetach() noexcept;
 
 } // namespace se::audio

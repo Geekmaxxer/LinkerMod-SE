@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_debug_bridge.hpp"
+#include "se_plugin_bridge.hpp"
 #include "se_prof_snap_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_vm_provenance.hpp"
@@ -16,6 +17,7 @@
 #include "../se_core/se_script_registry.hpp"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csetjmp>
@@ -29,6 +31,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -68,6 +71,8 @@ constexpr std::uintptr_t kScrParserGlobAddr       = 0x03268380u;
 constexpr std::uintptr_t kScrParserPubAddr        = 0x032683ECu;
 
 constexpr std::uintptr_t kSvStateAddr             = 0x027F7688u;
+constexpr std::uintptr_t kSvRestartPendingAddr    = 0x027F7064u;
+constexpr std::uintptr_t kComErrorEnteredAddr     = 0x024817B0u;
 constexpr std::uintptr_t kSvConfigstringsAddr     = 0x027F7EB6u;
 constexpr int            kMaxConfigstrings        = 0xC28;
 constexpr std::uintptr_t kLevelNumEntitiesAddr    = 0x01C0314Cu;
@@ -440,7 +445,16 @@ std::uintptr_t ResolveSourceLineToCodePos(scriptInstance_t inst, const std::stri
         parserPub->sourceBufferLookupLen == 0u) {
         return 0u;
     }
+    // Verified retail offset +0x14 in scrParserGlob_t (0x03268394 + inst * 0x34): sourcePosLookupLen
+    const std::uint32_t sourcePosLookupLen = *reinterpret_cast<const std::uint32_t*>(
+        reinterpret_cast<const std::uint8_t*>(parserGlob) + 0x14u);
+    if (sourcePosLookupLen == 0u) {
+        return 0u;
+    }
     if (!IsReadableRange(parserGlob->opcodeLookup, sizeof(OpcodeLookup)) ||
+        !IsReadableRange(&parserGlob->opcodeLookup[parserGlob->opcodeLookupLen - 1u], sizeof(OpcodeLookup)) ||
+        !IsReadableRange(parserGlob->sourcePosLookup, sizeof(SourceLookup)) ||
+        !IsReadableRange(&parserGlob->sourcePosLookup[sourcePosLookupLen - 1u], sizeof(SourceLookup)) ||
         !IsReadableRange(parserPub->sourceBufferLookup, sizeof(SourceBufferInfo))) {
         return 0u;
     }
@@ -492,14 +506,18 @@ std::uintptr_t ResolveSourceLineToCodePos(scriptInstance_t inst, const std::stri
             }
         }
 
-        // Find first opcode inside [sb.codePos, codeEnd) whose sourcePos falls in [lineStart, lineEnd]
+        // Find first opcode inside [sb.codePos, codeEnd) with any sourcePos in [lineStart, lineEnd]
         for (std::uint32_t oi = 0u; oi < parserGlob->opcodeLookupLen; ++oi) {
             const OpcodeLookup& op = parserGlob->opcodeLookup[oi];
             if (!op.codePos || op.codePos < sb.codePos || op.codePos >= codeEnd) continue;
-            if (op.sourcePosCount == 0u) continue;
-            const std::uint32_t sp = parserGlob->sourcePosLookup[op.sourcePosIndex].sourcePos;
-            if (sp >= lineStart && sp <= lineEnd) {
-                return reinterpret_cast<std::uintptr_t>(op.codePos);
+            if (op.sourcePosCount == 0u || op.sourcePosIndex >= sourcePosLookupLen) continue;
+            const std::uint32_t avail = sourcePosLookupLen - op.sourcePosIndex;
+            const std::uint32_t scanCount = (op.sourcePosCount < avail) ? op.sourcePosCount : avail;
+            for (std::uint32_t k = 0u; k < scanCount; ++k) {
+                const std::uint32_t sp = parserGlob->sourcePosLookup[op.sourcePosIndex + k].sourcePos;
+                if (sp >= lineStart && sp <= lineEnd) {
+                    return reinterpret_cast<std::uintptr_t>(op.codePos);
+                }
             }
         }
     }
@@ -864,16 +882,36 @@ void __cdecl hk_Com_PrintMessageSink(int channel, char* msg, int flags) {
 // Zero-Overhead VM_Execute_0 Opcode Dispatch Hook (0x008A8E06)
 // =========================================================================
 
+struct ScopedDebugHookGuard {
+    bool& flag;
+    explicit ScopedDebugHookGuard(bool& f) noexcept : flag(f) { flag = true; }
+    ~ScopedDebugHookGuard() noexcept { flag = false; }
+    ScopedDebugHookGuard(const ScopedDebugHookGuard&) = delete;
+    ScopedDebugHookGuard& operator=(const ScopedDebugHookGuard&) = delete;
+};
+
 extern "C" void __cdecl SE_DebugOnVmOpcode_C(int inst, const char* codePos, unsigned int localId) {
     if ((inst != 0 && inst != 1) || !codePos) return;
     thread_local bool inDebugHook = false;
     if (inDebugHook) return;
-    inDebugHook = true;
+    ScopedDebugHookGuard hookGuard(inDebugHook);
 
     auto& dbg = se::debugger::GlobalDebugger();
     const scriptInstance_t sinst = static_cast<scriptInstance_t>(inst);
     const int callDepth = gScrVmPub[sinst].function_count;
     const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(codePos);
+
+    // Resolve the outermost non-zero frame localId for thread pinning.
+    unsigned int rootThreadId = localId;
+    if (callDepth >= 1 && callDepth <= 32) {
+        for (int i = 0; i < callDepth; ++i) {
+            const unsigned int fLocal = gScrVmPub[sinst].function_frame_start[i].fs.localId;
+            if (fLocal != 0u) {
+                rootThreadId = fLocal;
+                break;
+            }
+        }
+    }
 
     se::debugger::BreakHit hit{};
     SE_CodePosOrigin origin{};
@@ -882,9 +920,9 @@ extern "C" void __cdecl SE_DebugOnVmOpcode_C(int inst, const char* codePos, unsi
     if (dbg.HasUnresolvedBreakpoints(inst) || dbg.HasActiveStep()) {
         origin = SE_ResolveCodePos(sinst, codePos);
         resolvedOrigin = true;
-        hit = dbg.ShouldBreakAt(inst, addr, callDepth, origin.file, origin.line);
+        hit = dbg.ShouldBreakAt(inst, addr, callDepth, origin.file, origin.line, rootThreadId);
     } else {
-        hit = dbg.ShouldBreakAt(inst, addr, callDepth);
+        hit = dbg.ShouldBreakAt(inst, addr, callDepth, {}, 0u, rootThreadId);
     }
 
     if (hit.should_break) {
@@ -892,10 +930,15 @@ extern "C" void __cdecl SE_DebugOnVmOpcode_C(int inst, const char* codePos, unsi
             origin = SE_ResolveCodePos(sinst, codePos);
         }
 
-        dbg.EnterPause(inst, addr, callDepth, localId, origin.file, origin.line);
+        dbg.EnterPause(inst, addr, callDepth, localId, origin.file, origin.line, rootThreadId);
         dbg.DispatchBreakpointHit(inst, hit.breakpoint_id, origin.file.c_str(), origin.line, origin.column);
 
-        // Safe Win32 message pump while paused so the game window stays responsive
+        // Only pump Win32 messages when paused on the thread that actually owns the game window.
+        // Server worker threads stay responsive by sleeping briefly and checking shutdown/restart flags.
+        const HWND gameHwnd = R_GetGameWindow();
+        const bool onWindowThread = (gameHwnd != nullptr && IsWindow(gameHwnd) &&
+                                     GetWindowThreadProcessId(gameHwnd, nullptr) == GetCurrentThreadId());
+
         while (!dbg.IsResumeRequested()) {
             if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState(VK_F9) & 0x8000)) {
                 se::log::Warn("debugger", "Shift+F9 emergency resume triggered");
@@ -903,29 +946,51 @@ extern "C" void __cdecl SE_DebugOnVmOpcode_C(int inst, const char* codePos, unsi
                 break;
             }
             const int connState = *reinterpret_cast<const int*>(kClsStateAddr);
-            if (connState == 0 || !se::vm::IsVmActive(sinst)) {
-                se::log::Info("debugger", "auto-resume on disconnect/shutdown");
+            const int svState = *reinterpret_cast<const int*>(kSvStateAddr);
+            const int restartPending = *reinterpret_cast<const int*>(kSvRestartPendingAddr);
+            const int comErrorEntered = *reinterpret_cast<const int*>(kComErrorEnteredAddr);
+            if (connState == 0 ||
+                (inst == 0 && svState != 2) ||
+                restartPending != 0 ||
+                comErrorEntered != 0 ||
+                !se::vm::IsVmActive(sinst)) {
+                se::log::Info("debugger",
+                    "auto-resume on disconnect/shutdown (conn=%d sv=%d restart=%d err=%d)",
+                    connState, svState, restartPending, comErrorEntered);
                 dbg.RequestEmergencyResume();
                 break;
             }
 
-            MSG msg{};
-            while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                if (msg.message == WM_QUIT) {
-                    PostQuitMessage(static_cast<int>(msg.wParam));
-                    dbg.RequestEmergencyResume();
+            if (onWindowThread) {
+                MSG msg{};
+                bool sawExitMsg = false;
+                while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    if (msg.message == WM_QUIT) {
+                        PostQuitMessage(static_cast<int>(msg.wParam));
+                        dbg.RequestEmergencyResume();
+                        sawExitMsg = true;
+                        break;
+                    }
+                    if (msg.message == WM_CLOSE) {
+                        se::log::Info("debugger", "auto-resume on WM_CLOSE");
+                        dbg.RequestEmergencyResume();
+                        TranslateMessage(&msg);
+                        DispatchMessageA(&msg);
+                        sawExitMsg = true;
+                        break;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageA(&msg);
+                }
+                if (sawExitMsg) {
                     break;
                 }
-                TranslateMessage(&msg);
-                DispatchMessageA(&msg);
             }
             Sleep(1);
         }
 
         dbg.ExitPause();
     }
-
-    inDebugHook = false;
 }
 
 #if defined(_M_IX86)
@@ -976,27 +1041,50 @@ std::vector<std::uint16_t> BuildCanonicalReverseMap(scriptInstance_t inst) {
     return rev;
 }
 
+bool IsValidFieldIdentifier(const char* s) {
+    if (!s || !s[0]) return false;
+    std::size_t n = 0u;
+    for (; s[n] != '\0'; ++n) {
+        if (n >= 63u) return false;
+        const unsigned char c = static_cast<unsigned char>(s[n]);
+        if (!(std::isalnum(c) || c == '_')) return false;
+    }
+    return n > 0u;
+}
+
 void FillVarInfoFromChild(scriptInstance_t inst, const se::vm::ChildVarEntry& child,
-                          LmseDebugVarInfo& out, const std::vector<std::uint16_t>* canonicalRev = nullptr) {
+                          LmseDebugVarInfo& out, std::vector<std::uint16_t>* canonicalRevCache = nullptr) {
     std::memset(&out, 0, sizeof(out));
     out.structSize = sizeof(LmseDebugVarInfo);
     out.varType = child.valueType;
     out.entNum = -1;
 
-    if (canonicalRev && !canonicalRev->empty() && child.rawName > 0u && child.rawName < 65536u) {
-        const std::uint16_t strId = (*canonicalRev)[child.rawName];
-        if (strId != 0u) {
-            const char* resolved = se::vm::SL_ConvertToString(strId, inst);
-            if (resolved && IsLikelyCString(resolved)) {
-                CopyTruncated(out.name, sizeof(out.name), resolved);
+    if (child.isIntKey) {
+        std::snprintf(out.name, sizeof(out.name), "%d", child.intKey);
+    } else if (child.isStringKey && !child.stringKey.empty() && IsLikelyCString(child.stringKey.c_str())) {
+        CopyTruncated(out.name, sizeof(out.name), child.stringKey.c_str());
+    } else {
+        // T5 entity/struct child rawName values are canonical field IDs; resolve via canonicalStrings first
+        // so unrelated SL strings (e.g. debug source lines) at the same numeric index are never misread as keys.
+        if (canonicalRevCache && child.rawName > 0u && child.rawName < 65536u) {
+            if (canonicalRevCache->empty()) {
+                *canonicalRevCache = BuildCanonicalReverseMap(inst);
+            }
+            if (child.rawName < canonicalRevCache->size()) {
+                const std::uint16_t strId = (*canonicalRevCache)[child.rawName];
+                if (strId != 0u) {
+                    const char* resolved = se::vm::SL_ConvertToString(strId, inst);
+                    if (resolved && IsLikelyCString(resolved)) {
+                        CopyTruncated(out.name, sizeof(out.name), resolved);
+                    }
+                }
             }
         }
-    }
-    if (!out.name[0]) {
-        if (child.isStringKey) {
-            CopyTruncated(out.name, sizeof(out.name), child.stringKey.c_str());
-        } else if (child.isIntKey) {
-            std::snprintf(out.name, sizeof(out.name), "%d", child.intKey);
+        if (!out.name[0] && child.rawName > 0u && child.rawName < 65536u) {
+            const char* direct = se::vm::SL_ConvertToString(child.rawName, inst);
+            if (direct && IsValidFieldIdentifier(direct)) {
+                CopyTruncated(out.name, sizeof(out.name), direct);
+            }
         }
     }
 
@@ -1171,42 +1259,77 @@ uint32_t LMSE_CALL Api_Debug_ListThreads(int32_t scriptInstance, LmseDebugThread
     return written;
 }
 
+struct RawStackFrame {
+    const char* pos = nullptr;
+    unsigned int localId = 0u;
+    std::uint32_t stackDepth = 0u;
+};
+
+uint32_t CaptureRawStackFramesSeh(scriptInstance_t inst,
+                                  bool pausedHere,
+                                  std::uintptr_t pausedCodePos,
+                                  unsigned int pausedLocalId,
+                                  RawStackFrame* outFrames,
+                                  uint32_t maxFrames) {
+    if (!outFrames || maxFrames == 0u) return 0u;
+    uint32_t count = 0u;
+    __try {
+        const char* progBegin = gScrVarPub[inst].programBuffer;
+        const char* progEnd = gScrVarPub[inst].endScriptBuffer;
+        if (!progBegin || !progEnd || progEnd <= progBegin) return 0u;
+
+        const int fnCount = gScrVmPub[inst].function_count;
+        if (fnCount <= 0 || fnCount > 32) return 0u;
+
+        for (int i = fnCount - 1; i >= 0 && count < maxFrames; --i) {
+            const auto& fs = gScrVmPub[inst].function_frame_start[i].fs;
+            const char* pos = fs.pos;
+            unsigned int localId = fs.localId;
+
+            if (count == 0u && pausedHere) {
+                if (pausedCodePos != 0u) {
+                    pos = reinterpret_cast<const char*>(pausedCodePos);
+                }
+                if (pausedLocalId != 0u) {
+                    localId = pausedLocalId;
+                }
+            }
+            if (!pos || pos <= progBegin || pos >= progEnd) continue;
+
+            outFrames[count].pos = pos;
+            outFrames[count].localId = localId;
+            outFrames[count].stackDepth = static_cast<std::uint32_t>(i + 1);
+            ++count;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+    return count;
+}
+
 uint32_t LMSE_CALL Api_Debug_GetStackTrace(int32_t scriptInstance, LmseDebugThreadInfo* outFrames, uint32_t maxFrames) {
     if ((scriptInstance != 0 && scriptInstance != 1) || !outFrames || maxFrames == 0u) return 0u;
     const scriptInstance_t inst = static_cast<scriptInstance_t>(scriptInstance);
     if (!se::vm::IsVmActive(inst)) return 0u;
 
-    const char* progBegin = gScrVarPub[inst].programBuffer;
-    const char* progEnd = gScrVarPub[inst].endScriptBuffer;
-    const int fnCount = gScrVmPub[inst].function_count;
-    if (fnCount <= 0 || fnCount > 32) return 0u;
-
     const auto pausedCtx = se::debugger::GlobalDebugger().GetPausedContext();
+    const bool pausedHere = pausedCtx.paused && pausedCtx.script_instance == scriptInstance;
+
+    RawStackFrame rawFrames[32]{};
+    const uint32_t cap = (maxFrames < 32u) ? maxFrames : 32u;
+    const uint32_t captured = CaptureRawStackFramesSeh(
+        inst, pausedHere, pausedCtx.codepos, pausedCtx.local_id, rawFrames, cap);
+
     uint32_t written = 0u;
-
-    for (int i = fnCount - 1; i >= 0 && written < maxFrames; --i) {
-        const auto& fs = gScrVmPub[inst].function_frame_start[i].fs;
-        const char* pos = fs.pos;
-        unsigned int localId = fs.localId;
-
-        if (written == 0u && pausedCtx.paused && pausedCtx.script_instance == scriptInstance) {
-            if (pausedCtx.codepos != 0u) {
-                pos = reinterpret_cast<const char*>(pausedCtx.codepos);
-            }
-            if (pausedCtx.local_id != 0u) {
-                localId = pausedCtx.local_id;
-            }
-        }
-        if (!pos || pos <= progBegin || pos >= progEnd) continue;
-
-        const auto origin = SE_ResolveCodePos(inst, pos);
+    for (uint32_t i = 0u; i < captured && written < maxFrames; ++i) {
+        const auto origin = SE_ResolveCodePos(inst, rawFrames[i].pos);
         LmseDebugThreadInfo& dst = outFrames[written++];
         std::memset(&dst, 0, sizeof(dst));
         dst.structSize = sizeof(LmseDebugThreadInfo);
         dst.scriptInstance = scriptInstance;
-        dst.threadId = localId;
+        dst.threadId = rawFrames[i].localId;
         dst.isActive = 1;
-        dst.stackDepth = static_cast<uint32_t>(i + 1);
+        dst.stackDepth = rawFrames[i].stackDepth;
         dst.codePosOffset = origin.offset;
         dst.line = origin.line;
         dst.column = origin.column;
@@ -1241,11 +1364,11 @@ uint32_t LMSE_CALL Api_Debug_InspectLocalVars(int32_t scriptInstance, uint32_t f
         return 0u;
     }
 
-    const auto canonicalRev = BuildCanonicalReverseMap(inst);
+    std::vector<std::uint16_t> canonicalRevCache;
     uint32_t written = 0u;
     for (const auto& child : children) {
         if (written >= maxVars) break;
-        FillVarInfoFromChild(inst, child, outVars[written++], &canonicalRev);
+        FillVarInfoFromChild(inst, child, outVars[written++], &canonicalRevCache);
     }
     return written;
 }
@@ -1315,10 +1438,10 @@ uint32_t LMSE_CALL Api_Debug_InspectEntityFields(int32_t entNum, LmseDebugVarInf
         if (entObjId != 0u) {
             std::vector<se::vm::ChildVarEntry> children;
             if (se::vm::ReadArrayOrStructChildren(SCRIPTINSTANCE_SERVER, entObjId, children)) {
-                const auto canonicalRev = BuildCanonicalReverseMap(SCRIPTINSTANCE_SERVER);
+                std::vector<std::uint16_t> canonicalRevCache;
                 for (const auto& child : children) {
                     if (written >= maxFields) break;
-                    FillVarInfoFromChild(SCRIPTINSTANCE_SERVER, child, outFields[written], &canonicalRev);
+                    FillVarInfoFromChild(SCRIPTINSTANCE_SERVER, child, outFields[written], &canonicalRevCache);
                     outFields[written].entNum = entNum;
                     ++written;
                 }
@@ -1371,15 +1494,21 @@ int LMSE_CALL Api_Debug_StepOut()  { return se::debugger::GlobalDebugger().StepO
 int LMSE_CALL Api_Debug_IsPaused() { return se::debugger::GlobalDebugger().IsPaused() ? 1 : 0; }
 
 uint32_t LMSE_CALL Api_Debug_RegisterBreakpointHitCb(LmseBreakpointHitCb cb, void* userData) {
-    return se::debugger::GlobalDebugger().RegisterBreakpointHitTap(cb, userData);
+    se::debugger::GlobalDebugger().SetTapFaultCallback(&SE_MarkPluginFaultedWithAddress);
+    const std::uint32_t pluginId = SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb));
+    return se::debugger::GlobalDebugger().RegisterBreakpointHitTap(cb, userData, pluginId);
 }
 
 uint32_t LMSE_CALL Api_Debug_RegisterConsoleOutputCb(LmseConsoleOutputCb cb, void* userData) {
-    return se::debugger::GlobalDebugger().RegisterConsoleTap(cb, userData);
+    se::debugger::GlobalDebugger().SetTapFaultCallback(&SE_MarkPluginFaultedWithAddress);
+    const std::uint32_t pluginId = SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb));
+    return se::debugger::GlobalDebugger().RegisterConsoleTap(cb, userData, pluginId);
 }
 
 uint32_t LMSE_CALL Api_Debug_RegisterScriptReloadCb(LmseScriptReloadCb cb, void* userData) {
-    return se::debugger::GlobalDebugger().RegisterScriptReloadTap(cb, userData);
+    se::debugger::GlobalDebugger().SetTapFaultCallback(&SE_MarkPluginFaultedWithAddress);
+    const std::uint32_t pluginId = SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb));
+    return se::debugger::GlobalDebugger().RegisterScriptReloadTap(cb, userData, pluginId);
 }
 
 int LMSE_CALL Api_Debug_UnregisterCallback(uint32_t handle) {
@@ -1619,13 +1748,17 @@ void PushEntityInspectionArray(int entNum) {
 
     se::vm::MakeArray(SCRIPTINSTANCE_SERVER);
     int scriptFieldCount = 0;
+    std::unordered_set<std::string> emittedKeys;
+    emittedKeys.insert("script_field_count");
 
     for (uint32_t i = 0u; i < count; ++i) {
         const auto& f = fields[i];
-        if (!f.name[0]) continue;
+        if (!IsValidFieldIdentifier(f.name)) continue;
+        if (!emittedKeys.insert(f.name).second) continue;
         if (i >= 8u) ++scriptFieldCount;
 
         const unsigned int keyStr = se::vm::SL_GetString(f.name, 0, SCRIPTINSTANCE_SERVER);
+        if (keyStr == 0u) continue;
         switch (f.varType) {
         case se::vm::kVarInteger:
             se::vm::AddInt(f.intValue, SCRIPTINSTANCE_SERVER);
@@ -1663,9 +1796,12 @@ void __cdecl Builtin_SE_DebugInspectEntity() {
     if (t0 == se::vm::kVarInteger) {
         entNum = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
     } else if (t0 == se::vm::kVarPointer) {
-        const scr_entref_t ref = se::vm::GetEntityRef(0, SCRIPTINSTANCE_SERVER);
-        if (ref.classnum == 0) {
-            entNum = static_cast<int>(ref.entnum);
+        const unsigned int objId = se::vm::GetObject(0, SCRIPTINSTANCE_SERVER);
+        if (objId != 0u && se::vm::GetObjectType(SCRIPTINSTANCE_SERVER, objId) == se::vm::kObjTypeEntity) {
+            const scr_entref_t ref = se::vm::GetEntityRef(0, SCRIPTINSTANCE_SERVER);
+            if (ref.classnum == 0) {
+                entNum = static_cast<int>(ref.entnum);
+            }
         }
     }
     PushEntityInspectionArray(entNum);
@@ -1719,6 +1855,7 @@ void SE_RegisterDebugCommands() {
 void SE_InstallDebugHooks() {
     if (g_debugHooksInstalled) return;
     g_debugHooksInstalled = true;
+    se::debugger::GlobalDebugger().SetTapFaultCallback(&SE_MarkPluginFaultedWithAddress);
 
     // Verify all retail helper entry prologues before enabling hot-reload
     static constexpr std::uint8_t kExpScrAllocObject[16] = {

@@ -16,7 +16,8 @@ namespace {
 
 constexpr std::uint32_t kSlotIndexBits = 10u;
 constexpr std::uint32_t kSlotIndexMask = (1u << kSlotIndexBits) - 1u;
-constexpr std::uint32_t kMaxGeneration = (1u << (32u - kSlotIndexBits)) - 1u;
+// Reserve bit 31 as 0 so handles are always strictly positive 32-bit signed ints in GSC/CSC.
+constexpr std::uint32_t kMaxGeneration = (1u << (31u - kSlotIndexBits)) - 1u;
 
 static_assert(kMaxContainers <= (kSlotIndexMask + 1u), "Slot index bits too narrow");
 
@@ -81,7 +82,8 @@ std::atomic<std::size_t> g_activeContainers{0u};
 std::atomic<std::size_t> g_totalElements{0u};
 
 std::uint32_t EncodeHandle(std::size_t slotIndex, std::uint32_t generation) noexcept {
-    return (generation << kSlotIndexBits) | (static_cast<std::uint32_t>(slotIndex) & kSlotIndexMask);
+    return ((generation & kMaxGeneration) << kSlotIndexBits) |
+           (static_cast<std::uint32_t>(slotIndex) & kSlotIndexMask);
 }
 
 std::uint32_t NextGeneration(std::uint32_t current) noexcept {
@@ -90,10 +92,10 @@ std::uint32_t NextGeneration(std::uint32_t current) noexcept {
 }
 
 ContainerSlot* ResolveSlotLocked(std::uint32_t handle, ContainerKind expectedKind) noexcept {
-    if (handle == kInvalidHandle) return nullptr;
+    if (handle == kInvalidHandle || (handle & 0x80000000u) != 0u) return nullptr;
     const std::size_t idx = static_cast<std::size_t>(handle & kSlotIndexMask);
     const std::uint32_t gen = handle >> kSlotIndexBits;
-    if (idx >= kMaxContainers || gen == 0u) return nullptr;
+    if (idx >= kMaxContainers || gen == 0u || gen > kMaxGeneration) return nullptr;
     ContainerSlot& slot = g_slots[idx];
     if (!slot.inUse || slot.generation != gen || slot.kind != expectedKind) {
         return nullptr;
@@ -157,6 +159,22 @@ int CompareDoubles(double a, double b) noexcept {
     return 0;
 }
 
+// Exact mathematical comparison between int64_t and IEEE-754 double so strict weak
+// ordering is preserved even for integers with |i| > 2^53.
+int CompareIntDouble(std::int64_t i, double d) noexcept {
+    if (std::isnan(d)) return -1; // Consistent with CompareDoubles: NaN sorts last.
+    // -2^63 and +2^63 are exact in IEEE-754 double.
+    constexpr double kMinInt64AsDouble = -9223372036854775808.0;
+    constexpr double kMaxInt64Plus1AsDouble = 9223372036854775808.0;
+    if (d < kMinInt64AsDouble) return 1;
+    if (d >= kMaxInt64Plus1AsDouble) return -1;
+    const double floorD = std::floor(d);
+    const std::int64_t floorInt = static_cast<std::int64_t>(floorD);
+    if (i < floorInt) return -1;
+    if (i > floorInt) return 1;
+    return (d > floorD) ? -1 : 0;
+}
+
 int TypeRank(ValueType t) noexcept {
     switch (t) {
     case ValueType::Null: return 0;
@@ -205,10 +223,15 @@ bool ColValue::operator==(const ColValue& rhs) const noexcept {
         if (std::isnan(floatVal) && std::isnan(rhs.floatVal)) return true;
         return floatVal == rhs.floatVal;
     case ValueType::String: return strVal == rhs.strVal;
-    case ValueType::Vec3:
-        return vec3Val[0] == rhs.vec3Val[0] &&
-               vec3Val[1] == rhs.vec3Val[1] &&
-               vec3Val[2] == rhs.vec3Val[2];
+    case ValueType::Vec3: {
+        auto eqFloat = [](float x, float y) noexcept {
+            if (std::isnan(x) && std::isnan(y)) return true;
+            return x == y;
+        };
+        return eqFloat(vec3Val[0], rhs.vec3Val[0]) &&
+               eqFloat(vec3Val[1], rhs.vec3Val[1]) &&
+               eqFloat(vec3Val[2], rhs.vec3Val[2]);
+    }
     }
     return false;
 }
@@ -232,10 +255,10 @@ int CompareColValue(const ColValue& a, const ColValue& b) noexcept {
             if (a.intVal > b.intVal) return 1;
             return 0;
         }
-        return CompareDoubles(static_cast<double>(a.intVal), b.floatVal);
+        return CompareIntDouble(a.intVal, b.floatVal);
     case ValueType::Float:
         if (b.type == ValueType::Int) {
-            return CompareDoubles(a.floatVal, static_cast<double>(b.intVal));
+            return -CompareIntDouble(b.intVal, a.floatVal);
         }
         return CompareDoubles(a.floatVal, b.floatVal);
     case ValueType::String: {

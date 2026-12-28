@@ -6,6 +6,7 @@
 #include "../shared/lz4/lz4.h"
 
 #include <algorithm>
+#include <exception>
 #include <fstream>
 #include <utility>
 
@@ -72,6 +73,7 @@ bool ReadBinaryFileBounded(const std::filesystem::path& absPath,
 }
 
 std::atomic<std::uint32_t> g_nextJobId{1u};
+std::atomic<bool> g_processDetaching{false};
 
 } // namespace
 
@@ -182,6 +184,16 @@ bool DecompressLZ4Base64(std::string_view b64,
 // =========================================================================
 
 AsyncWorkerPool::~AsyncWorkerPool() {
+    if (g_processDetaching.load(std::memory_order_acquire)) {
+        started_.store(false, std::memory_order_release);
+        pendingCompletions_.store(0u, std::memory_order_release);
+        for (std::thread& t : workers_) {
+            if (t.joinable()) {
+                t.detach();
+            }
+        }
+        return;
+    }
     ShutdownAndDrain();
 }
 
@@ -203,7 +215,14 @@ std::uint64_t AsyncWorkerPool::GetInstanceEpochLocked(int scriptInst) const {
 }
 
 bool AsyncWorkerPool::EnqueueJob(JobItem job) {
+    if (g_processDetaching.load(std::memory_order_acquire)) {
+        return false;
+    }
     {
+        std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+        if (g_processDetaching.load(std::memory_order_acquire)) {
+            return false;
+        }
         std::lock_guard<std::mutex> lock(queueMutex_);
         if (shuttingDown_ || queue_.size() >= kMaxQueuedJobs) {
             return false;
@@ -447,7 +466,26 @@ void AsyncWorkerPool::WorkerLoop() {
             ++inFlightCount_;
         }
 
-        AsyncJobResult result = ExecuteJob(job);
+        AsyncJobResult result;
+        try {
+            result = ExecuteJob(job);
+        } catch (const std::exception& e) {
+            result = AsyncJobResult{};
+            result.jobId = job.jobId;
+            result.kind = job.kind;
+            result.callbackTag = job.callbackTag;
+            result.scriptInst = job.scriptInst;
+            result.success = false;
+            result.error = std::string("worker exception: ") + e.what();
+        } catch (...) {
+            result = AsyncJobResult{};
+            result.jobId = job.jobId;
+            result.kind = job.kind;
+            result.callbackTag = job.callbackTag;
+            result.scriptInst = job.scriptInst;
+            result.success = false;
+            result.error = "worker unknown exception";
+        }
 
         {
             std::lock_guard<std::mutex> qLock(queueMutex_);
@@ -542,14 +580,27 @@ void AsyncWorkerPool::ResetInstance(int scriptInst) {
 }
 
 void AsyncWorkerPool::ShutdownAndDrain() {
-    if (!started_.load(std::memory_order_acquire) &&
-        pendingCompletions_.load(std::memory_order_acquire) == 0u) {
+    if (g_processDetaching.load(std::memory_order_acquire)) {
+        started_.store(false, std::memory_order_release);
+        pendingCompletions_.store(0u, std::memory_order_release);
+        for (std::thread& t : workers_) {
+            if (t.joinable()) {
+                t.detach();
+            }
+        }
         return;
     }
+
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
 
     std::vector<std::thread> toJoin;
     {
         std::lock_guard<std::mutex> qLock(queueMutex_);
+        if (workers_.empty() &&
+            !started_.load(std::memory_order_acquire) &&
+            pendingCompletions_.load(std::memory_order_acquire) == 0u) {
+            return;
+        }
         shuttingDown_ = true;
         ++globalEpoch_;
         queue_.clear();
@@ -667,6 +718,10 @@ void ResetInstance(int scriptInst) {
 
 void ShutdownAndDrain() {
     GlobalPool().ShutdownAndDrain();
+}
+
+void NotifyProcessDetach() noexcept {
+    g_processDetaching.store(true, std::memory_order_release);
 }
 
 bool HasCompletedJobs() noexcept {

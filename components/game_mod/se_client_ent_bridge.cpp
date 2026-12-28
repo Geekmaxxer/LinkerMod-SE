@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -152,6 +153,7 @@ std::atomic<std::uint64_t> g_lastRenderTickMs{0u};
 
 std::mutex g_navHooksMutex;
 SeClientEntNavHooks g_navHooks{};
+volatile long g_dobjAnimFaultCount = 0;
 
 // =========================================================================
 // Pure Utility & Safe SEH Helpers (POD-Only in __try Frames)
@@ -167,20 +169,71 @@ bool IsFiniteVec3(const float v[3]) {
     return v != nullptr && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
-float ReadNumArg(scriptInstance_t inst, unsigned int idx, float fallback) {
-    if (se::vm::GetNumParam(inst) <= idx) return fallback;
+int SafeFloatToInt(float v, int fallback) noexcept {
+    if (!std::isfinite(v)) return fallback;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
+bool TryReadFiniteNumArg(scriptInstance_t inst, unsigned int idx, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
-    if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
-    return fallback;
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(v)) return false;
+        outVal = v;
+        return true;
+    }
+    if (t == se::vm::kVarInteger) {
+        outVal = static_cast<float>(se::vm::GetInt(idx, inst));
+        return true;
+    }
+    return false;
+}
+
+bool ReadOptionalFiniteNumArg(scriptInstance_t inst, unsigned int idx, float fallback, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx || se::vm::GetType(idx, inst) == se::vm::kVarUndefined) {
+        outVal = fallback;
+        return true;
+    }
+    return TryReadFiniteNumArg(inst, idx, outVal);
 }
 
 int ReadIntArg(scriptInstance_t inst, unsigned int idx, int fallback) {
     if (se::vm::GetNumParam(inst) <= idx) return fallback;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), fallback);
     return fallback;
+}
+
+static int IsEntityInUseForAttachSeh(unsigned int entnum, int isClientInst) {
+    if (entnum >= MAX_GENTITIES) return 0;
+    __try {
+        const bool svRunning = (com_sv_running != nullptr && com_sv_running->current.enabled);
+        if (!isClientInst || svRunning) {
+            const auto* gent = reinterpret_cast<const std::uint8_t*>(
+                kGEntitiesBaseAddr + static_cast<std::size_t>(entnum) * kGEntityStride);
+            return (gent[0xDDu] != 0u) ? 1 : 0;
+        }
+        const std::int32_t connState = *reinterpret_cast<const std::int32_t*>(kClientConnStateAddr);
+        if (connState == 10) {
+            const auto* cgEnts = *reinterpret_cast<const std::uint8_t* const*>(kCgEntitiesPtrAddr);
+            if (cgEnts) {
+                const std::uint8_t* cent = cgEnts + static_cast<std::size_t>(entnum) * kCEntityStride;
+                return ((cent[0x310u] & 2u) != 0u) ? 1 : 0;
+            }
+        }
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
 }
 
 static int FindAnimIndexInAnimsSeh(const void* animsPtr, const char* animName, unsigned int* outIdx) {
@@ -328,13 +381,16 @@ static int CreateAndSetupDObjSeh(ClientEntRenderEntry* entry,
     }
 }
 
-static void UpdateDObjAnimSeh(DObj* dobj, float dtSec) {
-    if (!dobj || dtSec <= 0.0f) return;
+static int UpdateDObjAnimSeh(DObj* dobj, float dtSec) {
+    if (!dobj || !std::isfinite(dtSec) || dtSec <= 0.0f) return 1;
     __try {
         if (dobj->tree != nullptr) {
             kDObjUpdateClientInfo(dobj, dtSec, 0);
         }
+        return 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedIncrement(&g_dobjAnimFaultCount);
+        return 0;
     }
 }
 
@@ -660,7 +716,9 @@ void PruneStaleRenderCacheEntries() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ClientEntSpawn() {
     const unsigned int argc = se::vm::GetNumParam(Inst);
-    if (argc < 2u || se::vm::GetType(0, Inst) != se::vm::kVarString ||
+    const int nameType = (argc >= 1u) ? se::vm::GetType(0, Inst) : se::vm::kVarUndefined;
+    if (argc < 2u ||
+        (nameType != se::vm::kVarString && nameType != se::vm::kVarIString) ||
         se::vm::GetType(1, Inst) != se::vm::kVarVector) {
         se::vm::AddInt(0, Inst);
         return;
@@ -669,11 +727,19 @@ void __cdecl Builtin_SE_ClientEntSpawn() {
     const char* modelName = se::vm::GetString(0, Inst);
     float origin[3]{0.0f, 0.0f, 0.0f};
     se::vm::GetVector(1, origin, Inst);
+    if (!IsFiniteVec3(origin)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
 
     float angles[3]{0.0f, 0.0f, 0.0f};
     const float* anglesPtr = nullptr;
     if (argc >= 3u && se::vm::GetType(2, Inst) == se::vm::kVarVector) {
         se::vm::GetVector(2, angles, Inst);
+        if (!IsFiniteVec3(angles)) {
+            se::vm::AddInt(0, Inst);
+            return;
+        }
         anglesPtr = angles;
     }
 
@@ -700,7 +766,12 @@ void __cdecl Builtin_SE_ClientEntDeleteAll() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ClientEntSetModel() {
-    if (se::vm::GetNumParam(Inst) < 2u || se::vm::GetType(1, Inst) != se::vm::kVarString) {
+    if (se::vm::GetNumParam(Inst) < 2u) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    const int nameType = se::vm::GetType(1, Inst);
+    if (nameType != se::vm::kVarString && nameType != se::vm::kVarIString) {
         se::vm::AddBool(false, Inst);
         return;
     }
@@ -720,7 +791,8 @@ void __cdecl Builtin_SE_ClientEntSetOrigin() {
     const int rawId = ReadIntArg(Inst, 0, 0);
     float origin[3]{0.0f, 0.0f, 0.0f};
     se::vm::GetVector(1, origin, Inst);
-    const bool ok = (rawId > 0) && se::client_ents::SetOrigin(static_cast<std::uint32_t>(rawId), origin);
+    const bool ok = (rawId > 0 && IsFiniteVec3(origin)) &&
+                    se::client_ents::SetOrigin(static_cast<std::uint32_t>(rawId), origin);
     se::vm::AddBool(ok, Inst);
 }
 
@@ -733,7 +805,8 @@ void __cdecl Builtin_SE_ClientEntSetAngles() {
     const int rawId = ReadIntArg(Inst, 0, 0);
     float angles[3]{0.0f, 0.0f, 0.0f};
     se::vm::GetVector(1, angles, Inst);
-    const bool ok = (rawId > 0) && se::client_ents::SetAngles(static_cast<std::uint32_t>(rawId), angles);
+    const bool ok = (rawId > 0 && IsFiniteVec3(angles)) &&
+                    se::client_ents::SetAngles(static_cast<std::uint32_t>(rawId), angles);
     se::vm::AddBool(ok, Inst);
 }
 
@@ -744,8 +817,12 @@ void __cdecl Builtin_SE_ClientEntSetScale() {
         return;
     }
     const int rawId = ReadIntArg(Inst, 0, 0);
-    const float scale = ReadNumArg(Inst, 1, 1.0f);
-    const bool ok = (rawId > 0) && se::client_ents::SetScale(static_cast<std::uint32_t>(rawId), scale);
+    float scale = 1.0f;
+    if (rawId <= 0 || !TryReadFiniteNumArg(Inst, 1, scale)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    const bool ok = se::client_ents::SetScale(static_cast<std::uint32_t>(rawId), scale);
     se::vm::AddBool(ok, Inst);
 }
 
@@ -759,12 +836,18 @@ void __cdecl Builtin_SE_ClientEntMoveTo() {
     const int rawId = ReadIntArg(Inst, 0, 0);
     float dest[3]{0.0f, 0.0f, 0.0f};
     se::vm::GetVector(1, dest, Inst);
-    const float timeSec  = ReadNumArg(Inst, 2, 0.0f);
-    const float accelSec = (argc >= 4u) ? ReadNumArg(Inst, 3, 0.0f) : 0.0f;
-    const float decelSec = (argc >= 5u) ? ReadNumArg(Inst, 4, 0.0f) : 0.0f;
+    float timeSec = 0.0f;
+    float accelSec = 0.0f;
+    float decelSec = 0.0f;
+    if (rawId <= 0 || !IsFiniteVec3(dest) ||
+        !TryReadFiniteNumArg(Inst, 2, timeSec) ||
+        !ReadOptionalFiniteNumArg(Inst, 3, 0.0f, accelSec) ||
+        !ReadOptionalFiniteNumArg(Inst, 4, 0.0f, decelSec)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
 
-    const bool ok = (rawId > 0) &&
-                    se::client_ents::MoveTo(static_cast<std::uint32_t>(rawId), dest, timeSec, accelSec, decelSec);
+    const bool ok = se::client_ents::MoveTo(static_cast<std::uint32_t>(rawId), dest, timeSec, accelSec, decelSec);
     se::vm::AddBool(ok, Inst);
 }
 
@@ -777,10 +860,13 @@ void __cdecl Builtin_SE_ClientEntRotateTo() {
     const int rawId = ReadIntArg(Inst, 0, 0);
     float angles[3]{0.0f, 0.0f, 0.0f};
     se::vm::GetVector(1, angles, Inst);
-    const float timeSec = ReadNumArg(Inst, 2, 0.0f);
+    float timeSec = 0.0f;
+    if (rawId <= 0 || !IsFiniteVec3(angles) || !TryReadFiniteNumArg(Inst, 2, timeSec)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
 
-    const bool ok = (rawId > 0) &&
-                    se::client_ents::RotateTo(static_cast<std::uint32_t>(rawId), angles, timeSec);
+    const bool ok = se::client_ents::RotateTo(static_cast<std::uint32_t>(rawId), angles, timeSec);
     se::vm::AddBool(ok, Inst);
 }
 
@@ -808,8 +894,14 @@ void __cdecl Builtin_SE_ClientEntAttach() {
     std::uint32_t pId = 0u;
 
     if (parentTypeVar == se::vm::kVarPointer) {
+        const unsigned int objId = se::vm::GetObject(1, Inst);
+        if (se::vm::GetObjectType(Inst, objId) != se::vm::kObjTypeEntity) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
         const scr_entref_t entref = se::vm::GetEntityRef(1, Inst);
-        if (entref.classnum == 0u && entref.entnum < MAX_GENTITIES) {
+        if (entref.classnum == 0u && entref.entnum < MAX_GENTITIES &&
+            IsEntityInUseForAttachSeh(entref.entnum, (Inst == SCRIPTINSTANCE_CLIENT) ? 1 : 0) != 0) {
             pType = se::client_ents::AttachParentType::ServerEnt;
             pId = static_cast<std::uint32_t>(entref.entnum);
         } else {
@@ -838,15 +930,22 @@ void __cdecl Builtin_SE_ClientEntAttach() {
     }
 
     const char* tagName = "";
-    if (argc >= 3u && se::vm::GetType(2, Inst) == se::vm::kVarString) {
-        const char* s = se::vm::GetString(2, Inst);
-        if (s) tagName = s;
+    if (argc >= 3u) {
+        const int tagType = se::vm::GetType(2, Inst);
+        if (tagType == se::vm::kVarString || tagType == se::vm::kVarIString) {
+            const char* s = se::vm::GetString(2, Inst);
+            if (s) tagName = s;
+        }
     }
 
     float offset[3]{0.0f, 0.0f, 0.0f};
     const float* offsetPtr = nullptr;
     if (argc >= 4u && se::vm::GetType(3, Inst) == se::vm::kVarVector) {
         se::vm::GetVector(3, offset, Inst);
+        if (!IsFiniteVec3(offset)) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
         offsetPtr = offset;
     }
 
@@ -854,6 +953,10 @@ void __cdecl Builtin_SE_ClientEntAttach() {
     const float* angleOffsetPtr = nullptr;
     if (argc >= 5u && se::vm::GetType(4, Inst) == se::vm::kVarVector) {
         se::vm::GetVector(4, angleOffset, Inst);
+        if (!IsFiniteVec3(angleOffset)) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
         angleOffsetPtr = angleOffset;
     }
 
@@ -875,18 +978,23 @@ void __cdecl Builtin_SE_ClientEntPlayAnim() {
     }
     const auto id = static_cast<std::uint32_t>(rawId);
 
-    if (se::vm::GetType(1, Inst) == se::vm::kVarUndefined) {
+    const int animType = se::vm::GetType(1, Inst);
+    if (animType == se::vm::kVarUndefined) {
         se::vm::AddBool(se::client_ents::StopAnim(id), Inst);
         return;
     }
-    if (se::vm::GetType(1, Inst) != se::vm::kVarString) {
+    if (animType != se::vm::kVarString && animType != se::vm::kVarIString) {
         se::vm::AddBool(false, Inst);
         return;
     }
 
     const char* animName = se::vm::GetString(1, Inst);
-    const float rate = (argc >= 3u) ? ReadNumArg(Inst, 2, 1.0f) : 1.0f;
-    const bool loop  = (argc >= 4u) ? (ReadIntArg(Inst, 3, 1) != 0) : true;
+    float rate = 1.0f;
+    if (!ReadOptionalFiniteNumArg(Inst, 2, 1.0f, rate)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    const bool loop = (argc >= 4u) ? (ReadIntArg(Inst, 3, 1) != 0) : true;
 
     const bool ok = se::client_ents::PlayAnim(id, animName ? animName : "", rate, loop);
     se::vm::AddBool(ok, Inst);
@@ -919,8 +1027,14 @@ void __cdecl Builtin_SE_ClientEntSetOutline() {
 
     float rgb[3]{1.0f, 1.0f, 1.0f};
     se::vm::GetVector(1, rgb, Inst);
-    const float alpha = (argc >= 3u) ? ReadNumArg(Inst, 2, 1.0f) : 1.0f;
-    const float width = (argc >= 4u) ? ReadNumArg(Inst, 3, 1.0f) : 1.0f;
+    float alpha = 1.0f;
+    float width = 1.0f;
+    if (!IsFiniteVec3(rgb) ||
+        !ReadOptionalFiniteNumArg(Inst, 2, 1.0f, alpha) ||
+        !ReadOptionalFiniteNumArg(Inst, 3, 1.0f, width)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
     const bool throughWalls = (argc >= 5u) ? (ReadIntArg(Inst, 4, 1) != 0) : true;
 
     const bool ok = se::client_ents::SetOutline(id, rgb, alpha, width, throughWalls);
@@ -941,7 +1055,11 @@ void __cdecl Builtin_SE_ClientEntSetRadiusTrigger() {
     }
     const auto id = static_cast<std::uint32_t>(rawId);
 
-    const float radius = ReadNumArg(Inst, 1, 0.0f);
+    float radius = 0.0f;
+    if (!TryReadFiniteNumArg(Inst, 1, radius)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
     if (radius <= 0.0f || argc < 3u || se::vm::GetType(2, Inst) == se::vm::kVarUndefined) {
         se::vm::AddBool(se::client_ents::ClearRadiusTrigger(id), Inst);
         return;
@@ -1268,7 +1386,13 @@ void SE_ClientEntsSubmitToScene(const float viewOrigin[3], float dtSec) {
         }
 
         if (item.animPlaying && clampedDt > 0.0f) {
-            UpdateDObjAnimSeh(&entry.dobj, clampedDt);
+            if (UpdateDObjAnimSeh(&entry.dobj, clampedDt) == 0) {
+                const long faults = InterlockedCompareExchange(&g_dobjAnimFaultCount, 0, 0);
+                if (faults == 1 || (faults & 0xFF) == 0) {
+                    se::log::Warn("client_ents", "DObjUpdateClientInfo SEH fault on id=%u (total_faults=%ld)",
+                                  item.id, faults);
+                }
+            }
         }
 
         if (item.outline.enabled) {
@@ -1351,15 +1475,32 @@ void SE_ClientEntsTickServer(float dtSec) {
 void SE_ShutdownClientEnts(scriptInstance_t inst) {
     if (inst == SCRIPTINSTANCE_CLIENT) {
         se::client_ents::ClearRadiusTriggersForInstance(static_cast<std::uint8_t>(SCRIPTINSTANCE_CLIENT));
-        std::lock_guard<std::mutex> lock(g_triggerEventMutex);
-        g_pendingTriggerEvents.erase(
-            std::remove_if(g_pendingTriggerEvents.begin(), g_pendingTriggerEvents.end(),
-                           [](const se::client_ents::RadiusTriggerEvent& ev) {
-                               return ev.scriptInstance == static_cast<std::uint8_t>(SCRIPTINSTANCE_CLIENT);
-                           }),
-            g_pendingTriggerEvents.end());
-        g_pendingTriggerCount.store(static_cast<std::uint32_t>(g_pendingTriggerEvents.size()),
-                                    std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(g_triggerEventMutex);
+            g_pendingTriggerEvents.erase(
+                std::remove_if(g_pendingTriggerEvents.begin(), g_pendingTriggerEvents.end(),
+                               [](const se::client_ents::RadiusTriggerEvent& ev) {
+                                   return ev.scriptInstance == static_cast<std::uint8_t>(SCRIPTINSTANCE_CLIENT);
+                               }),
+                g_pendingTriggerEvents.end());
+            g_pendingTriggerCount.store(static_cast<std::uint32_t>(g_pendingTriggerEvents.size()),
+                                        std::memory_order_release);
+        }
+
+        // Always release cached DObjs/XAnimTrees/XModel* before client FastFile teardown
+        // so remote co-op clients never UAF unloaded assets on disconnect or map change.
+        FreeAllRenderCacheResources();
+
+        const bool serverActive = (com_sv_running != nullptr && com_sv_running->current.enabled);
+        if (!serverActive) {
+            {
+                std::lock_guard<std::mutex> lock(g_triggerEventMutex);
+                g_pendingTriggerEvents.clear();
+                g_pendingTriggerCount.store(0u, std::memory_order_release);
+            }
+            se::client_ents::ResetAll();
+            g_lastRenderTickMs.store(0u, std::memory_order_release);
+        }
         return;
     }
 

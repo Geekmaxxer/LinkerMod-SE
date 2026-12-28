@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <limits>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -29,15 +30,91 @@ std::string ToLowerAscii(std::string_view s) {
     return out;
 }
 
+#if defined(_WIN32)
+std::wstring ToLowerAsciiWide(std::wstring_view s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t c : s) {
+        if (c >= L'A' && c <= L'Z') {
+            out.push_back(static_cast<wchar_t>(c + (L'a' - L'A')));
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+bool Utf8ToWide(std::string_view utf8, std::wstring& out) {
+    out.clear();
+    if (utf8.empty()) {
+        return true;
+    }
+    if (utf8.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return false;
+    }
+    const int needed = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS,
+        utf8.data(), static_cast<int>(utf8.size()),
+        nullptr, 0);
+    if (needed <= 0) {
+        return false;
+    }
+    out.resize(static_cast<std::size_t>(needed));
+    const int written = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS,
+        utf8.data(), static_cast<int>(utf8.size()),
+        out.data(), needed);
+    if (written != needed) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+std::string PathToUtf8(const std::filesystem::path& p, bool generic = false) {
+    const std::wstring w = generic ? p.generic_wstring() : p.wstring();
+    if (w.empty()) {
+        return {};
+    }
+    if (w.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return {};
+    }
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0,
+        w.data(), static_cast<int>(w.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    const int written = WideCharToMultiByte(
+        CP_UTF8, 0,
+        w.data(), static_cast<int>(w.size()),
+        out.data(), needed, nullptr, nullptr);
+    if (written != needed) {
+        return {};
+    }
+    return out;
+}
+#else
+std::string PathToUtf8(const std::filesystem::path& p, bool generic = false) {
+    const auto u8 = generic ? p.generic_u8string() : p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+#endif
+
 bool IsReservedWindowsName(std::string_view segment) {
     std::string base = ToLowerAscii(segment);
-    // Strip trailing dots/spaces and anything after first '.'
+    // Strip trailing dots/spaces, take stem before first '.', then strip trailing dots/spaces from stem
     while (!base.empty() && (base.back() == ' ' || base.back() == '.')) {
         base.pop_back();
     }
     const auto dot = base.find('.');
     if (dot != std::string::npos) {
         base.resize(dot);
+    }
+    while (!base.empty() && (base.back() == ' ' || base.back() == '.')) {
+        base.pop_back();
     }
     if (base.empty()) return true;
 
@@ -90,7 +167,7 @@ bool PathStartsWithNormalized(const std::filesystem::path& child,
     for (; pIt != parent.end(); ++pIt, ++cIt) {
         if (cIt == child.end()) return false;
 #if defined(_WIN32)
-        if (ToLowerAscii(cIt->string()) != ToLowerAscii(pIt->string())) {
+        if (ToLowerAsciiWide(cIt->wstring()) != ToLowerAsciiWide(pIt->wstring())) {
             return false;
         }
 #else
@@ -189,7 +266,17 @@ bool CheckAncestorsAndConfinement(const std::filesystem::path& userdataRoot,
 
     std::filesystem::path cur = canonRoot;
     for (const auto& seg : segments) {
-        cur /= seg;
+#if defined(_WIN32)
+        std::wstring wseg;
+        if (!Utf8ToWide(seg, wseg)) {
+            if (outReason) *outReason = "invalid UTF-8 path segment";
+            return false;
+        }
+        cur /= std::filesystem::path(wseg);
+#else
+        cur /= std::filesystem::path(
+            std::u8string_view(reinterpret_cast<const char8_t*>(seg.data()), seg.size()));
+#endif
         if (IsReparseOrSymlink(cur)) {
             if (outReason) *outReason = "symlink or reparse point rejected";
             return false;
@@ -670,14 +757,14 @@ bool SandboxFileManager::ListFiles(std::string_view relDir, std::string_view ext
         if (ec) break;
         if (IsReparseOrSymlink(entry.path())) continue;
         if (!entry.is_regular_file(ec)) continue;
-        const std::string fname = entry.path().filename().string();
+        const std::string fname = PathToUtf8(entry.path().filename());
         if (!normFilter.empty()) {
-            const std::string ext = ToLowerAscii(entry.path().extension().string());
+            const std::string ext = ToLowerAscii(PathToUtf8(entry.path().extension()));
             if (ext != normFilter) continue;
         }
         std::filesystem::path rel = std::filesystem::relative(entry.path(), absDir, ec);
         if (!ec) {
-            outRelPaths.push_back(rel.generic_string());
+            outRelPaths.push_back(PathToUtf8(rel, true));
         } else {
             outRelPaths.push_back(fname);
         }

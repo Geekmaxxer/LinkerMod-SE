@@ -5,9 +5,11 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -30,6 +32,18 @@
 
 namespace se::hotwatch {
 namespace {
+
+constexpr std::uint64_t kMaxDebounceMs = 60000u;
+std::atomic<bool> g_process_detaching{false};
+
+std::string MakeWatchKey(const std::string& rootKey, const std::string& relKey) {
+    std::string out;
+    out.reserve(rootKey.size() + 1u + relKey.size());
+    out.append(rootKey);
+    out.push_back('|');
+    out.append(relKey);
+    return out;
+}
 
 std::string ToLowerAscii(std::string_view s) {
     std::string out;
@@ -210,6 +224,7 @@ std::string WideToUtf8(const wchar_t* data, int charCount) {
 
 struct WatchRecord {
     WatchedAssetEntry entry;
+    std::string watch_key;
     std::string rel_key;
     std::string root_key;
 };
@@ -228,6 +243,15 @@ class HotWatchManager {
 public:
     HotWatchManager() = default;
     ~HotWatchManager() {
+        if (g_process_detaching.load(std::memory_order_acquire)) {
+            enabled_.store(false, std::memory_order_release);
+            active_.store(false, std::memory_order_release);
+            thread_running_.store(false, std::memory_order_release);
+            if (worker_.joinable()) {
+                worker_.detach();
+            }
+            return;
+        }
         Stop();
     }
 
@@ -274,7 +298,7 @@ public:
     }
 
     void SetDebounceMs(std::uint64_t debounceMs) noexcept {
-        debounce_ms_.store(debounceMs, std::memory_order_release);
+        debounce_ms_.store((std::min)(debounceMs, kMaxDebounceMs), std::memory_order_release);
     }
 
     std::uint64_t GetDebounceMs() const noexcept {
@@ -487,6 +511,7 @@ public:
 
         const std::string relKey = ToLowerAscii(normRel);
         const std::string rootKey = CanonicalRootKey(canonRoot);
+        const std::string watchKey = MakeWatchKey(rootKey, relKey);
         std::string resolvedTarget(targetId);
         if (resolvedTarget.empty()) {
             resolvedTarget = normRel;
@@ -496,7 +521,7 @@ public:
         std::uint64_t waitGen = 0u;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            const bool isUpdate = (watches_.find(relKey) != watches_.end());
+            const bool isUpdate = (watches_.find(watchKey) != watches_.end());
             if (!isUpdate && watches_.size() >= kMaxWatchedAssets) {
                 if (outReason) *outReason = "watched asset limit reached";
                 return false;
@@ -513,10 +538,11 @@ public:
             rec.entry.abs_path = canonTarget;
             rec.entry.kind = resolvedKind;
             rec.entry.target_id = std::move(resolvedTarget);
+            rec.watch_key = watchKey;
             rec.rel_key = relKey;
             rec.root_key = rootKey;
 
-            watches_[relKey] = std::move(rec);
+            watches_[watchKey] = std::move(rec);
             RebuildWatchRootsLocked();
             watch_count_.store(watches_.size(), std::memory_order_release);
             const bool nowActive = enabled_.load(std::memory_order_relaxed) && !watches_.empty();
@@ -545,10 +571,19 @@ public:
         std::uint64_t waitGen = 0u;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (watches_.erase(relKey) == 0u) {
+            std::size_t removed = 0u;
+            for (auto it = watches_.begin(); it != watches_.end(); ) {
+                if (it->second.rel_key == relKey) {
+                    pending_dirty_.erase(it->first);
+                    it = watches_.erase(it);
+                    ++removed;
+                } else {
+                    ++it;
+                }
+            }
+            if (removed == 0u) {
                 return false;
             }
-            pending_dirty_.erase(relKey);
             RebuildWatchRootsLocked();
             watch_count_.store(watches_.size(), std::memory_order_release);
             const bool nowActive = enabled_.load(std::memory_order_relaxed) && !watches_.empty();
@@ -594,7 +629,10 @@ public:
             out.push_back(kv.second.entry);
         }
         std::sort(out.begin(), out.end(), [](const WatchedAssetEntry& a, const WatchedAssetEntry& b) {
-            return a.normalized_rel_path < b.normalized_rel_path;
+            if (a.normalized_rel_path != b.normalized_rel_path) {
+                return a.normalized_rel_path < b.normalized_rel_path;
+            }
+            return a.watch_root < b.watch_root;
         });
         return out;
     }
@@ -606,12 +644,14 @@ public:
         }
         const std::string relKey = ToLowerAscii(normRel);
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = watches_.find(relKey);
-        if (it == watches_.end()) {
-            return false;
+        bool matched = false;
+        for (const auto& kv : watches_) {
+            if (kv.second.rel_key == relKey) {
+                RecordDirtyLocked(kv.second, nowMs);
+                matched = true;
+            }
         }
-        RecordDirtyLocked(it->second, nowMs);
-        return true;
+        return matched;
     }
 
     std::size_t PollDirtyAssets(std::uint64_t nowMs, std::vector<DirtyAssetEvent>& out) {
@@ -620,6 +660,10 @@ public:
             return 0u;
         }
         const std::uint64_t debounce = debounce_ms_.load(std::memory_order_acquire);
+        const std::uint64_t starvationLimit =
+            (debounce <= (std::numeric_limits<std::uint64_t>::max() / 8u))
+                ? (debounce * 8u)
+                : std::numeric_limits<std::uint64_t>::max();
         std::size_t emitted = 0u;
 
         std::lock_guard<std::mutex> lock(mutex_);
@@ -631,7 +675,7 @@ public:
             const std::uint64_t sinceLast = (nowMs >= rec.last_event_ms) ? (nowMs - rec.last_event_ms) : 0u;
             const std::uint64_t sinceFirst = (nowMs >= rec.first_event_ms) ? (nowMs - rec.first_event_ms) : 0u;
             const bool debounceElapsed = (sinceLast >= debounce);
-            const bool starvationCap = (debounce > 0u && sinceFirst >= debounce * 8u);
+            const bool starvationCap = (debounce > 0u && sinceFirst >= starvationLimit);
             if (debounceElapsed || starvationCap) {
                 out.push_back(rec.ev);
                 ++emitted;
@@ -674,6 +718,16 @@ public:
     }
 
     void Stop() {
+        if (g_process_detaching.load(std::memory_order_acquire)) {
+            active_.store(false, std::memory_order_release);
+            thread_running_.store(false, std::memory_order_release);
+            if (worker_.joinable()) {
+                worker_.detach();
+            }
+            return;
+        }
+
+        std::lock_guard<std::mutex> lifeLock(lifecycle_mutex_);
         std::thread toJoin;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -747,7 +801,7 @@ private:
     }
 
     void RecordDirtyLocked(const WatchRecord& rec, std::uint64_t nowMs) {
-        auto it = pending_dirty_.find(rec.rel_key);
+        auto it = pending_dirty_.find(rec.watch_key);
         if (it == pending_dirty_.end()) {
             PendingDirtyRecord p{};
             p.ev.normalized_rel_path = rec.entry.normalized_rel_path;
@@ -758,7 +812,7 @@ private:
             p.ev.coalesced_count = 1u;
             p.first_event_ms = nowMs;
             p.last_event_ms = nowMs;
-            pending_dirty_.emplace(rec.rel_key, std::move(p));
+            pending_dirty_.emplace(rec.watch_key, std::move(p));
         } else {
             it->second.ev.abs_path = rec.entry.abs_path;
             it->second.ev.kind = rec.entry.kind;
@@ -771,6 +825,23 @@ private:
 
     void EnsureWatcherRunningAndSync(std::uint64_t targetGen) {
 #if defined(_WIN32)
+        if (g_process_detaching.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lifeLock(lifecycle_mutex_);
+
+        // Reap any previously exited watcher thread (e.g. after WAIT_FAILED) before respawning.
+        std::thread deadWorker;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (worker_.joinable() && !thread_running_.load(std::memory_order_acquire)) {
+                deadWorker = std::move(worker_);
+            }
+        }
+        if (deadWorker.joinable()) {
+            deadWorker.join();
+        }
+
         std::unique_lock<std::mutex> lock(mutex_);
         if (!active_.load(std::memory_order_relaxed)) {
             return;
@@ -784,6 +855,8 @@ private:
             }
             if (!reconfig_event_) {
                 reconfig_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            } else {
+                ResetEvent(reconfig_event_);
             }
             if (!stop_event_ || !reconfig_event_) {
                 if (stop_event_) { CloseHandle(stop_event_); stop_event_ = nullptr; }
@@ -946,12 +1019,17 @@ private:
         }
 
         std::vector<std::string> touchedRelKeys;
-        DWORD offset = 0u;
-        while (offset + offsetof(FILE_NOTIFY_INFORMATION, FileName) <= bytesTransferred) {
+        constexpr std::size_t kHeaderBytes = offsetof(FILE_NOTIFY_INFORMATION, FileName);
+        const std::size_t totalBytes = static_cast<std::size_t>(bytesTransferred);
+        std::size_t offset = 0u;
+        while (offset <= totalBytes && (totalBytes - offset) >= kHeaderBytes) {
+            if ((offset % alignof(FILE_NOTIFY_INFORMATION)) != 0u) {
+                break;
+            }
             const auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(rawBytes + offset);
-            const DWORD nameBytes = info->FileNameLength;
-            const DWORD endOfName = offset + static_cast<DWORD>(offsetof(FILE_NOTIFY_INFORMATION, FileName)) + nameBytes;
-            if (endOfName > bytesTransferred) {
+            const std::size_t nameBytes = static_cast<std::size_t>(info->FileNameLength);
+            const std::size_t availAfterHeader = totalBytes - offset - kHeaderBytes;
+            if (nameBytes > availAfterHeader || nameBytes > static_cast<std::size_t>(INT_MAX)) {
                 break;
             }
 
@@ -972,13 +1050,14 @@ private:
                 }
             }
 
-            if (info->NextEntryOffset == 0u) {
+            const std::size_t nextOff = static_cast<std::size_t>(info->NextEntryOffset);
+            if (nextOff == 0u) {
                 break;
             }
-            if (info->NextEntryOffset > bytesTransferred - offset) {
+            if (nextOff > totalBytes - offset) {
                 break;
             }
-            offset += info->NextEntryOffset;
+            offset += nextOff;
         }
 
         if (touchedRelKeys.empty()) {
@@ -987,8 +1066,9 @@ private:
 
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& relKey : touchedRelKeys) {
-            auto it = watches_.find(relKey);
-            if (it != watches_.end() && it->second.root_key == rootKey) {
+            const std::string watchKey = MakeWatchKey(rootKey, relKey);
+            auto it = watches_.find(watchKey);
+            if (it != watches_.end()) {
                 RecordDirtyLocked(it->second, nowMs);
             }
         }
@@ -1047,8 +1127,8 @@ private:
                     if (slot.io_event == signaledEv) {
                         DWORD bytesTransferred = 0u;
                         const BOOL ok = GetOverlappedResult(slot.dir_handle, &slot.ov, &bytesTransferred, FALSE);
-                        slot.pending = false;
                         if (ok) {
+                            slot.pending = false;
                             HandleNotifyBuffer(
                                 slot.root_key,
                                 reinterpret_cast<const std::uint8_t*>(slot.buffer.data()),
@@ -1060,6 +1140,13 @@ private:
                             }
                         } else {
                             const DWORD err = GetLastError();
+                            if (err == ERROR_IO_INCOMPLETE) {
+                                // Kernel still owns slot.ov and buffer; keep slot.pending = true and do not re-arm.
+                                std::this_thread::yield();
+                                ++it;
+                                continue;
+                            }
+                            slot.pending = false;
                             if (err == ERROR_OPERATION_ABORTED) {
                                 CloseRootSlot(slot);
                                 it = activeSlots.erase(it);
@@ -1082,11 +1169,15 @@ private:
         }
         activeSlots.clear();
 
-        thread_running_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            thread_running_.store(false, std::memory_order_release);
+        }
         ready_cv_.notify_all();
     }
 #endif
 
+    mutable std::mutex lifecycle_mutex_;
     mutable std::mutex mutex_;
     std::condition_variable ready_cv_;
 
@@ -1311,6 +1402,7 @@ HotWatchStats GetStats() { return Manager().GetStats(); }
 
 bool IsWatcherThreadRunning() noexcept { return Manager().IsWatcherThreadRunning(); }
 void Stop() { Manager().Stop(); }
+void NotifyProcessDetach() noexcept { g_process_detaching.store(true, std::memory_order_release); }
 void ResetAll() { Manager().ResetAll(); }
 
 } // namespace se::hotwatch

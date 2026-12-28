@@ -64,6 +64,7 @@ private:
 
     std::atomic<std::uint8_t> active_type_{0u};
     std::atomic<std::uint32_t> seq_{0u};
+    std::atomic<std::uint32_t> clear_gen_{0u};
     std::atomic_flag writer_lock_ = ATOMIC_FLAG_INIT;
 
     std::atomic<float> shared_b0_{1.0f};
@@ -74,6 +75,7 @@ private:
 
     // Audio-thread private state
     std::uint32_t local_seq_{0u};
+    std::uint32_t local_clear_gen_{0u};
     BiquadCoeffs local_coeffs_{};
     float z1_l_{0.0f};
     float z2_l_{0.0f};

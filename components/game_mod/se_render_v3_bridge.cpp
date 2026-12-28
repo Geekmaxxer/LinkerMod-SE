@@ -1,4 +1,6 @@
 #include "stdafx.h"
+#include "se_geom3d_bridge.hpp"
+#include "se_render_bridge.hpp"
 #include "se_render_v3_bridge.hpp"
 #include "se_script_vm.hpp"
 
@@ -12,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -50,9 +53,7 @@ const auto kCom_GetServerDObj = reinterpret_cast<Com_GetServerDObj_t>(0x0047E340
 const auto kDObjGetBoneIndex = reinterpret_cast<DObjGetBoneIndex_t>(0x005F8A90u);
 const auto kSL_FindLowercaseString = reinterpret_cast<SL_FindLowercaseString_t>(0x0055ABF0u);
 
-constexpr std::uintptr_t kClientKeyCatchersAddr = 0x02910160u;
 constexpr std::uintptr_t kClientConnStateAddr = 0x02910164u;
-constexpr std::uint32_t kKeyCatchUiMask = 0x10u;
 constexpr std::uintptr_t kCgArrayPtrAddr = 0x02FF5354u;
 constexpr std::size_t kCgExtraCamEntityOffset = 0xA46CCu;
 constexpr int kEntityNumNone = 1023;
@@ -352,10 +353,10 @@ static int TryReadBoneOriginSeh(int entNum, std::uint16_t tagAtom, const float e
         const float* t = mats[boneIdx].trans;
         if (!IsFinite3Raw(t)) return 0;
 
-        const float dx = t[0] - entOrg[0];
-        const float dy = t[1] - entOrg[1];
-        const float dz = t[2] - entOrg[2];
-        const float distSq = dx * dx + dy * dy + dz * dz;
+        const float deltaX = t[0] - entOrg[0];
+        const float deltaY = t[1] - entOrg[1];
+        const float deltaZ = t[2] - entOrg[2];
+        const float distSq = deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ;
         if (distSq <= 180.0f * 180.0f && (t[0] != 0.0f || t[1] != 0.0f || t[2] != 0.0f)) {
             outOrigin[0] = t[0];
             outOrigin[1] = t[1];
@@ -528,16 +529,6 @@ void SyncCameraImageBindLocked(const se::rtt::CameraState& cam, RttGpuEntry& ent
     img->levelCount = 1;
 }
 
-bool IsActiveGameplayForRttOverlays() {
-    const int connState = *reinterpret_cast<const int*>(kClientConnStateAddr);
-    if (connState != 10) return false;
-    const std::uint32_t keyCatchers = *reinterpret_cast<const std::uint32_t*>(kClientKeyCatchersAddr);
-    if ((keyCatchers & kKeyCatchUiMask) != 0u) return false;
-    dvar_s* clPaused = Dvar_FindVar("cl_paused");
-    if (clPaused && clPaused->current.integer != 0) return false;
-    return true;
-}
-
 void DrawCameraOverlayQuad(IDirect3DDevice9* dev, float x, float y, float w, float h,
                            float alpha, IDirect3DTexture9* tex) {
     if (!dev || !tex || w <= 0.0f || h <= 0.0f || alpha <= 0.0f) return;
@@ -583,10 +574,23 @@ void DrawCameraOverlayQuad(IDirect3DDevice9* dev, float x, float y, float w, flo
 // Script Argument Helpers
 // =========================================================================
 
+int SafeFloatToInt(float v, int defVal) {
+    if (!std::isfinite(v)) return defVal;
+    const double d = static_cast<double>(v);
+    constexpr double kMaxI = static_cast<double>((std::numeric_limits<int>::max)());
+    constexpr double kMinI = static_cast<double>((std::numeric_limits<int>::min)());
+    if (d >= kMaxI) return (std::numeric_limits<int>::max)();
+    if (d <= kMinI) return (std::numeric_limits<int>::min)();
+    return static_cast<int>(d);
+}
+
 float ReadNumArg(scriptInstance_t inst, unsigned int idx, float defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        return std::isfinite(v) ? v : defVal;
+    }
     if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
     return defVal;
 }
@@ -595,21 +599,53 @@ int ReadIntArg(scriptInstance_t inst, unsigned int idx, int defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), defVal);
     return defVal;
+}
+
+const char* ReadStringArgSafe(scriptInstance_t inst, unsigned int idx) {
+    if (se::vm::GetNumParam(inst) <= idx) return nullptr;
+    const int t = se::vm::GetType(idx, inst);
+    if (t != se::vm::kVarString && t != se::vm::kVarIString) return nullptr;
+    return se::vm::GetString(idx, inst);
+}
+
+bool ReadVec3ArgSafe(scriptInstance_t inst, unsigned int idx, float outVec[3]) {
+    if (se::vm::GetNumParam(inst) <= idx ||
+        se::vm::GetType(idx, inst) != se::vm::kVarVector) {
+        return false;
+    }
+    se::vm::GetVector(idx, outVec, inst);
+    return IsFinite3Raw(outVec);
 }
 
 int ReadEntNumArg(scriptInstance_t inst, unsigned int idx) {
     if (se::vm::GetNumParam(inst) <= idx) return -1;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) {
-        return se::vm::GetInt(idx, inst);
+        const int entNum = se::vm::GetInt(idx, inst);
+        if (entNum < 0 || entNum >= MAX_GENTITIES) return -1;
+        if (inst == SCRIPTINSTANCE_SERVER) {
+            const auto* gent = reinterpret_cast<const std::uint8_t*>(&g_entities[entNum]);
+            if (gent[0xDDu] == 0u) return -1;
+        }
+        return entNum;
     }
     if (t == se::vm::kVarPointer) {
-        const scr_entref_t ref = se::vm::GetEntityRef(idx, inst);
-        if (ref.classnum == 0u) {
-            return static_cast<int>(ref.entnum);
+        const unsigned int objId = se::vm::GetObject(idx, inst);
+        if (objId == 0u || se::vm::GetObjectType(inst, objId) != se::vm::kObjTypeEntity) {
+            return -1;
         }
+        const scr_entref_t ref = se::vm::GetEntityRef(idx, inst);
+        if (ref.classnum != 0u || ref.entnum >= MAX_GENTITIES) {
+            return -1;
+        }
+        const int entNum = static_cast<int>(ref.entnum);
+        if (inst == SCRIPTINSTANCE_SERVER) {
+            const auto* gent = reinterpret_cast<const std::uint8_t*>(&g_entities[entNum]);
+            if (gent[0xDDu] == 0u) return -1;
+        }
+        return entNum;
     }
     return -1;
 }
@@ -620,120 +656,119 @@ int ReadEntNumArg(scriptInstance_t inst, unsigned int idx) {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_CreateCameraRT() {
-    if (se::vm::GetNumParam(Inst) < 4 || se::vm::GetType(0, Inst) != se::vm::kVarString) {
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    if (se::vm::GetNumParam(Inst) < 4 || !id || !*id) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const int width = ReadIntArg(Inst, 1, 256);
-    const int height = ReadIntArg(Inst, 2, 256);
-    const float fov = ReadNumArg(Inst, 3, se::rtt::kDefaultFov);
-    const int fpsLimit = ReadIntArg(Inst, 4, 0);
-    const bool ok = (id != nullptr) && se::rtt::CreateCamera(id, width, height, fov, fpsLimit);
+    const int width = ReadIntArg(Inst, 1u, 256);
+    const int height = ReadIntArg(Inst, 2u, 256);
+    const float fov = ReadNumArg(Inst, 3u, se::rtt::kDefaultFov);
+    const int fpsLimit = ReadIntArg(Inst, 4u, 0);
+    const bool ok = se::rtt::CreateCamera(id, width, height, fov, fpsLimit);
     se::vm::AddInt(ok ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetCameraRTPose() {
-    if (se::vm::GetNumParam(Inst) < 3 ||
-        se::vm::GetType(0, Inst) != se::vm::kVarString ||
-        se::vm::GetType(1, Inst) != se::vm::kVarVector ||
-        se::vm::GetType(2, Inst) != se::vm::kVarVector) {
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    float origin[3]{};
+    float angles[3]{};
+    if (se::vm::GetNumParam(Inst) < 3 || !id || !*id ||
+        !ReadVec3ArgSafe(Inst, 1u, origin) ||
+        !ReadVec3ArgSafe(Inst, 2u, angles)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    float origin[3]{};
-    float angles[3]{};
-    se::vm::GetVector(1, origin, Inst);
-    se::vm::GetVector(2, angles, Inst);
 
     bool hasFov = false;
     float fov = se::rtt::kDefaultFov;
     if (se::vm::GetNumParam(Inst) >= 4) {
-        const int t = se::vm::GetType(3, Inst);
+        const int t = se::vm::GetType(3u, Inst);
         if (t == se::vm::kVarFloat || t == se::vm::kVarInteger) {
-            hasFov = true;
-            fov = ReadNumArg(Inst, 3, se::rtt::kDefaultFov);
+            const float candidate = ReadNumArg(Inst, 3u, se::rtt::kDefaultFov);
+            if (std::isfinite(candidate)) {
+                hasFov = true;
+                fov = candidate;
+            }
         }
     }
-    const bool ok = (id != nullptr) && se::rtt::SetPose(id, origin, angles, hasFov, fov);
+    const bool ok = se::rtt::SetPose(id, origin, angles, hasFov, fov);
     se::vm::AddInt(ok ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_AttachCameraRT() {
-    if (se::vm::GetNumParam(Inst) < 2 || se::vm::GetType(0, Inst) != se::vm::kVarString) {
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    if (se::vm::GetNumParam(Inst) < 2 || !id || !*id) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const int entNum = ReadEntNumArg(Inst, 1);
-    const char* tagName = "";
-    if (se::vm::GetNumParam(Inst) >= 3 && se::vm::GetType(2, Inst) == se::vm::kVarString) {
-        const char* s = se::vm::GetString(2, Inst);
-        if (s) tagName = s;
+    const int entNum = ReadEntNumArg(Inst, 1u);
+    if (entNum < 0) {
+        se::vm::AddInt(0, Inst);
+        return;
     }
+    const char* tagName = ReadStringArgSafe(Inst, 2u);
+    if (!tagName) tagName = "";
 
     float offset[3]{0.0f, 0.0f, 0.0f};
     const float* offsetPtr = nullptr;
-    if (se::vm::GetNumParam(Inst) >= 4 && se::vm::GetType(3, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(3, offset, Inst);
+    if (ReadVec3ArgSafe(Inst, 3u, offset)) {
         offsetPtr = offset;
     }
 
     float angles[3]{0.0f, 0.0f, 0.0f};
     const float* anglesPtr = nullptr;
-    if (se::vm::GetNumParam(Inst) >= 5 && se::vm::GetType(4, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(4, angles, Inst);
+    if (ReadVec3ArgSafe(Inst, 4u, angles)) {
         anglesPtr = angles;
     }
 
-    const bool ok = (id != nullptr) && se::rtt::AttachCamera(id, entNum, tagName, offsetPtr, anglesPtr);
+    const bool ok = se::rtt::AttachCamera(id, entNum, tagName, offsetPtr, anglesPtr);
     se::vm::AddInt(ok ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_BindCameraRTToImage() {
-    if (se::vm::GetNumParam(Inst) < 1 || se::vm::GetType(0, Inst) != se::vm::kVarString) {
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    if (!id || !*id) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const char* targetImg = "";
-    if (se::vm::GetNumParam(Inst) >= 2 && se::vm::GetType(1, Inst) == se::vm::kVarString) {
-        const char* s = se::vm::GetString(1, Inst);
-        if (s) targetImg = s;
-    }
-    const bool ok = (id != nullptr) && se::rtt::BindToImage(id, targetImg);
+    const char* targetImg = ReadStringArgSafe(Inst, 1u);
+    if (!targetImg) targetImg = "";
+    const bool ok = se::rtt::BindToImage(id, targetImg);
     se::vm::AddInt(ok ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_OverlayCameraRT() {
-    if (se::vm::GetNumParam(Inst) < 5 || se::vm::GetType(0, Inst) != se::vm::kVarString) {
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    if (se::vm::GetNumParam(Inst) < 5 || !id || !*id) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const float x = ReadNumArg(Inst, 1, 0.0f);
-    const float y = ReadNumArg(Inst, 2, 0.0f);
-    const float w = ReadNumArg(Inst, 3, 0.0f);
-    const float h = ReadNumArg(Inst, 4, 0.0f);
-    const float alpha = ReadNumArg(Inst, 5, 1.0f);
-    const int zOrder = ReadIntArg(Inst, 6, 0);
-    const bool ok = (id != nullptr) && se::rtt::SetOverlay(id, x, y, w, h, alpha, zOrder);
+    const float x = ReadNumArg(Inst, 1u, 0.0f);
+    const float y = ReadNumArg(Inst, 2u, 0.0f);
+    const float w = ReadNumArg(Inst, 3u, 0.0f);
+    const float h = ReadNumArg(Inst, 4u, 0.0f);
+    const float alpha = ReadNumArg(Inst, 5u, 1.0f);
+    const int zOrder = ReadIntArg(Inst, 6u, 0);
+    const bool ok = se::rtt::SetOverlay(id, x, y, w, h, alpha, zOrder);
     se::vm::AddInt(ok ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_DestroyCameraRT() {
-    if (se::vm::GetNumParam(Inst) < 1 || se::vm::GetType(0, Inst) != se::vm::kVarString) {
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    if (!id || !*id) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const bool ok = (id != nullptr) && se::rtt::DestroyCamera(id);
+    const bool ok = se::rtt::DestroyCamera(id);
+    if (ok && !se::rtt::HasActiveCameras()) {
+        g_pendingGpuCleanup.store(true, std::memory_order_release);
+    }
     se::vm::AddInt(ok ? 1 : 0, Inst);
 }
 
@@ -741,11 +776,9 @@ template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_GetCameraRTStats() {
     se::rtt::CameraState snap{};
     bool found = false;
-    if (se::vm::GetNumParam(Inst) >= 1 && se::vm::GetType(0, Inst) == se::vm::kVarString) {
-        const char* id = se::vm::GetString(0, Inst);
-        if (id && *id) {
-            found = se::rtt::GetCameraSnapshot(id, snap);
-        }
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    if (id && *id) {
+        found = se::rtt::GetCameraSnapshot(id, snap);
     }
     const int extraCamReady = g_extraCamVerified.load(std::memory_order_acquire)
         ? QueryExtraCamReadySeh()
@@ -900,22 +933,29 @@ void SE_RttSubmitExtraCamOnMainFrame(const void* mainRefdefPtr, std::uint64_t no
     }
 }
 
+bool SE_RttNeedsPresentWork() noexcept {
+    return se::rtt::HasActiveCameras() ||
+           g_hasGpuResources.load(std::memory_order_acquire) ||
+           g_pendingGpuCleanup.load(std::memory_order_acquire);
+}
+
 void SE_RttCaptureAndDrawOnPresent(IDirect3DDevice9* dev) {
     if (!dev || g_deviceLost.load(std::memory_order_acquire)) {
         return;
     }
 
-    // Lock-free fast-path when dormant and no stale GPU resources remain.
-    if (!se::rtt::HasActiveCameras() && !g_hasGpuResources.load(std::memory_order_acquire)) {
+    // Lock-free fast-path when dormant and no stale GPU resources or pending cleanups remain.
+    if (!SE_RttNeedsPresentWork()) {
         return;
     }
 
     const std::uint64_t currentEpoch = se::rtt::GetResetEpoch();
     const bool needCleanup = g_pendingGpuCleanup.exchange(false, std::memory_order_acq_rel);
+    const bool hasActive = se::rtt::HasActiveCameras();
 
     {
         std::lock_guard<std::mutex> lock(g_gpuMutex);
-        if (needCleanup || currentEpoch != g_lastObservedResetEpoch ||
+        if (needCleanup || !hasActive || currentEpoch != g_lastObservedResetEpoch ||
             (g_boundDevice != nullptr && g_boundDevice != dev)) {
             ReleaseAllRttGpuResourcesLocked();
             g_lastObservedResetEpoch = currentEpoch;
@@ -923,7 +963,7 @@ void SE_RttCaptureAndDrawOnPresent(IDirect3DDevice9* dev) {
         g_boundDevice = dev;
     }
 
-    if (!se::rtt::HasActiveCameras()) {
+    if (!hasActive) {
         return;
     }
 
@@ -954,7 +994,7 @@ void SE_RttCaptureAndDrawOnPresent(IDirect3DDevice9* dev) {
     std::vector<PendingOverlayDraw> overlayDraws;
 
     {
-        std::lock_guard<std::mutex> lock(g_gpuMutex);
+        std::unique_lock<std::mutex> lock(g_gpuMutex);
 
         // 1. Prune GPU textures / GfxImage bindings for cameras that were destroyed.
         for (auto it = g_camGpu.begin(); it != g_camGpu.end(); ) {
@@ -1004,7 +1044,38 @@ void SE_RttCaptureAndDrawOnPresent(IDirect3DDevice9* dev) {
             }
         }
 
-        // 3. Synchronize SE_BindCameraRTToImage bindings & gather active overlay quads.
+        // 3a. Collect any newly requested GfxImage targets so we can evict competing swappers
+        // outside g_gpuMutex (L5-02 mutual exclusion, zero lock-order inversion).
+        std::vector<GfxImage*> newBindTargets;
+        for (const auto& cam : cameras) {
+            if (cam.boundImageName.empty()) continue;
+            const std::string key = se::rtt::NormalizeCameraKey(cam.id);
+            auto gpuIt = g_camGpu.find(key);
+            if (gpuIt == g_camGpu.end() || !gpuIt->second.tex || !gpuIt->second.hasValidCapture) {
+                continue;
+            }
+            if (gpuIt->second.bound.active &&
+                gpuIt->second.bound.assetName == cam.boundImageName &&
+                gpuIt->second.bound.gfxImage != nullptr) {
+                continue;
+            }
+            XAssetHeader hdr = kDB_FindXAssetHeader(ASSET_TYPE_IMAGE, cam.boundImageName.c_str(), false, 0);
+            if (hdr.image && hdr.image->name && hdr.image->name[0] != '$') {
+                newBindTargets.push_back(hdr.image);
+            }
+        }
+
+        // Temporarily release g_gpuMutex while evicting competing GfxImage owners.
+        if (!newBindTargets.empty()) {
+            lock.unlock();
+            for (GfxImage* targetImg : newBindTargets) {
+                SE_RenderRestoreSwappedImageIfOwned(targetImg);
+                SE_Geom3dRestoreAnimatedImageIfOwned(targetImg);
+            }
+            lock.lock();
+        }
+
+        // 3b. Synchronize SE_BindCameraRTToImage bindings & gather active overlay quads.
         for (const auto& cam : cameras) {
             const std::string key = se::rtt::NormalizeCameraKey(cam.id);
             auto gpuIt = g_camGpu.find(key);
@@ -1035,7 +1106,7 @@ void SE_RttCaptureAndDrawOnPresent(IDirect3DDevice9* dev) {
     }
 
     // 4. Draw SE_OverlayCameraRT quads sorted by zOrder ascending.
-    if (overlayDraws.empty() || !IsActiveGameplayForRttOverlays()) {
+    if (overlayDraws.empty() || !SE_IsActiveGameplayForOverlays()) {
         return;
     }
 
@@ -1127,6 +1198,25 @@ void SE_RttOnImageRelease(GfxImage* image) {
         if (kv.second.bound.active && kv.second.bound.gfxImage == image) {
             RestoreBoundImageLocked(kv.second.bound);
         }
+    }
+}
+
+void SE_RttRestoreBoundImageIfOwned(GfxImage* image) {
+    if (!image || !g_hasGpuResources.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<std::string> evictedCamKeys;
+    {
+        std::lock_guard<std::mutex> lock(g_gpuMutex);
+        for (auto& kv : g_camGpu) {
+            if (kv.second.bound.active && kv.second.bound.gfxImage == image) {
+                RestoreBoundImageLocked(kv.second.bound);
+                evictedCamKeys.push_back(kv.first);
+            }
+        }
+    }
+    for (const auto& camKey : evictedCamKeys) {
+        se::rtt::BindToImage(camKey, "");
     }
 }
 

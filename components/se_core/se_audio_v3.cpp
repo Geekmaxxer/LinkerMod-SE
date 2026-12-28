@@ -24,7 +24,11 @@ inline bool IsFiniteVec3(const float v[3]) noexcept {
 }
 
 inline float FlushDenormal(float v) noexcept {
-    return (std::fabs(v) < kDenormalEps) ? 0.0f : v;
+    return (!std::isfinite(v) || std::fabs(v) < kDenormalEps) ? 0.0f : v;
+}
+
+inline float SanitizeSample(float v) noexcept {
+    return std::isfinite(v) ? v : 0.0f;
 }
 
 inline float SmoothLogCutoff(float currentHz, float targetHz, float alpha) noexcept {
@@ -329,6 +333,7 @@ bool SetVoiceBasePitch(std::uint32_t handle, float basePitch) noexcept {
     auto& tbl = Table();
     if (tbl.active_count.load(std::memory_order_acquire) == 0u) return false;
 
+    SpinLockGuard lock(tbl.config_lock);
     const int idx = tbl.FindSlotLockFree(handle);
     if (idx < 0) return false;
     const float safePitch = ClampF(basePitch, 0.1f, 4.0f, 1.0f);
@@ -467,7 +472,7 @@ bool UpdateVoiceGeometry(std::uint32_t handle,
         const float distSq = dx * dx + dy * dy + dz * dz;
 
         float rawVRel = 0.0f;
-        if (!teleported && distSq > 1e-6f) {
+        if (!teleported && std::isfinite(distSq) && distSq > 1e-6f) {
             const float invDist = 1.0f / std::sqrt(distSq);
             const float relVx = vvx - lvx;
             const float relVy = vvy - lvy;
@@ -603,17 +608,21 @@ void ProcessVoiceAudioBlock(std::uint32_t handle,
             for (std::size_t i = 0u; i < sub; ++i) {
                 const std::size_t sIdx = (pos + i) * 2u;
 
-                const float inL = interleavedStereo[sIdx];
-                const float outL = b0 * inL + z1L;
+                const float inL = SanitizeSample(interleavedStereo[sIdx]);
+                float outL = b0 * inL + z1L;
+                if (!std::isfinite(outL)) outL = 0.0f;
                 z1L = FlushDenormal(b1 * inL - a1 * outL + z2L);
                 z2L = FlushDenormal(b2 * inL - a2 * outL);
-                interleavedStereo[sIdx] = outL * g;
+                const float scaledL = outL * g;
+                interleavedStereo[sIdx] = std::isfinite(scaledL) ? scaledL : 0.0f;
 
-                const float inR = interleavedStereo[sIdx + 1u];
-                const float outR = b0 * inR + z1R;
+                const float inR = SanitizeSample(interleavedStereo[sIdx + 1u]);
+                float outR = b0 * inR + z1R;
+                if (!std::isfinite(outR)) outR = 0.0f;
                 z1R = FlushDenormal(b1 * inR - a1 * outR + z2R);
                 z2R = FlushDenormal(b2 * inR - a2 * outR);
-                interleavedStereo[sIdx + 1u] = outR * g;
+                const float scaledR = outR * g;
+                interleavedStereo[sIdx + 1u] = std::isfinite(scaledR) ? scaledR : 0.0f;
 
                 g += gainStep;
             }
@@ -626,8 +635,10 @@ void ProcessVoiceAudioBlock(std::uint32_t handle,
                 float g = curGain;
                 for (std::size_t i = 0u; i < sub; ++i) {
                     const std::size_t sIdx = (pos + i) * 2u;
-                    interleavedStereo[sIdx] *= g;
-                    interleavedStereo[sIdx + 1u] *= g;
+                    const float scaledL = SanitizeSample(interleavedStereo[sIdx]) * g;
+                    const float scaledR = SanitizeSample(interleavedStereo[sIdx + 1u]) * g;
+                    interleavedStereo[sIdx] = std::isfinite(scaledL) ? scaledL : 0.0f;
+                    interleavedStereo[sIdx + 1u] = std::isfinite(scaledR) ? scaledR : 0.0f;
                     g += gainStep;
                 }
             }

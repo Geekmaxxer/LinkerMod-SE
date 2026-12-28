@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -80,7 +81,9 @@ se::PatchGuard g_profilerPatchGuard;
 dvar_s* g_seProfilerDvar = nullptr;
 bool g_profilerHooksInstalled = false;
 bool g_profilerCommandsRegistered = false;
-bool g_lastDvarEnabled = false;
+std::atomic<bool> g_lastDvarEnabled{false};
+std::atomic<bool> g_pendingDvarSyncFromUi{false};
+std::atomic<bool> g_pendingDvarValueFromUi{false};
 
 bool g_v3SetClientPoseVerified = false;
 bool g_v3TempEntVerified = false;
@@ -171,20 +174,34 @@ void EnsureProfilerDvar() {
     }
 }
 
+void RequestProfilerDvarSyncFromUi(bool active) {
+    g_pendingDvarValueFromUi.store(active, std::memory_order_relaxed);
+    g_pendingDvarSyncFromUi.store(true, std::memory_order_release);
+}
+
 void SyncProfilerDvarFromEngine(bool active) {
+    // Game-thread only: never call retail Dvar_SetBool from the D3D9 render thread.
+    g_pendingDvarSyncFromUi.store(false, std::memory_order_release);
     EnsureProfilerDvar();
-    g_lastDvarEnabled = active;
+    g_lastDvarEnabled.store(active, std::memory_order_release);
     if (g_seProfilerDvar && g_seProfilerDvar->current.enabled != active) {
         Dvar_SetBool(g_seProfilerDvar, active);
     }
 }
 
 void SyncEngineFromProfilerDvar() {
+    // Game-thread only: drain deferred UI requests before polling console DVAR edits.
+    if (g_pendingDvarSyncFromUi.exchange(false, std::memory_order_acq_rel)) {
+        const bool desired = g_pendingDvarValueFromUi.load(std::memory_order_acquire);
+        SyncProfilerDvarFromEngine(desired);
+        return;
+    }
+
     EnsureProfilerDvar();
     if (!g_seProfilerDvar) return;
     const bool dvarEnabled = g_seProfilerDvar->current.enabled;
-    if (dvarEnabled != g_lastDvarEnabled) {
-        g_lastDvarEnabled = dvarEnabled;
+    const bool prevEnabled = g_lastDvarEnabled.exchange(dvarEnabled, std::memory_order_acq_rel);
+    if (dvarEnabled != prevEnabled) {
         if (dvarEnabled) {
             se::profiler::StartProfiling();
         } else {
@@ -383,20 +400,68 @@ void __declspec(naked) mfh_VM_Profiler_OpWatchdogPop() {
 // GSC / CSC Parameter Helpers
 // =========================================================================
 
-float ReadFloatParam(scriptInstance_t inst, unsigned int idx, float defVal) {
-    if (idx >= se::vm::GetNumParam(inst)) return defVal;
+bool IsFiniteVec3(const float v[3]) noexcept {
+    return v != nullptr && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+int SafeFloatToInt(float v, int defVal) noexcept {
+    if (!std::isfinite(v)) return defVal;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
+bool TryReadFiniteFloatParam(scriptInstance_t inst, unsigned int idx, float& outVal) {
+    if (idx >= se::vm::GetNumParam(inst)) return false;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
-    if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
-    return defVal;
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(v)) return false;
+        outVal = v;
+        return true;
+    }
+    if (t == se::vm::kVarInteger) {
+        outVal = static_cast<float>(se::vm::GetInt(idx, inst));
+        return true;
+    }
+    return false;
+}
+
+bool ReadOptionalFiniteFloatParam(scriptInstance_t inst, unsigned int idx, float defVal, float& outVal) {
+    if (idx >= se::vm::GetNumParam(inst) || se::vm::GetType(idx, inst) == se::vm::kVarUndefined) {
+        outVal = defVal;
+        return true;
+    }
+    return TryReadFiniteFloatParam(inst, idx, outVal);
 }
 
 int ReadIntParam(scriptInstance_t inst, unsigned int idx, int defVal) {
     if (idx >= se::vm::GetNumParam(inst)) return defVal;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), defVal);
     return defVal;
+}
+
+bool TryReadIntParam(scriptInstance_t inst, unsigned int idx, int& outVal) {
+    if (idx >= se::vm::GetNumParam(inst)) return false;
+    const int t = se::vm::GetType(idx, inst);
+    if (t == se::vm::kVarInteger) {
+        outVal = se::vm::GetInt(idx, inst);
+        return true;
+    }
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(v)) return false;
+        outVal = SafeFloatToInt(v, 0);
+        return true;
+    }
+    return false;
 }
 
 std::string ReadStringParam(scriptInstance_t inst, unsigned int idx, const char* defVal = "") {
@@ -413,7 +478,7 @@ bool ReadVec3Param(scriptInstance_t inst, unsigned int idx, float outVec[3]) {
     if (idx >= se::vm::GetNumParam(inst)) return false;
     if (se::vm::GetType(idx, inst) != se::vm::kVarVector) return false;
     se::vm::GetVector(idx, outVec, inst);
-    return true;
+    return IsFiniteVec3(outVec);
 }
 
 // =========================================================================
@@ -474,16 +539,36 @@ void __cdecl Builtin_SE_ProfileGetReport() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_FreecamSetEnabled() {
-    if (se::vm::GetNumParam(Inst) < 1u) {
+    const unsigned int argc = se::vm::GetNumParam(Inst);
+    int enabledInt = 0;
+    if (!TryReadIntParam(Inst, 0u, enabledInt)) {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const bool enabled = ReadIntParam(Inst, 0u, 0) != 0;
+    const bool enabled = (enabledInt != 0);
     float origin[3]{0.0f, 0.0f, 0.0f};
     float angles[3]{0.0f, 0.0f, 0.0f};
-    const bool hasOrigin = ReadVec3Param(Inst, 1u, origin);
-    const bool hasAngles = ReadVec3Param(Inst, 2u, angles);
-    const float fov = ReadFloatParam(Inst, 3u, -1.0f);
+    bool hasOrigin = false;
+    bool hasAngles = false;
+    if (argc >= 2u && se::vm::GetType(1u, Inst) != se::vm::kVarUndefined) {
+        if (!ReadVec3Param(Inst, 1u, origin)) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
+        hasOrigin = true;
+    }
+    if (argc >= 3u && se::vm::GetType(2u, Inst) != se::vm::kVarUndefined) {
+        if (!ReadVec3Param(Inst, 2u, angles)) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
+        hasAngles = true;
+    }
+    float fov = -1.0f;
+    if (!ReadOptionalFiniteFloatParam(Inst, 3u, -1.0f, fov)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
 
     se::profiler::SetFreecamEnabled(enabled,
                                     hasOrigin ? origin : nullptr,
@@ -500,8 +585,13 @@ void __cdecl Builtin_SE_FreecamAddSplinePoint() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const float fov = ReadFloatParam(Inst, 2u, 65.0f);
-    const float timeSec = ReadFloatParam(Inst, 3u, 0.0f);
+    float fov = 65.0f;
+    float timeSec = 0.0f;
+    if (!ReadOptionalFiniteFloatParam(Inst, 2u, 65.0f, fov) ||
+        !ReadOptionalFiniteFloatParam(Inst, 3u, 0.0f, timeSec)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
     const bool ok = se::profiler::AddSplinePoint(origin, angles, fov, timeSec);
     se::vm::AddBool(ok, Inst);
 }
@@ -778,18 +868,18 @@ void SE_ProfilerRenderImGuiTab() {
         return;
     }
 
-    SyncEngineFromProfilerDvar();
-
+    // Do NOT call retail Dvar_SetBool / Dvar_RegisterBool on the D3D9 render thread;
+    // defer DVAR sync to the game thread in SE_ProfilerOnFrameEnd().
     const bool active = se::profiler::IsProfiling();
     if (active) {
         if (ImGui::Button("Stop Profiling")) {
             se::profiler::StopProfiling();
-            SyncProfilerDvarFromEngine(false);
+            RequestProfilerDvarSyncFromUi(false);
         }
     } else {
         if (ImGui::Button("Start Profiling")) {
             se::profiler::StartProfiling();
-            SyncProfilerDvarFromEngine(true);
+            RequestProfilerDvarSyncFromUi(true);
         }
     }
     ImGui::SameLine();
@@ -910,6 +1000,9 @@ int LMSE_CALL SE_DebugApi_SetEntityPose(int32_t entNum, const float origin[3], c
     if (entNum < 0 || entNum >= MAX_GENTITIES || (!origin && !angles)) {
         return 0;
     }
+    if ((origin && !IsFiniteVec3(origin)) || (angles && !IsFiniteVec3(angles))) {
+        return 0;
+    }
     const int svState = *reinterpret_cast<const int*>(kSvStateAddr);
     if (svState != 2) {
         return 0;
@@ -973,7 +1066,7 @@ int LMSE_CALL SE_DebugApi_SetEntityModel(int32_t entNum, const char* modelName) 
 }
 
 int32_t LMSE_CALL SE_DebugApi_SpawnTempEntity(const float origin[3], int32_t eventId, uint32_t eventParm) {
-    if (!origin || eventId < 0 || !g_v3TempEntVerified) {
+    if (!origin || !IsFiniteVec3(origin) || eventId < 0 || !g_v3TempEntVerified) {
         return -1;
     }
     const int svState = *reinterpret_cast<const int*>(kSvStateAddr);
@@ -1033,7 +1126,8 @@ int LMSE_CALL SE_DebugApi_DeleteEntity(int32_t entNum) {
 }
 
 int LMSE_CALL SE_DebugApi_TriggerFx(const char* fxName, const float origin[3], const float angles[3]) {
-    if (!fxName || !*fxName || !origin || !g_v3FxVerified) {
+    if (!fxName || !*fxName || !origin || !IsFiniteVec3(origin) ||
+        (angles && !IsFiniteVec3(angles)) || !g_v3FxVerified) {
         return 0;
     }
 
@@ -1073,6 +1167,9 @@ int LMSE_CALL SE_DebugApi_PlaySoundAlias(const char* aliasName, const float orig
     }
 
     if (origin != nullptr) {
+        if (!IsFiniteVec3(origin)) {
+            return 0;
+        }
         kCG_PlaySoundAliasByNameWld(0, origin, 0, 0, 1.0f, aliasName);
         return 1;
     }

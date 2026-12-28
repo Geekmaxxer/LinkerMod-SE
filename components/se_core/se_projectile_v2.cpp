@@ -11,6 +11,7 @@ namespace se::proj_v2 {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
+constexpr float kMaxStepDtSec = 1.0f;
 constexpr std::size_t kWeaponEventCount = static_cast<std::size_t>(WeaponEventKind::Count);
 
 bool IsValidEntNum(int entNum) {
@@ -41,7 +42,7 @@ void Cross3(const float a[3], const float b[3], float out[3]) {
 }
 
 float Length3(const float v[3]) {
-    return std::sqrt(Dot3(v, v));
+    return std::hypot(v[0], v[1], v[2]);
 }
 
 bool Normalize3(const float in[3], float out[3]) {
@@ -210,6 +211,7 @@ bool StepProjectile(int entNum,
         !std::isfinite(dtSec) || dtSec <= 0.0f) {
         return false;
     }
+    const float stepDt = (std::min)(dtSec, kMaxStepDtSec);
     if (targetPosValid && !IsFiniteVec3(targetPos)) {
         targetPosValid = false;
     }
@@ -231,7 +233,10 @@ bool StepProjectile(int entNum,
     float curVel[3]{vel[0], vel[1], vel[2]};
 
     // 1. Custom gravity integration
-    curVel[2] -= rec.spec.baseGravity * rec.spec.gravityScale * dtSec;
+    curVel[2] -= rec.spec.baseGravity * rec.spec.gravityScale * stepDt;
+    if (!IsFiniteVec3(curVel)) {
+        return false;
+    }
 
     // 2. Smooth homing steering toward targetPos at homingTurnRateDeg
     if (targetPosValid && rec.spec.homingTurnRateDeg > 0.0f) {
@@ -242,55 +247,65 @@ bool StepProjectile(int entNum,
         };
         const float distToTarget = Length3(toTarget);
         const float speed = Length3(curVel);
-        if (distToTarget > 1e-4f && speed > 1e-4f) {
+        if (std::isfinite(distToTarget) && distToTarget > 1e-4f &&
+            std::isfinite(speed) && speed > 1e-4f) {
             float curDir[3]{};
             float desDir[3]{};
-            Normalize3(curVel, curDir);
-            Normalize3(toTarget, desDir);
+            if (Normalize3(curVel, curDir) && Normalize3(toTarget, desDir)) {
+                const float cosAngle = ClampFloat(Dot3(curDir, desDir), -1.0f, 1.0f);
+                const float angleRad = std::acos(cosAngle);
+                const float maxTurnRad = rec.spec.homingTurnRateDeg * (kPi / 180.0f) * stepDt;
 
-            const float cosAngle = ClampFloat(Dot3(curDir, desDir), -1.0f, 1.0f);
-            const float angleRad = std::acos(cosAngle);
-            const float maxTurnRad = rec.spec.homingTurnRateDeg * (kPi / 180.0f) * dtSec;
+                float newDir[3]{curDir[0], curDir[1], curDir[2]};
+                if (angleRad <= maxTurnRad || angleRad <= 1e-5f) {
+                    newDir[0] = desDir[0];
+                    newDir[1] = desDir[1];
+                    newDir[2] = desDir[2];
+                } else {
+                    float axis[3]{};
+                    Cross3(curDir, desDir, axis);
+                    if (Length3(axis) <= 1e-5f) {
+                        // Antiparallel fallback: pick a stable orthogonal axis
+                        const bool useZ = (std::fabs(curDir[2]) < 0.9f);
+                        const float upRef[3]{useZ ? 0.0f : 1.0f, 0.0f, useZ ? 1.0f : 0.0f};
+                        Cross3(curDir, upRef, axis);
+                    }
+                    Normalize3(axis, axis);
 
-            float newDir[3]{curDir[0], curDir[1], curDir[2]};
-            if (angleRad <= maxTurnRad || angleRad <= 1e-5f) {
-                newDir[0] = desDir[0];
-                newDir[1] = desDir[1];
-                newDir[2] = desDir[2];
-            } else {
-                float axis[3]{};
-                Cross3(curDir, desDir, axis);
-                if (Length3(axis) <= 1e-5f) {
-                    // Antiparallel fallback: pick a stable orthogonal axis
-                    const bool useZ = (std::fabs(curDir[2]) < 0.9f);
-                    const float upRef[3]{useZ ? 0.0f : 1.0f, 0.0f, useZ ? 1.0f : 0.0f};
-                    Cross3(curDir, upRef, axis);
+                    float axisCrossDir[3]{};
+                    Cross3(axis, curDir, axisCrossDir);
+                    const float c = std::cos(maxTurnRad);
+                    const float s = std::sin(maxTurnRad);
+                    const float rotated[3]{
+                        curDir[0] * c + axisCrossDir[0] * s,
+                        curDir[1] * c + axisCrossDir[1] * s,
+                        curDir[2] * c + axisCrossDir[2] * s
+                    };
+                    Normalize3(rotated, newDir);
                 }
-                Normalize3(axis, axis);
 
-                float axisCrossDir[3]{};
-                Cross3(axis, curDir, axisCrossDir);
-                const float c = std::cos(maxTurnRad);
-                const float s = std::sin(maxTurnRad);
-                const float rotated[3]{
-                    curDir[0] * c + axisCrossDir[0] * s,
-                    curDir[1] * c + axisCrossDir[1] * s,
-                    curDir[2] * c + axisCrossDir[2] * s
+                const float steeredVel[3]{
+                    newDir[0] * speed,
+                    newDir[1] * speed,
+                    newDir[2] * speed
                 };
-                Normalize3(rotated, newDir);
+                if (IsFiniteVec3(steeredVel)) {
+                    curVel[0] = steeredVel[0];
+                    curVel[1] = steeredVel[1];
+                    curVel[2] = steeredVel[2];
+                }
             }
-
-            curVel[0] = newDir[0] * speed;
-            curVel[1] = newDir[1] * speed;
-            curVel[2] = newDir[2] * speed;
         }
     }
 
     const float endPos[3]{
-        curPos[0] + curVel[0] * dtSec,
-        curPos[1] + curVel[1] * dtSec,
-        curPos[2] + curVel[2] * dtSec
+        curPos[0] + curVel[0] * stepDt,
+        curPos[1] + curVel[1] * stepDt,
+        curPos[2] + curVel[2] * stepDt
     };
+    if (!IsFiniteVec3(endPos)) {
+        return false;
+    }
 
     // 3. Swept proximity trigger check (closest point on segment [curPos, endPos])
     if (targetPosValid && rec.spec.proxRadius > 0.0f) {
@@ -301,13 +316,16 @@ bool StepProjectile(int entNum,
         };
         const float segLenSq = Dot3(seg, seg);
         float t = 0.0f;
-        if (segLenSq > 1e-6f) {
+        if (std::isfinite(segLenSq) && segLenSq > 1e-6f) {
             const float toT[3]{
                 targetPos[0] - curPos[0],
                 targetPos[1] - curPos[1],
                 targetPos[2] - curPos[2]
             };
-            t = ClampFloat(Dot3(toT, seg) / segLenSq, 0.0f, 1.0f);
+            const float dotTS = Dot3(toT, seg);
+            if (std::isfinite(dotTS)) {
+                t = ClampFloat(dotTS / segLenSq, 0.0f, 1.0f);
+            }
         }
         const float closest[3]{
             curPos[0] + seg[0] * t,
@@ -319,7 +337,8 @@ bool StepProjectile(int entNum,
             closest[1] - targetPos[1],
             closest[2] - targetPos[2]
         };
-        if (Length3(diff) <= rec.spec.proxRadius) {
+        const float dist = Length3(diff);
+        if (IsFiniteVec3(closest) && std::isfinite(dist) && dist <= rec.spec.proxRadius) {
             out.valid = true;
             out.proxTriggered = true;
             out.shouldExplode = true;
@@ -329,6 +348,10 @@ bool StepProjectile(int entNum,
                 out.newPos[i] = closest[i];
                 out.newVel[i] = curVel[i];
                 out.hitPos[i] = closest[i];
+            }
+            if (!IsFiniteVec3(out.newPos) || !IsFiniteVec3(out.newVel)) {
+                out = StepResult{};
+                return false;
             }
             out.bouncesRemaining = rec.bouncesRemaining;
             out.piercesRemaining = rec.piercesRemaining;
@@ -356,6 +379,10 @@ bool StepProjectile(int entNum,
             impactPos[0] = curPos[0] + (endPos[0] - curPos[0]) * frac;
             impactPos[1] = curPos[1] + (endPos[1] - curPos[1]) * frac;
             impactPos[2] = curPos[2] + (endPos[2] - curPos[2]) * frac;
+        }
+        if (!IsFiniteVec3(impactPos)) {
+            out = StepResult{};
+            return false;
         }
 
         out.hitEntNum = traceHit.hitEntNum;
@@ -392,7 +419,7 @@ bool StepProjectile(int entNum,
                 rec.spec.restitution * (curVel[1] - 2.0f * vn * norm[1]),
                 rec.spec.restitution * (curVel[2] - 2.0f * vn * norm[2])
             };
-            const float remainDt = dtSec * (1.0f - frac);
+            const float remainDt = stepDt * (1.0f - frac);
             for (int i = 0; i < 3; ++i) {
                 out.newVel[i] = reflVel[i];
                 out.newPos[i] = impactPos[i] + norm[i] * 0.25f + reflVel[i] * remainDt;
@@ -415,6 +442,11 @@ bool StepProjectile(int entNum,
             out.newPos[i] = endPos[i];
             out.newVel[i] = curVel[i];
         }
+    }
+
+    if (!IsFiniteVec3(out.newPos) || !IsFiniteVec3(out.newVel)) {
+        out = StepResult{};
+        return false;
     }
 
     out.valid = true;

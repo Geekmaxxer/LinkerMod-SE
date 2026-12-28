@@ -95,9 +95,11 @@ std::string NormalizeTableName(std::string_view name) {
 }
 
 bool HasAllowedExt(const std::filesystem::path& p, const std::vector<std::string>& allowedExts) {
-    std::string ext = p.extension().string();
-    for (char& c : ext) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const std::u8string u8ext = p.extension().u8string();
+    std::string ext;
+    ext.reserve(u8ext.size());
+    for (char8_t c : u8ext) {
+        ext.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     }
     for (const auto& allowed : allowedExts) {
         if (ext == allowed) return true;
@@ -506,7 +508,13 @@ bool LoadStringTableCsv(std::string_view virtualName,
         for (std::size_t c = 0u; c < maxCols; ++c) {
             const std::size_t idx = r * maxCols + c;
             if (c < rows[r].size()) {
-                stored->ownedStrings.push_back(std::move(rows[r][c]));
+                std::string cell = std::move(rows[r][c]);
+                // Truncate at first embedded NUL so C-string cell pointer and djb2 hash always agree.
+                const std::size_t nulPos = cell.find('\0');
+                if (nulPos != std::string::npos) {
+                    cell.resize(nulPos);
+                }
+                stored->ownedStrings.push_back(std::move(cell));
             } else {
                 stored->ownedStrings.emplace_back();
             }
@@ -732,6 +740,255 @@ std::size_t FxOverrideCount() noexcept {
 // 4. TrueType / OpenType Font Rasterizer Implementation
 // =========================================================================
 
+namespace {
+
+inline std::uint16_t ReadU16BE(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint16_t>(
+        (static_cast<std::uint16_t>(p[0]) << 8u) |
+        static_cast<std::uint16_t>(p[1]));
+}
+
+inline std::int16_t ReadS16BE(const std::uint8_t* p) noexcept {
+    return static_cast<std::int16_t>(ReadU16BE(p));
+}
+
+inline std::uint32_t ReadU32BE(const std::uint8_t* p) noexcept {
+    return (static_cast<std::uint32_t>(p[0]) << 24u) |
+           (static_cast<std::uint32_t>(p[1]) << 16u) |
+           (static_cast<std::uint32_t>(p[2]) << 8u) |
+           static_cast<std::uint32_t>(p[3]);
+}
+
+inline bool MatchTag4(const std::uint8_t* p, const char tag[4]) noexcept {
+    return p[0] == static_cast<std::uint8_t>(tag[0]) &&
+           p[1] == static_cast<std::uint8_t>(tag[1]) &&
+           p[2] == static_cast<std::uint8_t>(tag[2]) &&
+           p[3] == static_cast<std::uint8_t>(tag[3]);
+}
+
+struct SfntTableSpan {
+    std::size_t offset = 0u;
+    std::size_t length = 0u;
+    bool present = false;
+};
+
+// Strictly bounds-checks SFNT / TrueType Collection (ttcf) headers, table directory,
+// and core table spans before passing untrusted bytes into stb_truetype (which does
+// not bounds-check buffer length).
+bool ValidateSfntFontBuffer(const std::uint8_t* data,
+                            std::size_t sizeBytes,
+                            int& outFontOffset,
+                            std::string* outError) {
+    outFontOffset = -1;
+    if (!data || sizeBytes < 12u) {
+        if (outError) *outError = "font buffer smaller than 12-byte SFNT header";
+        return false;
+    }
+
+    std::size_t fontOffset = 0u;
+    if (MatchTag4(data, "ttcf")) {
+        if (sizeBytes < 16u) {
+            if (outError) *outError = "truncated TTC collection header";
+            return false;
+        }
+        const std::uint32_t ttcVer = ReadU32BE(data + 4u);
+        if (ttcVer != 0x00010000u && ttcVer != 0x00020000u) {
+            if (outError) *outError = "unsupported TTC collection version";
+            return false;
+        }
+        const std::uint32_t numFonts = ReadU32BE(data + 8u);
+        if (numFonts == 0u || numFonts > 1024u) {
+            if (outError) *outError = "invalid TTC font count";
+            return false;
+        }
+        if (static_cast<std::uint64_t>(numFonts) * 4ull > static_cast<std::uint64_t>(sizeBytes - 12u)) {
+            if (outError) *outError = "TTC font offset table exceeds buffer size";
+            return false;
+        }
+        const std::uint32_t off0 = ReadU32BE(data + 12u);
+        if (off0 > 0x7FFFFFFFu || static_cast<std::size_t>(off0) > sizeBytes - 12u) {
+            if (outError) *outError = "TTC font offset 0 out of bounds";
+            return false;
+        }
+        fontOffset = static_cast<std::size_t>(off0);
+    }
+
+    if (fontOffset > sizeBytes - 12u) {
+        if (outError) *outError = "SFNT header offset out of bounds";
+        return false;
+    }
+
+    const std::uint8_t* sfnt = data + fontOffset;
+    const std::uint32_t scaler = ReadU32BE(sfnt);
+    const bool validScaler =
+        (scaler == 0x00010000u) ||
+        MatchTag4(sfnt, "OTTO") ||
+        MatchTag4(sfnt, "true") ||
+        MatchTag4(sfnt, "typ1");
+    if (!validScaler) {
+        if (outError) *outError = "unrecognized SFNT scaler tag";
+        return false;
+    }
+
+    const std::uint16_t numTables = ReadU16BE(sfnt + 4u);
+    if (numTables == 0u || numTables > 128u) {
+        if (outError) *outError = "invalid SFNT table count";
+        return false;
+    }
+
+    const std::size_t dirBytes = static_cast<std::size_t>(numTables) * 16u;
+    if (dirBytes > sizeBytes - (fontOffset + 12u)) {
+        if (outError) *outError = "SFNT table directory exceeds buffer size";
+        return false;
+    }
+
+    SfntTableSpan cmap{}, head{}, hhea{}, maxp{}, hmtx{}, loca{}, glyf{}, cff{};
+
+    for (std::uint16_t i = 0u; i < numTables; ++i) {
+        const std::size_t recOff = fontOffset + 12u + static_cast<std::size_t>(i) * 16u;
+        const std::uint8_t* rec = data + recOff;
+        const std::uint32_t tblOff = ReadU32BE(rec + 8u);
+        const std::uint32_t tblLen = ReadU32BE(rec + 12u);
+
+        if (static_cast<std::size_t>(tblOff) > sizeBytes ||
+            static_cast<std::size_t>(tblLen) > sizeBytes - static_cast<std::size_t>(tblOff)) {
+            if (outError) *outError = "SFNT table record points outside buffer";
+            return false;
+        }
+
+        if (tblOff == 0u) {
+            continue;
+        }
+
+        auto recordIfFirst = [&](SfntTableSpan& dst) {
+            if (!dst.present) {
+                dst.offset = static_cast<std::size_t>(tblOff);
+                dst.length = static_cast<std::size_t>(tblLen);
+                dst.present = true;
+            }
+        };
+
+        if (MatchTag4(rec, "cmap")) recordIfFirst(cmap);
+        else if (MatchTag4(rec, "head")) recordIfFirst(head);
+        else if (MatchTag4(rec, "hhea")) recordIfFirst(hhea);
+        else if (MatchTag4(rec, "maxp")) recordIfFirst(maxp);
+        else if (MatchTag4(rec, "hmtx")) recordIfFirst(hmtx);
+        else if (MatchTag4(rec, "loca")) recordIfFirst(loca);
+        else if (MatchTag4(rec, "glyf")) recordIfFirst(glyf);
+        else if (MatchTag4(rec, "CFF ")) recordIfFirst(cff);
+    }
+
+    if (!cmap.present || cmap.length < 4u ||
+        !head.present || head.length < 54u ||
+        !hhea.present || hhea.length < 36u ||
+        !maxp.present || maxp.length < 6u ||
+        !hmtx.present || hmtx.length < 4u) {
+        if (outError) *outError = "missing or truncated required SFNT table";
+        return false;
+    }
+
+    const bool hasTrueType = loca.present && glyf.present && loca.length >= 4u && glyf.length > 0u;
+    const bool hasCff = cff.present && cff.length >= 4u;
+    if (!hasTrueType && !hasCff) {
+        if (outError) *outError = "missing required glyph outline tables (loca/glyf or CFF)";
+        return false;
+    }
+
+    // Validate cmap encoding table directory stays inside cmap table
+    const std::uint16_t cmapCount = ReadU16BE(data + cmap.offset + 2u);
+    if (cmapCount == 0u ||
+        4u + static_cast<std::size_t>(cmapCount) * 8u > cmap.length) {
+        if (outError) *outError = "cmap encoding directory exceeds cmap table bounds";
+        return false;
+    }
+    bool hasUsableCmap = false;
+    for (std::uint16_t i = 0u; i < cmapCount; ++i) {
+        const std::size_t encOff = cmap.offset + 4u + static_cast<std::size_t>(i) * 8u;
+        const std::uint16_t platId = ReadU16BE(data + encOff);
+        const std::uint16_t encId = ReadU16BE(data + encOff + 2u);
+        const std::uint32_t subOff = ReadU32BE(data + encOff + 4u);
+        if (static_cast<std::size_t>(subOff) > cmap.length) {
+            if (outError) *outError = "cmap subtable offset out of bounds";
+            return false;
+        }
+        const bool supported =
+            (platId == 0u) ||
+            (platId == 3u && (encId == 1u || encId == 10u));
+        if (supported && static_cast<std::size_t>(subOff) + 2u <= cmap.length) {
+            hasUsableCmap = true;
+        }
+    }
+    if (!hasUsableCmap) {
+        if (outError) *outError = "no supported Unicode cmap subtable within bounds";
+        return false;
+    }
+
+    // Validate maxp, hhea, and hmtx internal bounds
+    const std::uint16_t numGlyphs = ReadU16BE(data + maxp.offset + 4u);
+    if (numGlyphs == 0u) {
+        if (outError) *outError = "maxp reports zero glyphs";
+        return false;
+    }
+
+    const std::int16_t rawAscent = ReadS16BE(data + hhea.offset + 4u);
+    const std::int16_t rawDescent = ReadS16BE(data + hhea.offset + 6u);
+    if (rawAscent == rawDescent) {
+        if (outError) *outError = "invalid hhea vertical metrics (zero height)";
+        return false;
+    }
+
+    const std::uint16_t numHMetrics = ReadU16BE(data + hhea.offset + 34u);
+    if (numHMetrics == 0u ||
+        static_cast<std::size_t>(numHMetrics) * 4u > hmtx.length) {
+        if (outError) *outError = "hmtx table smaller than hhea numberOfHMetrics";
+        return false;
+    }
+    if (numGlyphs > numHMetrics) {
+        const std::size_t neededHmtx =
+            static_cast<std::size_t>(numHMetrics) * 4u +
+            static_cast<std::size_t>(numGlyphs - numHMetrics) * 2u;
+        if (neededHmtx > hmtx.length) {
+            if (outError) *outError = "hmtx table truncated for maxp numGlyphs";
+            return false;
+        }
+    }
+
+    if (hasTrueType) {
+        const std::uint16_t indexToLocFormat = ReadU16BE(data + head.offset + 50u);
+        if (indexToLocFormat > 1u) {
+            if (outError) *outError = "invalid head indexToLocFormat";
+            return false;
+        }
+        const std::size_t entrySize = (indexToLocFormat == 0u) ? 2u : 4u;
+        const std::size_t neededLoca = (static_cast<std::size_t>(numGlyphs) + 1u) * entrySize;
+        if (neededLoca > loca.length) {
+            if (outError) *outError = "loca table smaller than numGlyphs";
+            return false;
+        }
+        for (std::size_t g = 0u; g <= static_cast<std::size_t>(numGlyphs); ++g) {
+            const std::uint8_t* entry = data + loca.offset + g * entrySize;
+            const std::size_t glyfOff = (indexToLocFormat == 0u)
+                ? (static_cast<std::size_t>(ReadU16BE(entry)) * 2u)
+                : static_cast<std::size_t>(ReadU32BE(entry));
+            if (glyfOff > glyf.length) {
+                if (outError) *outError = "loca glyph offset exceeds glyf table bounds";
+                return false;
+            }
+        }
+    } else {
+        const std::uint8_t cffHdrSize = data[cff.offset + 2u];
+        if (cffHdrSize < 4u || static_cast<std::size_t>(cffHdrSize) > cff.length) {
+            if (outError) *outError = "invalid CFF header size";
+            return false;
+        }
+    }
+
+    outFontOffset = static_cast<int>(fontOffset);
+    return true;
+}
+
+} // namespace
+
 const GlyphMetrics* LoadedFontAtlas::FindGlyph(std::uint32_t codepoint) const noexcept {
     if (codepoint < static_cast<std::uint32_t>(firstCodepoint)) {
         return nullptr;
@@ -763,8 +1020,13 @@ bool LoadFontFromMemory(std::string_view fontId,
         return false;
     }
 
+    int validatedOffset = -1;
+    if (!ValidateSfntFontBuffer(ttfBytes, sizeBytes, validatedOffset, outError)) {
+        return false;
+    }
+
     const int fontOffset = stbtt_GetFontOffsetForIndex(ttfBytes, 0);
-    if (fontOffset < 0 || static_cast<std::size_t>(fontOffset) >= sizeBytes) {
+    if (fontOffset < 0 || fontOffset != validatedOffset || static_cast<std::size_t>(fontOffset) >= sizeBytes) {
         if (outError) *outError = "invalid TrueType/OpenType header";
         return false;
     }

@@ -8,16 +8,44 @@
 #include "../se_core/se_sandbox_fs.hpp"
 #include "../se_core/se_script_registry.hpp"
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace {
 
+bool IsFiniteVec3(const float v[3]) noexcept {
+    return v != nullptr && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+int SafeFloatToInt(float v, int fallback) noexcept {
+    if (!std::isfinite(v)) return fallback;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
+const char* ReadParamStringSafe(unsigned int idx, scriptInstance_t inst) {
+    if (se::vm::GetNumParam(inst) <= idx) return nullptr;
+    const int t = se::vm::GetType(idx, inst);
+    if (t != se::vm::kVarString && t != se::vm::kVarIString) return nullptr;
+    return se::vm::GetString(idx, inst);
+}
+
 float ReadParamFloat(unsigned int idx, scriptInstance_t inst, float fallback) {
     if (se::vm::GetNumParam(inst) <= idx) return fallback;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        return std::isfinite(v) ? v : fallback;
+    }
     if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
     return fallback;
 }
@@ -26,7 +54,7 @@ int ReadParamInt(unsigned int idx, scriptInstance_t inst, int fallback) {
     if (se::vm::GetNumParam(inst) <= idx) return fallback;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), fallback);
     return fallback;
 }
 
@@ -50,12 +78,7 @@ void AddStructVec(const char* key, const float vec[3], scriptInstance_t inst) {
 
 void __cdecl GScr_SE_NavLoadMesh() {
     const auto inst = SCRIPTINSTANCE_SERVER;
-    if (se::vm::GetNumParam(inst) < 1u || se::vm::GetType(0u, inst) != se::vm::kVarString) {
-        se::vm::AddBool(false, inst);
-        return;
-    }
-
-    const char* relPath = se::vm::GetString(0u, inst);
+    const char* relPath = ReadParamStringSafe(0u, inst);
     if (!relPath || !relPath[0]) {
         se::vm::AddBool(false, inst);
         return;
@@ -91,6 +114,10 @@ void __cdecl GScr_SE_NavBuildBoxGrid() {
     se::vm::GetVector(0u, mins, inst);
     se::vm::GetVector(1u, maxs, inst);
     const float cellSize = ReadParamFloat(2u, inst, 0.0f);
+    if (!IsFiniteVec3(mins) || !IsFiniteVec3(maxs) || !std::isfinite(cellSize) || cellSize <= 0.0f) {
+        se::vm::AddBool(false, inst);
+        return;
+    }
 
     const bool ok = se::navmesh::BuildBoxGrid(mins, maxs, cellSize);
     if (ok) {
@@ -104,30 +131,29 @@ void __cdecl GScr_SE_NavBuildBoxGrid() {
 void __cdecl GScr_SE_NavAddObstacle() {
     const auto inst = SCRIPTINSTANCE_SERVER;
     if (se::vm::GetNumParam(inst) < 3u ||
-        se::vm::GetType(0u, inst) != se::vm::kVarString ||
         se::vm::GetType(1u, inst) != se::vm::kVarVector ||
         se::vm::GetType(2u, inst) != se::vm::kVarVector) {
         se::vm::AddBool(false, inst);
         return;
     }
 
-    const char* id = se::vm::GetString(0u, inst);
+    const char* id = ReadParamStringSafe(0u, inst);
     float mins[3]{};
     float maxs[3]{};
     se::vm::GetVector(1u, mins, inst);
     se::vm::GetVector(2u, maxs, inst);
+    if (!id || !id[0] || !IsFiniteVec3(mins) || !IsFiniteVec3(maxs)) {
+        se::vm::AddBool(false, inst);
+        return;
+    }
 
-    const bool ok = (id && id[0]) ? se::navmesh::AddObstacle(id, mins, maxs) : false;
+    const bool ok = se::navmesh::AddObstacle(id, mins, maxs);
     se::vm::AddBool(ok, inst);
 }
 
 void __cdecl GScr_SE_NavRemoveObstacle() {
     const auto inst = SCRIPTINSTANCE_SERVER;
-    if (se::vm::GetNumParam(inst) < 1u || se::vm::GetType(0u, inst) != se::vm::kVarString) {
-        se::vm::AddBool(false, inst);
-        return;
-    }
-    const char* id = se::vm::GetString(0u, inst);
+    const char* id = ReadParamStringSafe(0u, inst);
     const bool ok = (id && id[0]) ? se::navmesh::RemoveObstacle(id) : false;
     se::vm::AddBool(ok, inst);
 }
@@ -156,6 +182,10 @@ void __cdecl Builtin_SE_NavFindPath() {
     float end[3]{};
     se::vm::GetVector(0u, start, Inst);
     se::vm::GetVector(1u, end, Inst);
+    if (!IsFiniteVec3(start) || !IsFiniteVec3(end)) {
+        se::vm::MakeArray(Inst);
+        return;
+    }
 
     std::uint16_t flags = 0xFFFFu;
     if (argc >= 3u && se::vm::IsDefined(2u, Inst)) {
@@ -187,9 +217,11 @@ void __cdecl Builtin_SE_NavRaycast() {
         se::vm::GetType(1u, Inst) == se::vm::kVarVector) {
         se::vm::GetVector(0u, start, Inst);
         se::vm::GetVector(1u, end, Inst);
-        res.hitPos = se::navmesh::NavVec3{ end[0], end[1], end[2] };
-        if (se::navmesh::IsLoaded()) {
-            se::navmesh::Raycast(start, end, res);
+        if (IsFiniteVec3(start) && IsFiniteVec3(end)) {
+            res.hitPos = se::navmesh::NavVec3{ end[0], end[1], end[2] };
+            if (se::navmesh::IsLoaded()) {
+                se::navmesh::Raycast(start, end, res);
+            }
         }
     }
 
@@ -213,11 +245,19 @@ void __cdecl Builtin_SE_NavFindNearestPoint() {
 
     float pos[3]{};
     se::vm::GetVector(0u, pos, Inst);
+    if (!IsFiniteVec3(pos)) {
+        se::vm::AddUndefined(Inst);
+        return;
+    }
 
     float extBuf[3]{};
     const float* extPtr = nullptr;
     if (argc >= 2u && se::vm::GetType(1u, Inst) == se::vm::kVarVector) {
         se::vm::GetVector(1u, extBuf, Inst);
+        if (!IsFiniteVec3(extBuf)) {
+            se::vm::AddUndefined(Inst);
+            return;
+        }
         extPtr = extBuf;
     }
 

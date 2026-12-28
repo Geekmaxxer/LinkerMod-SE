@@ -5,6 +5,7 @@
 #include <cstdint>
 
 struct GfxCmdBufContext;
+struct GfxImage;
 struct IDirect3DDevice9;
 struct XSurface;
 
@@ -29,3 +30,5 @@ void SE_RenderClearEntityOutline(int entNum);
 void SE_RenderClearAllEntityOutlines();
 bool SE_RenderLoadPostShaderOrdered(const char* id, const char* relPath, int passOrder);
 std::uint64_t SE_GetTotalPresentFrames();
+bool SE_IsActiveGameplayForOverlays();
+void SE_RenderRestoreSwappedImageIfOwned(GfxImage* image);

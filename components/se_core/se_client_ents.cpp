@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <utility>
 
@@ -77,7 +78,7 @@ struct ClientEntSlot {
 struct PoolState {
     std::mutex mutex;
     std::array<ClientEntSlot, kMaxClientEnts> slots{};
-    std::vector<std::uint32_t> freeSlots;
+    std::deque<std::uint32_t> freeSlots;
     bool initialized = false;
     std::uint32_t activeCount = 0u;
 };
@@ -88,10 +89,8 @@ std::atomic<std::uint32_t> g_atomicActiveCount{0u};
 void EnsureInitializedLocked() {
     if (g_pool.initialized) return;
     g_pool.freeSlots.clear();
-    g_pool.freeSlots.reserve(kMaxClientEnts);
-    // Push in reverse so first spawned slot is 0, second is 1, etc.
-    for (std::size_t i = kMaxClientEnts; i > 0u; --i) {
-        const std::uint32_t idx = static_cast<std::uint32_t>(i - 1u);
+    // FIFO queue: first spawned slot is 0, deleted slots cycle to back of all 4,096 slots.
+    for (std::uint32_t idx = 0u; idx < static_cast<std::uint32_t>(kMaxClientEnts); ++idx) {
         g_pool.slots[idx].active = false;
         g_pool.slots[idx].generation = 1u;
         g_pool.slots[idx].ClearPayload();
@@ -446,8 +445,8 @@ std::uint32_t Spawn(std::string_view modelName,
         return kInvalidClientEntId;
     }
 
-    const std::uint32_t slotIdx = g_pool.freeSlots.back();
-    g_pool.freeSlots.pop_back();
+    const std::uint32_t slotIdx = g_pool.freeSlots.front();
+    g_pool.freeSlots.pop_front();
 
     ClientEntSlot& slot = g_pool.slots[slotIdx];
     slot.ClearPayload();
@@ -846,13 +845,24 @@ void Tick(float dtSec,
     const float dt = (std::isfinite(dtSec) && dtSec > 0.0f) ? dtSec : 0.0f;
     const bool hasPlayerOrigin = IsFinite3(playerOrigin);
 
-    std::lock_guard<std::mutex> lock(g_pool.mutex);
+    struct ServerAttachQuery {
+        std::uint32_t slotIndex = 0u;
+        std::uint32_t generation = 0u;
+        std::uint32_t parentId = 0u;
+        std::string tagName;
+        bool resolved = false;
+        float origin[3]{0.0f, 0.0f, 0.0f};
+        float axis[3][3]{};
+    };
+
+    std::unique_lock<std::mutex> lock(g_pool.mutex);
     EnsureInitializedLocked();
     if (g_pool.activeCount == 0u) return;
 
     bool hasClientAttach = false;
+    std::vector<ServerAttachQuery> serverQueries;
 
-    // Pass 1: Advance MoveTo, RotateTo, AnimTime, and ServerEnt attachments
+    // Pass 1: Advance MoveTo, RotateTo, AnimTime, and snapshot ServerEnt attach queries
     for (std::uint32_t i = 0u; i < static_cast<std::uint32_t>(kMaxClientEnts); ++i) {
         ClientEntSlot& s = g_pool.slots[i];
         if (!s.active) continue;
@@ -892,20 +902,53 @@ void Tick(float dtSec,
         }
 
         if (s.attach.parentType == AttachParentType::ServerEnt && parentResolver != nullptr) {
-            float pOrg[3]{0.0f, 0.0f, 0.0f};
-            float pAxis[3][3]{};
-            if (parentResolver(s.attach.parentId, s.attach.tagName.c_str(), pOrg, pAxis, resolverUserData)) {
-                ApplyAttachedTransformLocked(s, pOrg, pAxis);
-            }
+            ServerAttachQuery q{};
+            q.slotIndex = i;
+            q.generation = s.generation;
+            q.parentId = s.attach.parentId;
+            q.tagName = s.attach.tagName;
+            serverQueries.push_back(std::move(q));
         } else if (s.attach.parentType == AttachParentType::ClientEnt) {
             hasClientAttach = true;
         }
     }
 
-    // Pass 2: Resolve ClientEnt -> ClientEnt attachments in dependency order (bounded multi-pass for chains)
+    // Resolve external ServerEnt parents outside g_pool.mutex to prevent re-entrancy deadlocks.
+    if (!serverQueries.empty()) {
+        lock.unlock();
+        for (auto& q : serverQueries) {
+            q.resolved = parentResolver(
+                q.parentId, q.tagName.c_str(), q.origin, q.axis, resolverUserData);
+        }
+        lock.lock();
+        if (g_pool.activeCount == 0u) return;
+
+        for (const auto& q : serverQueries) {
+            if (!q.resolved) continue;
+            ClientEntSlot& s = g_pool.slots[q.slotIndex];
+            if (!s.active || s.generation != q.generation ||
+                s.attach.parentType != AttachParentType::ServerEnt ||
+                s.attach.parentId != q.parentId) {
+                continue;
+            }
+            ApplyAttachedTransformLocked(s, q.origin, q.axis);
+        }
+
+        // Re-check for ClientEnt attachments in case callbacks mutated pool state while unlocked.
+        hasClientAttach = false;
+        for (std::uint32_t i = 0u; i < static_cast<std::uint32_t>(kMaxClientEnts); ++i) {
+            const ClientEntSlot& s = g_pool.slots[i];
+            if (s.active && s.attach.parentType == AttachParentType::ClientEnt) {
+                hasClientAttach = true;
+                break;
+            }
+        }
+    }
+
+    // Pass 2: Resolve ClientEnt -> ClientEnt attachments in dependency order (32 passes matching cycle cap)
     if (hasClientAttach) {
         std::array<std::uint8_t, kMaxClientEnts> resolved{};
-        for (int pass = 0; pass < 8; ++pass) {
+        for (int pass = 0; pass < 32; ++pass) {
             bool anyPending = false;
             bool anyProgress = false;
             for (std::uint32_t i = 0u; i < static_cast<std::uint32_t>(kMaxClientEnts); ++i) {
@@ -1052,9 +1095,7 @@ void ResetAll() {
     }
 
     g_pool.freeSlots.clear();
-    g_pool.freeSlots.reserve(kMaxClientEnts);
-    for (std::size_t i = kMaxClientEnts; i > 0u; --i) {
-        const std::uint32_t idx = static_cast<std::uint32_t>(i - 1u);
+    for (std::uint32_t idx = 0u; idx < static_cast<std::uint32_t>(kMaxClientEnts); ++idx) {
         ClientEntSlot& slot = g_pool.slots[idx];
         if (slot.active) {
             // Bump generation so stale pre-reset handles are strictly rejected

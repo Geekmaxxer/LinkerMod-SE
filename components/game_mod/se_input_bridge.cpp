@@ -11,12 +11,46 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace {
 
 using IN_ShowCursor_t = int(__cdecl*)(BOOL bShow);
-using CL_MouseEvent_t = int(__cdecl*)(int clientX, int clientY, int dx, int dy);
+using CL_MouseEvent_t = int(__cdecl*)(int clientX, int clientY, int deltaX, int deltaY);
 using CL_FinishMove_t = char(__thiscall*)(char* cmd);
+
+int SafeFloatToInt(float v, int defVal) {
+    if (!std::isfinite(v)) return defVal;
+    const double d = static_cast<double>(v);
+    constexpr double kMaxI = static_cast<double>((std::numeric_limits<int>::max)());
+    constexpr double kMinI = static_cast<double>((std::numeric_limits<int>::min)());
+    if (d >= kMaxI) return (std::numeric_limits<int>::max)();
+    if (d <= kMinI) return (std::numeric_limits<int>::min)();
+    return static_cast<int>(d);
+}
+
+bool ReadIntArgSafe(scriptInstance_t inst, unsigned int idx, int& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    const int t = se::vm::GetType(idx, inst);
+    if (t == se::vm::kVarInteger) {
+        outVal = se::vm::GetInt(idx, inst);
+        return true;
+    }
+    if (t == se::vm::kVarFloat) {
+        const float f = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(f)) return false;
+        outVal = SafeFloatToInt(f, 0);
+        return true;
+    }
+    return false;
+}
+
+const char* ReadStringArgSafe(scriptInstance_t inst, unsigned int idx) {
+    if (se::vm::GetNumParam(inst) <= idx) return nullptr;
+    const int t = se::vm::GetType(idx, inst);
+    if (t != se::vm::kVarString && t != se::vm::kVarIString) return nullptr;
+    return se::vm::GetString(idx, inst);
+}
 
 const auto kIN_ShowCursor = reinterpret_cast<IN_ShowCursor_t>(0x00683C50u);
 constexpr std::uintptr_t kKeyCatchersAddr = 0x02910160u;
@@ -94,8 +128,13 @@ void PollXInputAxes() {
 // Retail Hooks: CL_MouseEvent (0x0041EE50) & CL_FinishMove (0x00881540)
 // =========================================================================
 
-int __cdecl hk_CL_MouseEvent(int clientX, int clientY, int dx, int dy) {
-    se::input::OnMouseEvent(clientX, clientY, dx, dy);
+int __cdecl hk_CL_MouseEvent(int clientX, int clientY, int deltaX, int deltaY) {
+    se::input::OnMouseEvent(clientX, clientY, deltaX, deltaY);
+
+    // L5-03: Never swallow mouse events when stock UI/Pause Menu or console key catchers are active.
+    if ((*reinterpret_cast<const std::uint32_t*>(kKeyCatchersAddr) & 0x50u) != 0u) {
+        return CL_MouseEvent_o(clientX, clientY, deltaX, deltaY);
+    }
 
     if (se::input::GetCursorMode()) {
         kIN_ShowCursor(TRUE);
@@ -107,7 +146,7 @@ int __cdecl hk_CL_MouseEvent(int clientX, int clientY, int dx, int dy) {
         return CL_MouseEvent_o(clientX, clientY, 0, 0);
     }
 
-    return CL_MouseEvent_o(clientX, clientY, dx, dy);
+    return CL_MouseEvent_o(clientX, clientY, deltaX, deltaY);
 }
 
 char __fastcall hk_CL_FinishMove(char* cmd, void* /*edx*/) {
@@ -178,11 +217,12 @@ char __fastcall hk_CL_FinishMove(char* cmd, void* /*edx*/) {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetCursorMode() {
-    if (se::vm::GetNumParam(Inst) < 1) {
+    int rawEnable = 0;
+    if (!ReadIntArgSafe(Inst, 0u, rawEnable)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const bool enable = se::vm::GetInt(0, Inst) != 0;
+    const bool enable = rawEnable != 0;
     se::input::SetCursorMode(enable);
     if (enable) {
         kIN_ShowCursor(TRUE);
@@ -210,9 +250,9 @@ void __cdecl Builtin_SE_GetCursorPos() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_GetMouseDelta() {
-    float dx = 0.0f, dy = 0.0f;
-    se::input::ConsumeMouseDelta(dx, dy);
-    const float v[3] = {dx, dy, 0.0f};
+    float deltaX = 0.0f, deltaY = 0.0f;
+    se::input::ConsumeMouseDelta(deltaX, deltaY);
+    const float v[3] = {deltaX, deltaY, 0.0f};
     se::vm::AddVector(v, Inst);
 }
 
@@ -223,34 +263,31 @@ void __cdecl Builtin_SE_GetMouseScroll() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_GetAxis() {
-    if (se::vm::GetNumParam(Inst) < 1) {
+    const char* name = ReadStringArgSafe(Inst, 0u);
+    if (!name || !*name) {
         se::vm::AddFloat(0.0f, Inst);
         return;
     }
     PollXInputAxes();
-    const char* name = se::vm::GetString(0, Inst);
-    se::vm::AddFloat(name ? se::input::GetAxis(name) : 0.0f, Inst);
+    se::vm::AddFloat(se::input::GetAxis(name), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ConsumeInput() {
-    if (se::vm::GetNumParam(Inst) < 2) {
+    const char* action = ReadStringArgSafe(Inst, 0u);
+    int rawConsumed = 0;
+    if (!action || !*action || !ReadIntArgSafe(Inst, 1u, rawConsumed)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* action = se::vm::GetString(0, Inst);
-    const bool consumed = se::vm::GetInt(1, Inst) != 0;
-    se::vm::AddInt((action && se::input::SetConsumeInput(action, consumed)) ? 1 : 0, Inst);
+    const bool consumed = rawConsumed != 0;
+    se::vm::AddInt(se::input::SetConsumeInput(action, consumed) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_IsInputConsumed() {
-    if (se::vm::GetNumParam(Inst) < 1) {
-        se::vm::AddInt(0, Inst);
-        return;
-    }
-    const char* action = se::vm::GetString(0, Inst);
-    se::vm::AddInt((action && se::input::IsInputConsumed(action)) ? 1 : 0, Inst);
+    const char* action = ReadStringArgSafe(Inst, 0u);
+    se::vm::AddInt((action && *action && se::input::IsInputConsumed(action)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -261,11 +298,11 @@ void __cdecl Builtin_SE_ResetConsumedInput() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_IsKeyDown() {
-    if (se::vm::GetNumParam(Inst) < 1) {
+    int key = 0;
+    if (!ReadIntArgSafe(Inst, 0u, key)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const int key = se::vm::GetInt(0, Inst);
     se::vm::AddInt(se::input::IsKeyDown(key) ? 1 : 0, Inst);
 }
 

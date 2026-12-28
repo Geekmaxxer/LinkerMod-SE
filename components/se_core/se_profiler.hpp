@@ -14,7 +14,11 @@ namespace se::profiler {
 
 // Lock-free 1-byte active flag checked directly in VM_Execute_0 x86 hooks.
 // Guaranteed 0 when profiler is inactive (single branch skip = zero overhead).
-extern "C" volatile std::uint8_t g_se_profiler_active;
+extern "C" std::atomic<std::uint8_t> g_se_profiler_active;
+static_assert(sizeof(g_se_profiler_active) == 1u,
+              "g_se_profiler_active must be 1 byte for x86 inline asm byte ptr checks");
+static_assert(std::atomic<std::uint8_t>::is_always_lock_free,
+              "g_se_profiler_active must be lock-free");
 
 constexpr int kNumScriptInstances = 2; // 0 = server GSC, 1 = client CSC
 constexpr std::size_t kMaxCallDepth = 64u;

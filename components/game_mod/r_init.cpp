@@ -55,6 +55,8 @@ void R_EnforceBorderlessFullPanel()
 		return;
 	if (!se::GetConfig().enable_borderless_snap)
 		return;
+	if (IsIconic(g_game_hwnd))
+		return;
 	RECT mon{};
 	if (!get_monitor_rect_for_window(g_game_hwnd, 0, 0, mon))
 		return;
@@ -63,13 +65,14 @@ void R_EnforceBorderlessFullPanel()
 	const LONG style = GetWindowLongA(g_game_hwnd, GWL_STYLE);
 	RECT cur{};
 	GetWindowRect(g_game_hwnd, &cur);
+	constexpr LONG kFrameStyleMask = WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 	const bool bad_style = (style & (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_SYSMENU)) != 0 || (style & WS_POPUP) == 0;
 	const bool bad_rect = cur.left != mon.left || cur.top != mon.top ||
 		(cur.right - cur.left) != mon_w || (cur.bottom - cur.top) != mon_h;
 	if (!bad_style && !bad_rect)
 		return;
 	if (bad_style)
-		SetWindowLongA(g_game_hwnd, GWL_STYLE, WS_VISIBLE | WS_POPUP);
+		SetWindowLongA(g_game_hwnd, GWL_STYLE, (style & ~kFrameStyleMask) | WS_VISIBLE | WS_POPUP);
 	SetWindowPos(g_game_hwnd, nullptr, mon.left, mon.top, mon_w, mon_h,
 		SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
@@ -79,7 +82,8 @@ HWND WINAPI hk_CreateWindowExA(DWORD dwExStyle, LPCSTR lpClassName, LPCSTR lpWin
 	const bool is_game = (lpClassName && strstr(lpClassName, "CoDBlackOps") != nullptr);
 	if (is_game && r_noborder && r_noborder->current.enabled && (dwStyle & (WS_CAPTION | WS_SYSMENU)))
 	{
-		dwStyle = WS_VISIBLE | WS_POPUP;
+		constexpr DWORD kFrameStyleMask = WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+		dwStyle = (dwStyle & ~kFrameStyleMask) | WS_VISIBLE | WS_POPUP;
 		if (se::GetConfig().enable_borderless_snap)
 		{
 			RECT mon{};
@@ -105,7 +109,10 @@ BOOL WINAPI hk_AdjustWindowRectEx(LPRECT lpRect, DWORD dwStyle, BOOL bMenu, DWOR
 	if (dwStyle & (WS_CAPTION | WS_SYSMENU))
 	{
 		if (r_noborder && r_noborder->current.enabled)
-			dwStyle = WS_VISIBLE | WS_POPUP;
+		{
+			constexpr DWORD kFrameStyleMask = WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+			dwStyle = (dwStyle & ~kFrameStyleMask) | WS_VISIBLE | WS_POPUP;
+		}
 	}
 
 	return AdjustWindowRectEx(lpRect, dwStyle, bMenu, dwExStyle);
@@ -117,7 +124,10 @@ LONG WINAPI hk_SetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong)
 	if (nIndex == GWL_STYLE && (dwNewLong & (WS_CAPTION | WS_SYSMENU)))
 	{
 		if (r_noborder && r_noborder->current.enabled)
-			dwNewLong = WS_VISIBLE | WS_POPUP;
+		{
+			constexpr LONG kFrameStyleMask = WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+			dwNewLong = (dwNewLong & ~kFrameStyleMask) | WS_VISIBLE | WS_POPUP;
+		}
 	}
 
 	return SetWindowLongA(hWnd, nIndex, dwNewLong);
@@ -128,6 +138,8 @@ BOOL WINAPI hk_SetWindowPos(HWND hWnd, HWND hWndInsertAfter, int X, int Y, int c
 	if (hWnd && hWnd == g_game_hwnd && se::GetConfig().enable_borderless_snap &&
 		r_noborder && r_noborder->current.enabled && !vidConfig.isFullscreen)
 	{
+		if (IsIconic(hWnd))
+			return SetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
 		if (!(uFlags & SWP_NOMOVE) || !(uFlags & SWP_NOSIZE))
 		{
 			RECT mon{};

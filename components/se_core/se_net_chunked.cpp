@@ -4,6 +4,7 @@
 #include "se_json.hpp"
 #include "se_stdlib.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -75,11 +76,21 @@ bool ReadJsonFloat(const se::json::JsonValue& obj, std::string_view key, float& 
         return false;
     }
     if (v->type == se::json::Type::Double) {
-        out = static_cast<float>(v->doubleVal);
+        const float f = static_cast<float>(v->doubleVal);
+        if (!std::isfinite(f)) {
+            out = defVal;
+            return false;
+        }
+        out = f;
         return true;
     }
     if (v->type == se::json::Type::Int) {
-        out = static_cast<float>(v->intVal);
+        const float f = static_cast<float>(v->intVal);
+        if (!std::isfinite(f)) {
+            out = defVal;
+            return false;
+        }
+        out = f;
         return true;
     }
     out = defVal;
@@ -96,7 +107,9 @@ bool ReadJsonInt(const se::json::JsonValue& obj, std::string_view key, int& out,
         out = static_cast<int>(v->intVal);
         return true;
     }
-    if (v->type == se::json::Type::Double) {
+    if (v->type == se::json::Type::Double && std::isfinite(v->doubleVal) &&
+        v->doubleVal >= static_cast<double>((std::numeric_limits<int>::min)()) &&
+        v->doubleVal <= static_cast<double>((std::numeric_limits<int>::max)())) {
         out = static_cast<int>(v->doubleVal);
         return true;
     }
@@ -148,13 +161,18 @@ bool ReadColorArray(const se::json::JsonValue& obj, std::string_view key, float 
     }
     for (std::size_t i = 0; i < 4u; ++i) {
         const auto& elem = v->arrayVal[i];
+        float f = 0.0f;
         if (elem.type == se::json::Type::Double) {
-            out[i] = static_cast<float>(elem.doubleVal);
+            f = static_cast<float>(elem.doubleVal);
         } else if (elem.type == se::json::Type::Int) {
-            out[i] = static_cast<float>(elem.intVal);
+            f = static_cast<float>(elem.intVal);
         } else {
             return false;
         }
+        if (!std::isfinite(f)) {
+            return false;
+        }
+        out[i] = f;
     }
     return true;
 }
@@ -333,21 +351,9 @@ ChunkStatus ChunkReassembler::IngestChunk(int senderId, std::string_view unescap
                                           std::uint64_t nowMs, ReassembledMessage& outMsg) {
     outMsg = ReassembledMessage{};
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    SenderState& sender = senders_[senderId];
-
-    // Per-sender rate limiting
-    if (config_.maxChunksPerWindowPerSender > 0u && config_.rateWindowMs > 0u) {
-        if (sender.rateWindowChunks == 0u ||
-            nowMs < sender.rateWindowStartMs ||
-            (nowMs - sender.rateWindowStartMs) >= config_.rateWindowMs) {
-            sender.rateWindowStartMs = nowMs;
-            sender.rateWindowChunks = 0u;
-        }
-        if (sender.rateWindowChunks >= config_.maxChunksPerWindowPerSender) {
-            return ChunkStatus::RejectedRateLimit;
-        }
-        ++sender.rateWindowChunks;
+    // Validate senderId and full chunk header BEFORE mutating senders_ (prevents map DoS).
+    if (senderId < -1) {
+        return ChunkStatus::RejectedMalformed;
     }
 
     // Parse header: <msgId>:<chunkIdx>/<chunkTotal>:<crc32Hex>:<origChannel>:<chunkData>
@@ -396,12 +402,40 @@ ChunkStatus ChunkReassembler::IngestChunk(int senderId, std::string_view unescap
         return ChunkStatus::RejectedQuota;
     }
 
+    const std::size_t msgOverhead = static_cast<std::size_t>(chunkTotal) * kChunkMetadataOverheadBytes;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto sIt = senders_.find(senderId);
+    if (sIt == senders_.end()) {
+        if (senders_.size() >= kMaxTrackedSenders) {
+            return ChunkStatus::RejectedQuota;
+        }
+        sIt = senders_.emplace(senderId, SenderState{}).first;
+    }
+    SenderState& sender = sIt->second;
+
+    // Per-sender rate limiting
+    if (config_.maxChunksPerWindowPerSender > 0u && config_.rateWindowMs > 0u) {
+        if (sender.rateWindowChunks == 0u ||
+            nowMs < sender.rateWindowStartMs ||
+            (nowMs - sender.rateWindowStartMs) >= config_.rateWindowMs) {
+            sender.rateWindowStartMs = nowMs;
+            sender.rateWindowChunks = 0u;
+        }
+        if (sender.rateWindowChunks >= config_.maxChunksPerWindowPerSender) {
+            return ChunkStatus::RejectedRateLimit;
+        }
+        ++sender.rateWindowChunks;
+    }
+
     auto it = sender.activeMessages.find(msgId);
     if (it == sender.activeMessages.end()) {
         if (sender.activeMessages.size() >= config_.maxActiveMessagesPerSender) {
             return ChunkStatus::RejectedQuota;
         }
-        if (sender.bufferedBytes + chunkDataSv.size() > config_.maxBufferedBytesPerSender) {
+        // Account for both payload bytes and per-chunk vector/metadata overhead.
+        if (sender.bufferedBytes + sender.overheadBytes + msgOverhead + chunkDataSv.size() >
+            config_.maxBufferedBytesPerSender) {
             return ChunkStatus::RejectedQuota;
         }
         PendingMessage pm{};
@@ -411,8 +445,10 @@ ChunkStatus ChunkReassembler::IngestChunk(int senderId, std::string_view unescap
         pm.channel = std::string(origChanSv);
         pm.chunks.resize(chunkTotal);
         pm.received.assign(chunkTotal, 0u);
+        pm.overheadBytes = msgOverhead;
         pm.createdMs = nowMs;
         pm.lastUpdateMs = nowMs;
+        sender.overheadBytes += msgOverhead;
         it = sender.activeMessages.emplace(msgId, std::move(pm)).first;
     } else {
         PendingMessage& pm = it->second;
@@ -428,10 +464,16 @@ ChunkStatus ChunkReassembler::IngestChunk(int senderId, std::string_view unescap
             } else {
                 sender.bufferedBytes = 0u;
             }
+            if (sender.overheadBytes >= pm.overheadBytes) {
+                sender.overheadBytes -= pm.overheadBytes;
+            } else {
+                sender.overheadBytes = 0u;
+            }
             sender.activeMessages.erase(it);
             return ChunkStatus::RejectedQuota;
         }
-        if (sender.bufferedBytes + chunkDataSv.size() > config_.maxBufferedBytesPerSender) {
+        if (sender.bufferedBytes + sender.overheadBytes + chunkDataSv.size() >
+            config_.maxBufferedBytesPerSender) {
             return ChunkStatus::RejectedQuota;
         }
     }
@@ -458,12 +500,18 @@ ChunkStatus ChunkReassembler::IngestChunk(int senderId, std::string_view unescap
     const std::uint32_t wantCrc = pm.expectedCrc;
     std::string origChannel = std::move(pm.channel);
     const std::size_t releasedBytes = pm.totalBytes;
+    const std::size_t releasedOverhead = pm.overheadBytes;
 
     sender.activeMessages.erase(it);
     if (sender.bufferedBytes >= releasedBytes) {
         sender.bufferedBytes -= releasedBytes;
     } else {
         sender.bufferedBytes = 0u;
+    }
+    if (sender.overheadBytes >= releasedOverhead) {
+        sender.overheadBytes -= releasedOverhead;
+    } else {
+        sender.overheadBytes = 0u;
     }
 
     const std::uint32_t actualCrc = se::stdlib::Crc32(assembled);
@@ -501,6 +549,11 @@ std::size_t ChunkReassembler::EvictExpired(std::uint64_t nowMs, std::uint64_t ti
                 } else {
                     sender.bufferedBytes = 0u;
                 }
+                if (sender.overheadBytes >= pm.overheadBytes) {
+                    sender.overheadBytes -= pm.overheadBytes;
+                } else {
+                    sender.overheadBytes = 0u;
+                }
                 mIt = sender.activeMessages.erase(mIt);
                 ++evicted;
             } else {
@@ -509,6 +562,7 @@ std::size_t ChunkReassembler::EvictExpired(std::uint64_t nowMs, std::uint64_t ti
         }
         if (sender.activeMessages.empty() &&
             sender.bufferedBytes == 0u &&
+            sender.overheadBytes == 0u &&
             (nowMs >= sender.rateWindowStartMs && (nowMs - sender.rateWindowStartMs) >= config_.rateWindowMs)) {
             sIt = senders_.erase(sIt);
         } else {

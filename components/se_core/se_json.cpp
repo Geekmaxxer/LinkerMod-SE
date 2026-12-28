@@ -10,6 +10,33 @@
 
 namespace se::json {
 
+JsonValue::~JsonValue() {
+    if (arrayVal.empty() && objectVal.empty()) {
+        return;
+    }
+    std::vector<JsonValue> stack;
+    auto drain = [&](JsonValue& node) {
+        for (auto& elem : node.arrayVal) {
+            if (!elem.arrayVal.empty() || !elem.objectVal.empty()) {
+                stack.push_back(std::move(elem));
+            }
+        }
+        node.arrayVal.clear();
+        for (auto& kv : node.objectVal) {
+            if (!kv.second.arrayVal.empty() || !kv.second.objectVal.empty()) {
+                stack.push_back(std::move(kv.second));
+            }
+        }
+        node.objectVal.clear();
+    };
+    drain(*this);
+    while (!stack.empty()) {
+        JsonValue cur = std::move(stack.back());
+        stack.pop_back();
+        drain(cur);
+    }
+}
+
 const JsonValue* JsonValue::FindKey(std::string_view key) const {
     if (type != Type::Object) return nullptr;
     for (const auto& kv : objectVal) {
@@ -52,6 +79,8 @@ bool JsonValue::EraseKey(std::string_view key) {
 }
 
 namespace {
+
+constexpr int kHardMaxDepth = 128;
 
 class Parser {
 public:
@@ -388,7 +417,10 @@ void AppendEscapedString(std::string& out, std::string_view s) {
     out.push_back('"');
 }
 
-void StringifyImpl(const JsonValue& v, std::string& out, bool pretty, int indentSpaces, int depth) {
+bool StringifyImpl(const JsonValue& v, std::string& out, bool pretty, int indentSpaces, int depth) {
+    if (depth > kHardMaxDepth) {
+        return false;
+    }
     auto addIndent = [&](int d) {
         out.append(static_cast<std::size_t>(d * indentSpaces), ' ');
     };
@@ -423,7 +455,9 @@ void StringifyImpl(const JsonValue& v, std::string& out, bool pretty, int indent
         if (pretty) out.push_back('\n');
         for (std::size_t i = 0; i < v.arrayVal.size(); ++i) {
             if (pretty) addIndent(depth + 1);
-            StringifyImpl(v.arrayVal[i], out, pretty, indentSpaces, depth + 1);
+            if (!StringifyImpl(v.arrayVal[i], out, pretty, indentSpaces, depth + 1)) {
+                return false;
+            }
             if (i + 1u < v.arrayVal.size()) out.push_back(',');
             if (pretty) out.push_back('\n');
         }
@@ -441,7 +475,9 @@ void StringifyImpl(const JsonValue& v, std::string& out, bool pretty, int indent
             if (pretty) addIndent(depth + 1);
             AppendEscapedString(out, v.objectVal[i].first);
             out.append(pretty ? ": " : ":");
-            StringifyImpl(v.objectVal[i].second, out, pretty, indentSpaces, depth + 1);
+            if (!StringifyImpl(v.objectVal[i].second, out, pretty, indentSpaces, depth + 1)) {
+                return false;
+            }
             if (i + 1u < v.objectVal.size()) out.push_back(',');
             if (pretty) out.push_back('\n');
         }
@@ -449,19 +485,30 @@ void StringifyImpl(const JsonValue& v, std::string& out, bool pretty, int indent
         out.push_back('}');
         break;
     }
+    return true;
 }
 
 } // namespace
 
 bool Parse(std::string_view text, JsonValue& out, std::string* err, int maxDepth) {
+    if (maxDepth <= 0 || maxDepth > kHardMaxDepth) {
+        maxDepth = kHardMaxDepth;
+    }
     Parser p(text, maxDepth);
     return p.ParseRoot(out, err);
 }
 
 std::string Stringify(const JsonValue& v, bool pretty, int indentSpaces) {
+    if (indentSpaces < 0) {
+        indentSpaces = 0;
+    } else if (indentSpaces > 16) {
+        indentSpaces = 16;
+    }
     std::string out;
     out.reserve(128u);
-    StringifyImpl(v, out, pretty, indentSpaces, 0);
+    if (!StringifyImpl(v, out, pretty, indentSpaces, 0)) {
+        return {};
+    }
     return out;
 }
 

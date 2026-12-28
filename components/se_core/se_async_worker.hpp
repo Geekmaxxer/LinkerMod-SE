@@ -137,6 +137,7 @@ private:
     void WorkerLoop();
     static AsyncJobResult ExecuteJob(const JobItem& job);
 
+    mutable std::mutex lifecycleMutex_;
     mutable std::mutex queueMutex_;
     std::condition_variable cv_;
     std::deque<JobItem> queue_;
@@ -195,6 +196,7 @@ bool SubmitHashFile(std::uint32_t jobId,
 std::size_t PollCompleted(std::vector<AsyncJobResult>& out, int scriptInst = -1);
 void ResetInstance(int scriptInst = -1);
 void ShutdownAndDrain();
+void NotifyProcessDetach() noexcept;
 bool HasCompletedJobs() noexcept;
 bool IsRunning() noexcept;
 std::size_t PendingJobCount();

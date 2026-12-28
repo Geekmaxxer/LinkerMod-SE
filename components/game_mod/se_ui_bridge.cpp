@@ -1,7 +1,9 @@
 #include "stdafx.h"
 #include "se_ui_bridge.hpp"
 #include "se_gamepad_bridge.hpp"
+#include "se_plugin_bridge.hpp"
 #include "se_prof_snap_bridge.hpp"
+#include "se_render_bridge.hpp"
 #include "../se_core/se_gamepad.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
@@ -34,6 +36,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -80,6 +83,7 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 // =========================================================================
 
 dvar_s* g_seDevOverlayDvar = nullptr;
+std::recursive_mutex g_imguiMutex;
 ImGuiContext* g_imguiCtx = nullptr;
 IDirect3DDevice9* g_boundDevice = nullptr;
 IDirect3DStateBlock9* g_uiStateBlock = nullptr;
@@ -90,6 +94,7 @@ bool g_imguiInitialized = false;
 bool g_uiHooksInstalled = false;
 bool g_pluginCursorRequested = false;
 
+std::atomic<bool> g_imguiReady{false};
 std::atomic<bool> g_capturingMouse{false};
 std::atomic<bool> g_capturingKeyboard{false};
 std::atomic<bool> g_pendingTexturePurge{false};
@@ -261,7 +266,21 @@ void ApplyThemeForFrame(const se::ui::Theme& theme) {
 // Win32 Subclass WndProc (Zero-Overhead Fast-Path, Never Traps ESC)
 // =========================================================================
 
+void UnhookWndProcIfNeeded();
+
 LRESULT CALLBACK SE_UiSubclassWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCDESTROY) {
+        WNDPROC orig = g_origWndProc;
+        g_capturingMouse.store(false, std::memory_order_release);
+        g_capturingKeyboard.store(false, std::memory_order_release);
+        UnhookWndProcIfNeeded();
+        g_hwnd = nullptr;
+        if (orig) {
+            return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+        }
+        return DefWindowProcA(hwnd, msg, wParam, lParam);
+    }
+
     LRESULT handledRes = 0;
     if (SE_UiHandleWndProc(hwnd, msg, wParam, lParam, &handledRes)) {
         return handledRes;
@@ -360,6 +379,7 @@ bool EnsureImGuiInitialized(IDirect3DDevice9* device) {
     HookWndProcForHwnd(targetHwnd);
     g_boundDevice = device;
     g_imguiInitialized = true;
+    g_imguiReady.store(true, std::memory_order_release);
     se::log::Info("ui", "ImGui v%s lazy-initialized device=0x%p hwnd=0x%p",
                   IMGUI_VERSION, static_cast<void*>(device), static_cast<void*>(targetHwnd));
     return true;
@@ -369,13 +389,25 @@ bool EnsureImGuiInitialized(IDirect3DDevice9* device) {
 // SEH Wrapper for Native Plugin UI Draw Callbacks
 // =========================================================================
 
+static DWORD FilterPluginUiException(EXCEPTION_POINTERS* ep, DWORD* outExcCode, const void** outExcAddr) {
+    if (ep && ep->ExceptionRecord) {
+        if (outExcCode) *outExcCode = ep->ExceptionRecord->ExceptionCode;
+        if (outExcAddr) *outExcAddr = ep->ExceptionRecord->ExceptionAddress;
+    } else {
+        if (outExcCode) *outExcCode = 0u;
+        if (outExcAddr) *outExcAddr = nullptr;
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 bool SehInvokePluginUiCb(LmseUiDrawCb cb, void* imguiCtx, const LmseRenderDrawInfo* info,
-                         void* userData, DWORD* outExc) {
+                         void* userData, DWORD* outExcCode, const void** outExcAddr) {
+    if (outExcCode) *outExcCode = 0u;
+    if (outExcAddr) *outExcAddr = nullptr;
     __try {
         cb(imguiCtx, info, userData);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (outExc) *outExc = GetExceptionCode();
+    } __except (FilterPluginUiException(GetExceptionInformation(), outExcCode, outExcAddr)) {
         return false;
     }
 }
@@ -386,7 +418,8 @@ bool SehInvokePluginUiCb(LmseUiDrawCb cb, void* imguiCtx, const LmseRenderDrawIn
 
 void RenderRadialWheelWidget(const se::ui::Window& win, const se::ui::Widget& w,
                              float vpW, float vpH, const se::ui::Theme& theme) {
-    if (!w.bool_val || w.items.empty()) return;
+    // L5-11: Hide radial wheel during Pause Menu / non-gameplay states.
+    if (!w.bool_val || w.items.empty() || !SE_IsActiveGameplayForOverlays()) return;
 
     const int count = static_cast<int>(w.items.size());
     const float cx = vpW * 0.5f;
@@ -395,8 +428,8 @@ void RenderRadialWheelWidget(const se::ui::Window& win, const se::ui::Widget& w,
     const float innerR = outerR * 0.28f;
 
     ImGuiIO& io = ImGui::GetIO();
-    float dx = io.MousePos.x - cx;
-    float dy = io.MousePos.y - cy;
+    float deltaX = io.MousePos.x - cx;
+    float deltaY = io.MousePos.y - cy;
     const int primaryPad = se::gamepad::GetPrimaryConnectedPad();
     if (primaryPad >= 0 && se::gamepad::GetActiveGlyphType() != LMSE_GLYPH_KEYBOARD_MOUSE) {
         LmseGamepadState padSt{};
@@ -404,12 +437,12 @@ void RenderRadialWheelWidget(const se::ui::Window& win, const se::ui::Widget& w,
             const float sx = (std::fabs(padSt.rx) > 0.25f || std::fabs(padSt.ry) > 0.25f) ? padSt.rx : padSt.lx;
             const float sy = (std::fabs(padSt.rx) > 0.25f || std::fabs(padSt.ry) > 0.25f) ? padSt.ry : padSt.ly;
             if (std::fabs(sx) > 0.25f || std::fabs(sy) > 0.25f) {
-                dx = sx * outerR;
-                dy = -sy * outerR;
+                deltaX = sx * outerR;
+                deltaY = -sy * outerR;
             }
         }
     }
-    const int hovered = se::ui::ComputeRadialSector(dx, dy, innerR, count);
+    const int hovered = se::ui::ComputeRadialSector(deltaX, deltaY, innerR, count);
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (!dl) return;
@@ -1246,10 +1279,27 @@ void RenderDevOverlayInspector(const std::chrono::steady_clock::time_point& now)
 // GSC / CSC Parameter Reading Helpers
 // =========================================================================
 
+bool IsFiniteVec3(const float v[3]) {
+    return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+int SafeFloatToInt(float v, int defVal) {
+    if (!std::isfinite(v)) return defVal;
+    const double d = static_cast<double>(v);
+    constexpr double kMaxI = static_cast<double>((std::numeric_limits<int>::max)());
+    constexpr double kMinI = static_cast<double>((std::numeric_limits<int>::min)());
+    if (d >= kMaxI) return (std::numeric_limits<int>::max)();
+    if (d <= kMinI) return (std::numeric_limits<int>::min)();
+    return static_cast<int>(d);
+}
+
 float ReadFloatArg(scriptInstance_t inst, unsigned int idx, float defVal) {
     if (idx >= se::vm::GetNumParam(inst)) return defVal;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        return std::isfinite(v) ? v : defVal;
+    }
     if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
     return defVal;
 }
@@ -1258,8 +1308,21 @@ int ReadIntArg(scriptInstance_t inst, unsigned int idx, int defVal) {
     if (idx >= se::vm::GetNumParam(inst)) return defVal;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), defVal);
     return defVal;
+}
+
+bool ReadVec3ArgSafe(scriptInstance_t inst, unsigned int idx, float outVec[3]) {
+    if (idx >= se::vm::GetNumParam(inst) || se::vm::GetType(idx, inst) != se::vm::kVarVector) {
+        return false;
+    }
+    float tmp[3]{};
+    se::vm::GetVector(idx, tmp, inst);
+    if (!IsFiniteVec3(tmp)) return false;
+    outVec[0] = tmp[0];
+    outVec[1] = tmp[1];
+    outVec[2] = tmp[2];
+    return true;
 }
 
 std::string ReadStringArg(scriptInstance_t inst, unsigned int idx, const char* defVal = "") {
@@ -1297,7 +1360,10 @@ std::vector<std::string> ReadStringListArg(scriptInstance_t inst, unsigned int i
 
     if (t == se::vm::kVarPointer) {
         const unsigned int objId = se::vm::GetObject(idx, inst);
-        if (objId == 0u) return out;
+        const unsigned int objType = (objId != 0u) ? se::vm::GetObjectType(inst, objId) : 0u;
+        if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct) {
+            return out;
+        }
         std::vector<se::vm::ChildVarEntry> children;
         if (!se::vm::ReadArrayOrStructChildren(inst, objId, children)) return out;
 
@@ -1310,7 +1376,7 @@ std::vector<std::string> ReadStringListArg(scriptInstance_t inst, unsigned int i
                 if (s) valStr = s;
             } else if (c.valueType == se::vm::kVarInteger) {
                 valStr = std::to_string(c.u.intValue);
-            } else if (c.valueType == se::vm::kVarFloat) {
+            } else if (c.valueType == se::vm::kVarFloat && std::isfinite(c.u.floatValue)) {
                 char numBuf[32]{};
                 std::snprintf(numBuf, sizeof(numBuf), "%g", c.u.floatValue);
                 valStr = numBuf;
@@ -1425,10 +1491,8 @@ void __cdecl Builtin_SE_UI_AddText() {
     const std::string elemId = ReadStringArg(Inst, 1);
     const std::string text = ReadStringArg(Inst, 2);
     float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
-    if (se::vm::GetNumParam(Inst) >= 4 && se::vm::GetType(3, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(3, rgba, Inst);
-    }
-    rgba[3] = ReadFloatArg(Inst, 4, 1.0f);
+    ReadVec3ArgSafe(Inst, 3u, rgba);
+    rgba[3] = ReadFloatArg(Inst, 4u, 1.0f);
     const std::string parentTab = ReadStringArg(Inst, 5);
     se::vm::AddInt(se::ui::AddText(winId, elemId, text, rgba, parentTab) ? 1 : 0, Inst);
 }
@@ -1504,11 +1568,7 @@ void __cdecl Builtin_SE_UI_AddProgressBar() {
     const float frac = ReadFloatArg(Inst, 2, 0.0f);
     const std::string label = ReadStringArg(Inst, 3);
     float rgb[3]{0.20f, 0.78f, 0.35f};
-    const float* pRgb = nullptr;
-    if (se::vm::GetNumParam(Inst) >= 5 && se::vm::GetType(4, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(4, rgb, Inst);
-        pRgb = rgb;
-    }
+    const float* pRgb = ReadVec3ArgSafe(Inst, 4u, rgb) ? rgb : nullptr;
     const std::string parentTab = ReadStringArg(Inst, 5);
     se::vm::AddInt(se::ui::AddProgressBar(winId, elemId, frac, label, pRgb, parentTab) ? 1 : 0, Inst);
 }
@@ -1613,7 +1673,8 @@ void __cdecl Builtin_SE_UI_SetWidgetValue() {
     const int t = se::vm::GetType(2, Inst);
     bool ok = false;
     if (t == se::vm::kVarFloat) {
-        ok = se::ui::SetWidgetFloatValue(winId, elemId, se::vm::GetFloat(2, Inst));
+        const float v = se::vm::GetFloat(2, Inst);
+        ok = std::isfinite(v) && se::ui::SetWidgetFloatValue(winId, elemId, v);
     } else if (t == se::vm::kVarInteger) {
         ok = se::ui::SetWidgetIntValue(winId, elemId, se::vm::GetInt(2, Inst));
     } else if (t == se::vm::kVarString || t == se::vm::kVarIString) {
@@ -1690,19 +1751,26 @@ void __cdecl Builtin_SE_UI_SetTheme() {
     se::ui::Theme theme = se::ui::GetTheme();
     if (t0 == se::vm::kVarPointer) {
         const unsigned int objId = se::vm::GetObject(0, Inst);
+        const unsigned int objType = (objId != 0u) ? se::vm::GetObjectType(Inst, objId) : 0u;
+        if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct) {
+            se::vm::AddInt(0, Inst);
+            return;
+        }
         std::vector<se::vm::ChildVarEntry> children;
-        if (!objId || !se::vm::ReadArrayOrStructChildren(Inst, objId, children)) {
+        if (!se::vm::ReadArrayOrStructChildren(Inst, objId, children)) {
             se::vm::AddInt(0, Inst);
             return;
         }
         auto readChildFloat = [](const se::vm::ChildVarEntry& c, float defVal) -> float {
-            if (c.valueType == se::vm::kVarFloat) return c.u.floatValue;
+            if (c.valueType == se::vm::kVarFloat) {
+                return std::isfinite(c.u.floatValue) ? c.u.floatValue : defVal;
+            }
             if (c.valueType == se::vm::kVarInteger) return static_cast<float>(c.u.intValue);
             return defVal;
         };
         for (const auto& c : children) {
             if (!c.isStringKey) continue;
-            if (c.valueType == se::vm::kVarVector && c.u.vectorValue) {
+            if (c.valueType == se::vm::kVarVector && c.u.vectorValue && IsFiniteVec3(c.u.vectorValue)) {
                 if (c.stringKey == "accent") {
                     theme.accent[0] = c.u.vectorValue[0];
                     theme.accent[1] = c.u.vectorValue[1];
@@ -1738,21 +1806,14 @@ void __cdecl Builtin_SE_UI_SetTheme() {
     }
 
     // Positional arguments: (accentVec, [bgVec], [borderVec], [textVec], [rounding], [fontScale])
-    if (t0 == se::vm::kVarVector) {
-        se::vm::GetVector(0, theme.accent, Inst);
+    if (ReadVec3ArgSafe(Inst, 0u, theme.accent)) {
         theme.accent[3] = 1.0f;
     }
-    if (n >= 2 && se::vm::GetType(1, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(1, theme.bg, Inst);
-    }
-    if (n >= 3 && se::vm::GetType(2, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(2, theme.border, Inst);
-    }
-    if (n >= 4 && se::vm::GetType(3, Inst) == se::vm::kVarVector) {
-        se::vm::GetVector(3, theme.text, Inst);
-    }
-    if (n >= 5) theme.rounding = ReadFloatArg(Inst, 4, theme.rounding);
-    if (n >= 6) theme.font_scale = ReadFloatArg(Inst, 5, theme.font_scale);
+    ReadVec3ArgSafe(Inst, 1u, theme.bg);
+    ReadVec3ArgSafe(Inst, 2u, theme.border);
+    ReadVec3ArgSafe(Inst, 3u, theme.text);
+    if (n >= 5) theme.rounding = ReadFloatArg(Inst, 4u, theme.rounding);
+    if (n >= 6) theme.font_scale = ReadFloatArg(Inst, 5u, theme.font_scale);
 
     se::ui::SetTheme(theme);
     se::vm::AddInt(1, Inst);
@@ -1784,7 +1845,9 @@ void* LMSE_CALL Api_GetImGuiContext() {
 }
 
 uint32_t LMSE_CALL Api_RegisterUiDrawCallback(LmseUiDrawCb cb, void* userData) {
-    return se::ui::RegisterPluginCallback(cb, userData);
+    if (!cb) return 0u;
+    const std::uint32_t pluginId = SE_ResolvePluginIdFromAddress(reinterpret_cast<const void*>(cb));
+    return se::ui::RegisterPluginCallback(cb, userData, pluginId);
 }
 
 int LMSE_CALL Api_UnregisterUiDrawCallback(uint32_t handle) {
@@ -1878,22 +1941,29 @@ void SE_InstallUiHooks() {
 
 void SE_UninstallUiHooks() {
     UnhookWndProcIfNeeded();
-    ReleaseCachedUiTextures();
-    if (g_uiStateBlock) {
-        g_uiStateBlock->Release();
-        g_uiStateBlock = nullptr;
-    }
-    if (g_imguiInitialized) {
-        ImGui_ImplDX9_Shutdown();
-        ImGui_ImplWin32_Shutdown();
-        if (g_imguiCtx) {
-            ImGui::DestroyContext(g_imguiCtx);
-            g_imguiCtx = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_imguiMutex);
+        g_imguiReady.store(false, std::memory_order_release);
+        ReleaseCachedUiTextures();
+        if (g_uiStateBlock) {
+            g_uiStateBlock->Release();
+            g_uiStateBlock = nullptr;
         }
-        g_imguiInitialized = false;
+        if (g_imguiInitialized) {
+            if (g_imguiCtx) {
+                ImGui::SetCurrentContext(g_imguiCtx);
+            }
+            ImGui_ImplDX9_Shutdown();
+            ImGui_ImplWin32_Shutdown();
+            if (g_imguiCtx) {
+                ImGui::DestroyContext(g_imguiCtx);
+                g_imguiCtx = nullptr;
+            }
+            g_imguiInitialized = false;
+        }
+        g_boundDevice = nullptr;
+        g_hwnd = nullptr;
     }
-    g_boundDevice = nullptr;
-    g_hwnd = nullptr;
     g_capturingMouse.store(false, std::memory_order_release);
     g_capturingKeyboard.store(false, std::memory_order_release);
     se::ui::ClearAll();
@@ -1953,8 +2023,37 @@ void SE_UiTickEvents() {
     }
 }
 
+bool SE_UiHasPendingCleanup() noexcept {
+    return g_pendingTexturePurge.load(std::memory_order_acquire);
+}
+
+void SE_UiRemovePluginCallbacks(std::uint32_t pluginId) {
+    se::ui::RemovePluginCallbacksForPlugin(pluginId);
+}
+
 bool SE_UiHandleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT* outResult) {
-    if (!g_imguiInitialized || !g_imguiCtx) return false;
+    // L5-12: Always release cursor/capture cleanly on Alt-Tab / focus loss so input is never trapped.
+    if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && wParam == FALSE)) {
+        g_capturingMouse.store(false, std::memory_order_release);
+        g_capturingKeyboard.store(false, std::memory_order_release);
+        if (g_pluginCursorRequested || se::input::GetCursorMode()) {
+            g_pluginCursorRequested = false;
+            se::input::SetCursorMode(false);
+        }
+        if (GetCapture() == hwnd) {
+            ReleaseCapture();
+        }
+        if (g_imguiReady.load(std::memory_order_acquire)) {
+            std::lock_guard<std::recursive_mutex> lock(g_imguiMutex);
+            if (g_imguiInitialized && g_imguiCtx) {
+                ImGui::SetCurrentContext(g_imguiCtx);
+                ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
+            }
+        }
+        return false;
+    }
+
+    if (!g_imguiReady.load(std::memory_order_acquire)) return false;
 
     const bool devOn = IsDevOverlayEnabled();
     const bool interactiveUi = devOn || se::ui::HasAnyInteractiveUi();
@@ -1970,6 +2069,9 @@ bool SE_UiHandleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESU
         return false;
     }
 
+    std::lock_guard<std::recursive_mutex> lock(g_imguiMutex);
+    if (!g_imguiInitialized || !g_imguiCtx) return false;
+
     ImGui::SetCurrentContext(g_imguiCtx);
     ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
 
@@ -1983,7 +2085,13 @@ bool SE_UiHandleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESU
         msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP || msg == WM_MBUTTONDBLCLK ||
         msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
 
-    if (isMouseMsg && io.WantCaptureMouse && (se::input::GetCursorMode() || devOn)) {
+    // L5-12: Do not let se_devoverlay steal mouse clicks when the stock Pause Menu
+    // (keyCatchers & 0x10) is open unless the user is explicitly interacting.
+    const bool pauseMenuOpen =
+        ((*reinterpret_cast<const std::uint32_t*>(kClientKeyCatchersAddr) & 0x10u) != 0u);
+    const bool explicitInteraction = se::input::GetCursorMode() || ImGui::IsAnyItemActive() || io.WantTextInput;
+    if (isMouseMsg && io.WantCaptureMouse &&
+        (se::input::GetCursorMode() || (devOn && (!pauseMenuOpen || explicitInteraction)))) {
         if (outResult) *outResult = 0;
         return true;
     }
@@ -2004,6 +2112,7 @@ void SE_UiRenderFrame(IDirect3DDevice9* device) {
     if (!device) return;
 
     if (g_pendingTexturePurge.exchange(false, std::memory_order_acq_rel)) {
+        std::lock_guard<std::recursive_mutex> lock(g_imguiMutex);
         ReleaseCachedUiTextures();
     }
 
@@ -2016,6 +2125,7 @@ void SE_UiRenderFrame(IDirect3DDevice9* device) {
         return;
     }
 
+    std::lock_guard<std::recursive_mutex> lock(g_imguiMutex);
     if (!EnsureImGuiInitialized(device)) {
         return;
     }
@@ -2077,10 +2187,15 @@ void SE_UiRenderFrame(IDirect3DDevice9* device) {
 
         for (const auto& entry : pluginCbs) {
             if (!entry.fn) continue;
-            DWORD exc = 0u;
-            if (!SehInvokePluginUiCb(entry.fn, g_imguiCtx, &info, entry.user_data, &exc)) {
-                se::log::Error("ui", "plugin UI draw callback handle=%u faulted exc=0x%08lX",
-                               entry.handle, static_cast<unsigned long>(exc));
+            DWORD excCode = 0u;
+            const void* excAddr = nullptr;
+            if (!SehInvokePluginUiCb(entry.fn, g_imguiCtx, &info, entry.user_data, &excCode, &excAddr)) {
+                se::log::Error("ui", "plugin UI draw callback handle=%u pluginId=%u faulted exc=0x%08lX addr=0x%p",
+                               entry.handle, entry.pluginId,
+                               static_cast<unsigned long>(excCode), excAddr);
+                se::ui::UnregisterPluginCallback(entry.handle);
+                SE_MarkPluginFaultedWithAddress(entry.pluginId, "OnImGuiDraw",
+                                                static_cast<unsigned long>(excCode), excAddr);
             }
         }
     }
@@ -2106,6 +2221,7 @@ void SE_UiRenderFrame(IDirect3DDevice9* device) {
 }
 
 void SE_UiOnDeviceLost() {
+    std::lock_guard<std::recursive_mutex> lock(g_imguiMutex);
     ReleaseCachedUiTextures();
     if (g_uiStateBlock) {
         g_uiStateBlock->Release();
@@ -2118,10 +2234,9 @@ void SE_UiOnDeviceLost() {
 }
 
 void SE_UiOnDeviceReset() {
-    if (g_imguiInitialized && g_imguiCtx) {
-        ImGui::SetCurrentContext(g_imguiCtx);
-        ImGui_ImplDX9_CreateDeviceObjects();
-    }
+    // L5-01: Do NOT eagerly call ImGui_ImplDX9_CreateDeviceObjects() here because the D3D9 device
+    // pointer may have changed (or been recreated). ImGui_ImplDX9_NewFrame() lazily recreates the
+    // font texture after EnsureImGuiInitialized(device) confirms g_boundDevice == device.
 }
 
 const LmseUiApi* SE_GetUiApi() {

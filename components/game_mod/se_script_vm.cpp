@@ -58,7 +58,6 @@ using Sys_GetValue_t = void*(__cdecl*)(int);
 
 const auto kGetNumParam = reinterpret_cast<GetNumParam_t>(0x005C6DA0u);
 const auto kGetType = reinterpret_cast<GetType_t>(0x0043FAD0u);
-const auto kIsDefined = reinterpret_cast<IsDefined_t>(0x005F9B80u);
 const auto kGetInt = reinterpret_cast<GetInt_t>(0x004C1BB0u);
 const auto kGetFloat = reinterpret_cast<GetFloat_t>(0x00473380u);
 const auto kGetString = reinterpret_cast<GetString_t>(0x00567CB0u);
@@ -142,7 +141,9 @@ void PushFunctionPointer(const char* codePos, scriptInstance_t inst) {
 
 unsigned int GetNumParam(scriptInstance_t inst) { return kGetNumParam(inst); }
 int GetType(unsigned int index, scriptInstance_t inst) { return kGetType(index, inst); }
-bool IsDefined(unsigned int index, scriptInstance_t inst) { return kIsDefined(index, inst) != 0; }
+bool IsDefined(unsigned int index, scriptInstance_t inst) {
+    return index < kGetNumParam(inst) && kGetType(index, inst) != kVarUndefined;
+}
 int GetInt(unsigned int index, scriptInstance_t inst) { return kGetInt(index, inst); }
 float GetFloat(unsigned int index, scriptInstance_t inst) { return kGetFloat(index, inst); }
 const char* GetString(unsigned int index, scriptInstance_t inst) { return kGetString(index, inst); }

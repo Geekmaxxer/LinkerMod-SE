@@ -17,7 +17,7 @@
 
 namespace se::profiler {
 
-extern "C" volatile std::uint8_t g_se_profiler_active = 0u;
+extern "C" std::atomic<std::uint8_t> g_se_profiler_active{0u};
 
 namespace {
 
@@ -129,13 +129,13 @@ void ProfilerEngine::Start(std::uint64_t nowUs) {
         if (start_time_us_ == 0u) {
             start_time_us_ = ts;
         }
-        g_se_profiler_active = 1u;
+        g_se_profiler_active.store(1u, std::memory_order_release);
         profiling_.store(true, std::memory_order_release);
     }
 }
 
 void ProfilerEngine::Stop() {
-    g_se_profiler_active = 0u;
+    g_se_profiler_active.store(0u, std::memory_order_release);
     profiling_.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(profiler_mutex_);
     for (auto& inst : instances_) {
@@ -735,6 +735,7 @@ bool ProfilerEngine::ReplayRecordFrame(std::uint32_t timeMs,
 }
 
 void ProfilerEngine::ReplayStop() {
+    std::lock_guard<std::mutex> lock(replay_mutex_);
     replay_recording_.store(false, std::memory_order_release);
     replay_playing_.store(false, std::memory_order_release);
 }
@@ -751,12 +752,12 @@ bool ProfilerEngine::ReplayStartPlay() {
 }
 
 bool ProfilerEngine::ReplaySample(std::uint32_t timeMs, ReplayFrame& outFrame) const {
-    if (!replay_playing_.load(std::memory_order_relaxed)) {
+    if (!replay_playing_.load(std::memory_order_acquire)) {
         return false;
     }
 
     std::lock_guard<std::mutex> lock(replay_mutex_);
-    if (replay_frames_.empty()) {
+    if (!replay_playing_.load(std::memory_order_relaxed) || replay_frames_.empty()) {
         return false;
     }
 
@@ -824,7 +825,7 @@ void ProfilerEngine::ResetInstance(int inst) {
 }
 
 void ProfilerEngine::ResetAll() {
-    g_se_profiler_active = 0u;
+    g_se_profiler_active.store(0u, std::memory_order_release);
     profiling_.store(false, std::memory_order_release);
     freecam_enabled_.store(false, std::memory_order_release);
     replay_recording_.store(false, std::memory_order_release);

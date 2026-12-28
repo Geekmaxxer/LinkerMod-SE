@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -127,24 +128,74 @@ std::uint64_t NowSteadyMs() {
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-float GetParamNumber(unsigned int idx, scriptInstance_t inst, float fallback = 0.0f) {
-    if (se::vm::GetNumParam(inst) <= idx) return fallback;
+int SafeFloatToInt(float v, int fallback = 0, int minVal = INT_MIN, int maxVal = INT_MAX) {
+    if (!std::isfinite(v)) return fallback;
+    const double d = static_cast<double>(v);
+    if (d <= static_cast<double>(minVal)) return minVal;
+    if (d >= static_cast<double>(maxVal)) return maxVal;
+    return static_cast<int>(d);
+}
+
+bool IsStringType(int t) {
+    return t == se::vm::kVarString || t == se::vm::kVarIString;
+}
+
+bool TryGetStringParam(unsigned int idx, scriptInstance_t inst, const char*& outStr) {
+    outStr = nullptr;
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    if (!IsStringType(se::vm::GetType(idx, inst))) return false;
+    outStr = se::vm::GetString(idx, inst);
+    return outStr != nullptr;
+}
+
+bool TryGetFiniteFloatParam(unsigned int idx, scriptInstance_t inst, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
-    if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
-    return fallback;
+    if (t == se::vm::kVarFloat) {
+        const float f = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(f)) return false;
+        outVal = f;
+        return true;
+    }
+    if (t == se::vm::kVarInteger) {
+        outVal = static_cast<float>(se::vm::GetInt(idx, inst));
+        return true;
+    }
+    return false;
+}
+
+bool IsEntityInUse(int entnum) {
+    if (entnum < 0 || entnum >= MAX_GENTITIES) return false;
+    return reinterpret_cast<const std::uint8_t*>(&g_entities[entnum])[0xDDu] != 0u;
+}
+
+bool TryGetEntityRefParam(unsigned int idx, scriptInstance_t inst, scr_entref_t& outRef) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    if (se::vm::GetType(idx, inst) != se::vm::kVarPointer) return false;
+    const unsigned int objId = se::vm::GetObject(idx, inst);
+    if (objId == 0u || se::vm::GetObjectType(inst, objId) != se::vm::kObjTypeEntity) {
+        return false;
+    }
+    outRef = se::vm::GetEntityRef(idx, inst);
+    return true;
+}
+
+float GetParamNumber(unsigned int idx, scriptInstance_t inst, float fallback = 0.0f) {
+    float v = fallback;
+    return TryGetFiniteFloatParam(idx, inst, v) ? v : fallback;
 }
 
 int GetParamInt(unsigned int idx, scriptInstance_t inst, int fallback = 0) {
     if (se::vm::GetNumParam(inst) <= idx) return fallback;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), fallback);
     return fallback;
 }
 
 gentity_s* ResolveEntityRef(scr_entref_t entref) {
     if (entref.classnum != 0u || entref.entnum >= MAX_GENTITIES) return nullptr;
+    if (!IsEntityInUse(static_cast<int>(entref.entnum))) return nullptr;
     return &g_entities[entref.entnum];
 }
 
@@ -170,6 +221,14 @@ const char* WeaponNameFromIndex(int weaponIndex) {
 
 bool IsFiniteVec3(const float v[3]) {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+bool IsSafeWorldVec3(const float v[3]) {
+    constexpr float kMaxCoord = 1e6f;
+    return IsFiniteVec3(v) &&
+           std::fabs(v[0]) <= kMaxCoord &&
+           std::fabs(v[1]) <= kMaxCoord &&
+           std::fabs(v[2]) <= kMaxCoord;
 }
 
 bool NormalizeVec3(const float in[3], float out[3]) {
@@ -327,10 +386,10 @@ static int TryReadClientBoneOriginSeh(int entNum, std::uint16_t tagAtom, float o
         const float* t = mats[boneIdx].trans;
         if (!IsFiniteVec3(t)) return 0;
 
-        const float dx = t[0] - entOrg[0];
-        const float dy = t[1] - entOrg[1];
-        const float dz = t[2] - entOrg[2];
-        const float distSq = dx * dx + dy * dy + dz * dz;
+        const float deltaX = t[0] - entOrg[0];
+        const float deltaY = t[1] - entOrg[1];
+        const float deltaZ = t[2] - entOrg[2];
+        const float distSq = deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ;
         if (distSq <= 180.0f * 180.0f && (t[0] != 0.0f || t[1] != 0.0f || t[2] != 0.0f)) {
             outOrigin[0] = t[0];
             outOrigin[1] = t[1];
@@ -367,10 +426,10 @@ static int TryReadServerBoneOriginSeh(int entNum, std::uint16_t tagAtom, float o
         const float* t = mats[boneIdx].trans;
         if (!IsFiniteVec3(t)) return 0;
 
-        const float dx = t[0] - entOrg[0];
-        const float dy = t[1] - entOrg[1];
-        const float dz = t[2] - entOrg[2];
-        const float distSq = dx * dx + dy * dy + dz * dz;
+        const float deltaX = t[0] - entOrg[0];
+        const float deltaY = t[1] - entOrg[1];
+        const float deltaZ = t[2] - entOrg[2];
+        const float distSq = deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ;
         if (distSq <= 180.0f * 180.0f && (t[0] != 0.0f || t[1] != 0.0f || t[2] != 0.0f)) {
             outOrigin[0] = t[0];
             outOrigin[1] = t[1];
@@ -671,19 +730,23 @@ void __cdecl hk_G_ExplodeMissile(gentity_s* ent) {
 void __cdecl EntCmd_SE_PlayAnim(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
     const unsigned int argc = se::vm::GetNumParam(SCRIPTINSTANCE_SERVER);
-    if (!ent || argc < 3u || se::vm::GetType(0, SCRIPTINSTANCE_SERVER) != se::vm::kVarString) {
+    const char* animName = nullptr;
+    float weight = 1.0f;
+    float blendTime = 0.2f;
+    if (!ent || argc < 3u ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, animName) || !animName[0] ||
+        !TryGetFiniteFloatParam(1, SCRIPTINSTANCE_SERVER, weight) ||
+        !TryGetFiniteFloatParam(2, SCRIPTINSTANCE_SERVER, blendTime)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
 
-    const char* animName = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    float weight = GetParamNumber(1, SCRIPTINSTANCE_SERVER, 1.0f);
-    float blendTime = GetParamNumber(2, SCRIPTINSTANCE_SERVER, 0.2f);
-    float rate = (argc >= 4u) ? GetParamNumber(3, SCRIPTINSTANCE_SERVER, 1.0f) : 1.0f;
-
-    if (!animName || !animName[0] || !std::isfinite(weight) || !std::isfinite(blendTime) || !std::isfinite(rate)) {
-        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
-        return;
+    float rate = 1.0f;
+    if (argc >= 4u && se::vm::IsDefined(3, SCRIPTINSTANCE_SERVER)) {
+        if (!TryGetFiniteFloatParam(3, SCRIPTINSTANCE_SERVER, rate)) {
+            se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+            return;
+        }
     }
 
     DObj* dobj = kCom_GetServerDObj(ent->s.number);
@@ -711,13 +774,8 @@ void __cdecl EntCmd_SE_PlayAnim(scr_entref_t entref) {
 
 void __cdecl EntCmd_SE_SetAnimRate(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
-    if (!ent || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
-        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-
-    float rate = GetParamNumber(0, SCRIPTINSTANCE_SERVER, 1.0f);
-    if (!std::isfinite(rate) || rate < 0.0f) {
+    float rate = 1.0f;
+    if (!ent || !TryGetFiniteFloatParam(0, SCRIPTINSTANCE_SERVER, rate) || rate < 0.0f) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -759,13 +817,8 @@ void __cdecl EntCmd_SE_SetAnimRate(scr_entref_t entref) {
 
 void __cdecl EntCmd_SE_SetAnimTime(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
-    if (!ent || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
-        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-
-    float frac = GetParamNumber(0, SCRIPTINSTANCE_SERVER, 0.0f);
-    if (!std::isfinite(frac)) {
+    float frac = 0.0f;
+    if (!ent || !TryGetFiniteFloatParam(0, SCRIPTINSTANCE_SERVER, frac)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -832,23 +885,21 @@ float ResolveAnimLengthGlobal(const char* animName, gentity_s* preferredEnt) {
 }
 
 void __cdecl GScr_SE_GetAnimLength() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u ||
-        se::vm::GetType(0, SCRIPTINSTANCE_SERVER) != se::vm::kVarString) {
+    const char* animName = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, animName)) {
         se::vm::AddFloat(0.0f, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* animName = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     se::vm::AddFloat(ResolveAnimLengthGlobal(animName, nullptr), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl EntCmd_SE_GetAnimLength(scr_entref_t entref) {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u ||
-        se::vm::GetType(0, SCRIPTINSTANCE_SERVER) != se::vm::kVarString) {
+    const char* animName = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, animName)) {
         se::vm::AddFloat(0.0f, SCRIPTINSTANCE_SERVER);
         return;
     }
     gentity_s* ent = ResolveEntityRef(entref);
-    const char* animName = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     se::vm::AddFloat(ResolveAnimLengthGlobal(animName, ent), SCRIPTINSTANCE_SERVER);
 }
 
@@ -859,10 +910,19 @@ void __cdecl EntCmd_SE_ClearAnim(scr_entref_t entref) {
         return;
     }
 
-    const char* animName = (se::vm::GetType(0, SCRIPTINSTANCE_SERVER) == se::vm::kVarString)
-        ? se::vm::GetString(0, SCRIPTINSTANCE_SERVER) : "";
-    float blendTime = GetParamNumber(1, SCRIPTINSTANCE_SERVER, 0.2f);
-    if (!std::isfinite(blendTime) || blendTime < 0.0f) blendTime = 0.0f;
+    const char* animName = "";
+    if (se::vm::IsDefined(0, SCRIPTINSTANCE_SERVER)) {
+        if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, animName)) {
+            se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+            return;
+        }
+    }
+    float blendTime = 0.2f;
+    if (!TryGetFiniteFloatParam(1, SCRIPTINSTANCE_SERVER, blendTime)) {
+        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+        return;
+    }
+    if (blendTime < 0.0f) blendTime = 0.0f;
 
     void* tree = kG_GetEntAnimTreeSafe(ent);
     void* anims = tree ? kXAnimGetAnimsFromTree(tree) : nullptr;
@@ -890,12 +950,8 @@ void __cdecl EntCmd_SE_ClearAnim(scr_entref_t entref) {
 void __cdecl ActorCmd_SE_SetAISightRange(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
     std::uint8_t* actor = GetActorPtr(ent);
-    if (!actor || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
-        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const float dist = GetParamNumber(0, SCRIPTINSTANCE_SERVER, -1.0f);
-    if (!std::isfinite(dist) || dist < 0.0f) {
+    float dist = -1.0f;
+    if (!actor || !TryGetFiniteFloatParam(0, SCRIPTINSTANCE_SERVER, dist) || dist < 0.0f || dist > 1e6f) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -918,12 +974,8 @@ void __cdecl ActorCmd_SE_GetAISightRange(scr_entref_t entref) {
 void __cdecl ActorCmd_SE_SetAIGoalRadius(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
     std::uint8_t* actor = GetActorPtr(ent);
-    if (!actor || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
-        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const float radius = GetParamNumber(0, SCRIPTINSTANCE_SERVER, -1.0f);
-    if (!std::isfinite(radius) || radius < 0.0f) {
+    float radius = -1.0f;
+    if (!actor || !TryGetFiniteFloatParam(0, SCRIPTINSTANCE_SERVER, radius) || radius < 0.0f || radius > 1e6f) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -937,16 +989,11 @@ void __cdecl ActorCmd_SE_SetAIGoalRadius(scr_entref_t entref) {
 
 void __cdecl GScr_SE_SpawnProjectile() {
     const unsigned int argc = se::vm::GetNumParam(SCRIPTINSTANCE_SERVER);
+    const char* weaponName = nullptr;
     if (argc < 3u ||
-        se::vm::GetType(0, SCRIPTINSTANCE_SERVER) != se::vm::kVarString ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, weaponName) || !weaponName[0] ||
         se::vm::GetType(1, SCRIPTINSTANCE_SERVER) != se::vm::kVarVector ||
         se::vm::GetType(2, SCRIPTINSTANCE_SERVER) != se::vm::kVarVector) {
-        se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
-        return;
-    }
-
-    const char* weaponName = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    if (!weaponName || !weaponName[0]) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -964,30 +1011,38 @@ void __cdecl GScr_SE_SpawnProjectile() {
     float velocity[3]{};
     se::vm::GetVector(1, origin, SCRIPTINSTANCE_SERVER);
     se::vm::GetVector(2, velocity, SCRIPTINSTANCE_SERVER);
-    if (!IsFiniteVec3(origin) || !IsFiniteVec3(velocity)) {
+    if (!IsSafeWorldVec3(origin) || !IsSafeWorldVec3(velocity)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
 
     gentity_s* ownerEnt = &g_entities[kDefaultWorldEntNum];
-    if (argc >= 4u && se::vm::GetType(3, SCRIPTINSTANCE_SERVER) == se::vm::kVarPointer) {
-        const auto ref = se::vm::GetEntityRef(3, SCRIPTINSTANCE_SERVER);
-        if (ref.classnum == 0u && ref.entnum < MAX_GENTITIES) {
-            ownerEnt = &g_entities[ref.entnum];
+    if (argc >= 4u && se::vm::IsDefined(3, SCRIPTINSTANCE_SERVER)) {
+        scr_entref_t ref{};
+        if (!TryGetEntityRefParam(3, SCRIPTINSTANCE_SERVER, ref) ||
+            ref.classnum != 0u || ref.entnum >= MAX_GENTITIES ||
+            !IsEntityInUse(static_cast<int>(ref.entnum))) {
+            se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
+            return;
         }
+        ownerEnt = &g_entities[ref.entnum];
     }
 
     gentity_s* targetEnt = nullptr;
-    if (argc >= 5u && se::vm::GetType(4, SCRIPTINSTANCE_SERVER) == se::vm::kVarPointer) {
-        const auto ref = se::vm::GetEntityRef(4, SCRIPTINSTANCE_SERVER);
-        if (ref.classnum == 0u && ref.entnum < MAX_GENTITIES) {
-            targetEnt = &g_entities[ref.entnum];
+    if (argc >= 5u && se::vm::IsDefined(4, SCRIPTINSTANCE_SERVER)) {
+        scr_entref_t ref{};
+        if (!TryGetEntityRefParam(4, SCRIPTINSTANCE_SERVER, ref) ||
+            ref.classnum != 0u || ref.entnum >= MAX_GENTITIES ||
+            !IsEntityInUse(static_cast<int>(ref.entnum))) {
+            se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
+            return;
         }
+        targetEnt = &g_entities[ref.entnum];
     }
 
     float dir[3]{1.0f, 0.0f, 0.0f};
     const float speedSq = velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2];
-    const bool hasCustomVel = (speedSq > 1e-4f);
+    const bool hasCustomVel = (std::isfinite(speedSq) && speedSq > 1e-4f);
     if (hasCustomVel) {
         const float inv = 1.0f / std::sqrt(speedSq);
         dir[0] = velocity[0] * inv;
@@ -1067,26 +1122,25 @@ void __cdecl GScr_SE_OnProjectileExplode() {
 
 void __cdecl EntCmd_SE_SetHitlocDamageScale(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
-    if (!ent || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2u ||
-        se::vm::GetType(0, SCRIPTINSTANCE_SERVER) != se::vm::kVarString) {
+    const char* hitloc = nullptr;
+    float scale = -1.0f;
+    if (!ent || !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, hitloc) ||
+        !TryGetFiniteFloatParam(1, SCRIPTINSTANCE_SERVER, scale)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* hitloc = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const float scale = GetParamNumber(1, SCRIPTINSTANCE_SERVER, -1.0f);
-    se::vm::AddBool(se::world::SetHitlocScale(entref.entnum, hitloc ? hitloc : "", scale),
+    se::vm::AddBool(se::world::SetHitlocScale(entref.entnum, hitloc, scale),
                     SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl EntCmd_SE_GetHitlocDamageScale(scr_entref_t entref) {
     gentity_s* ent = ResolveEntityRef(entref);
-    if (!ent || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u ||
-        se::vm::GetType(0, SCRIPTINSTANCE_SERVER) != se::vm::kVarString) {
+    const char* hitloc = nullptr;
+    if (!ent || !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, hitloc)) {
         se::vm::AddFloat(1.0f, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* hitloc = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    se::vm::AddFloat(se::world::GetHitlocScale(entref.entnum, hitloc ? hitloc : ""),
+    se::vm::AddFloat(se::world::GetHitlocScale(entref.entnum, hitloc),
                      SCRIPTINSTANCE_SERVER);
 }
 
@@ -1125,7 +1179,8 @@ void PushTraceResultToVm(const trace_t& tr, const float hitPos[3], float reportF
     addVecKey("position", hitPos);
     addVecKey("normal", tr.normal.vec.v);
 
-    if (tr.hitType == TRACE_HITTYPE_ENTITY && tr.hitId < kDefaultWorldEntNum) {
+    if (tr.hitType == TRACE_HITTYPE_ENTITY && tr.hitId < kDefaultWorldEntNum &&
+        IsEntityInUse(static_cast<int>(tr.hitId))) {
         se::vm::AddEntity(&g_entities[tr.hitId], inst);
         const unsigned int sl = se::vm::SL_GetString("entity", 0u, inst);
         se::vm::AddArrayStringIndexed(sl, inst);
@@ -1142,13 +1197,15 @@ int ParseOptionalIgnoreEntParam(unsigned int paramIdx) {
     if (se::vm::GetNumParam(inst) <= paramIdx) return kEntityNumNone;
     const int t = se::vm::GetType(paramIdx, inst);
     if (t == se::vm::kVarPointer) {
-        const auto ref = se::vm::GetEntityRef(paramIdx, inst);
-        if (ref.classnum == 0u && ref.entnum < MAX_GENTITIES) {
+        scr_entref_t ref{};
+        if (TryGetEntityRefParam(paramIdx, inst, ref) &&
+            ref.classnum == 0u && ref.entnum < MAX_GENTITIES &&
+            IsEntityInUse(static_cast<int>(ref.entnum))) {
             return static_cast<int>(ref.entnum);
         }
     } else if (t == se::vm::kVarInteger) {
         const int n = se::vm::GetInt(paramIdx, inst);
-        if (n >= 0 && n < MAX_GENTITIES) return n;
+        if (n >= 0 && n < MAX_GENTITIES && IsEntityInUse(n)) return n;
     }
     return kEntityNumNone;
 }
@@ -1187,6 +1244,16 @@ void __cdecl GScr_SE_TraceBox() {
     se::vm::GetVector(1, end, inst);
     se::vm::GetVector(2, mins, inst);
     se::vm::GetVector(3, maxs, inst);
+    if (!IsSafeWorldVec3(start) || !IsSafeWorldVec3(end) ||
+        !IsSafeWorldVec3(mins) || !IsSafeWorldVec3(maxs)) {
+        se::vm::AddUndefined(inst);
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (mins[i] > maxs[i]) {
+            std::swap(mins[i], maxs[i]);
+        }
+    }
 
     const int passEntNum = ParseOptionalIgnoreEntParam(4u);
     const int contentMask = (argc >= 6u && se::vm::IsDefined(5u, inst))
@@ -1202,9 +1269,12 @@ void __cdecl GScr_SE_TraceBox() {
 void __cdecl GScr_SE_TraceSphere() {
     const auto inst = SCRIPTINSTANCE_SERVER;
     const unsigned int argc = se::vm::GetNumParam(inst);
+    float radius = -1.0f;
     if (argc < 3u ||
         se::vm::GetType(0, inst) != se::vm::kVarVector ||
-        se::vm::GetType(1, inst) != se::vm::kVarVector) {
+        se::vm::GetType(1, inst) != se::vm::kVarVector ||
+        !TryGetFiniteFloatParam(2u, inst, radius) ||
+        radius < 0.0f || radius > 1e6f) {
         se::vm::AddUndefined(inst);
         return;
     }
@@ -1212,7 +1282,10 @@ void __cdecl GScr_SE_TraceSphere() {
     float start[3]{}, end[3]{};
     se::vm::GetVector(0, start, inst);
     se::vm::GetVector(1, end, inst);
-    const float radius = (std::max)(0.0f, GetParamNumber(2u, inst, 0.0f));
+    if (!IsSafeWorldVec3(start) || !IsSafeWorldVec3(end)) {
+        se::vm::AddUndefined(inst);
+        return;
+    }
     const float mins[3]{-radius, -radius, -radius};
     const float maxs[3]{radius, radius, radius};
 
@@ -1245,6 +1318,16 @@ void __cdecl GScr_SE_TraceAllEntities() {
     se::vm::GetVector(1, end, inst);
     se::vm::GetVector(2, mins, inst);
     se::vm::GetVector(3, maxs, inst);
+    if (!IsSafeWorldVec3(start) || !IsSafeWorldVec3(end) ||
+        !IsSafeWorldVec3(mins) || !IsSafeWorldVec3(maxs)) {
+        se::vm::MakeArray(inst);
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (mins[i] > maxs[i]) {
+            std::swap(mins[i], maxs[i]);
+        }
+    }
 
     const int contentMask = (argc >= 5u && se::vm::IsDefined(4u, inst))
         ? GetParamInt(4u, inst, kDefaultTraceContentMask)
@@ -1323,9 +1406,11 @@ void __cdecl GScr_SE_TraceAllEntities() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_AddDynamicLight() {
     const unsigned int argc = se::vm::GetNumParam(Inst);
+    float radius = 128.0f;
     if (argc < 3u ||
         se::vm::GetType(0, Inst) != se::vm::kVarVector ||
-        se::vm::GetType(1, Inst) != se::vm::kVarVector) {
+        se::vm::GetType(1, Inst) != se::vm::kVarVector ||
+        !TryGetFiniteFloatParam(2u, Inst, radius)) {
         se::vm::AddBool(false, Inst);
         return;
     }
@@ -1333,7 +1418,10 @@ void __cdecl Builtin_SE_AddDynamicLight() {
     float origin[3]{}, rgb[3]{};
     se::vm::GetVector(0, origin, Inst);
     se::vm::GetVector(1, rgb, Inst);
-    const float radius = GetParamNumber(2u, Inst, 128.0f);
+    if (!IsSafeWorldVec3(origin) || !IsFiniteVec3(rgb)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
     const float intensity = (argc >= 4u) ? GetParamNumber(3u, Inst, 1.0f) : 1.0f;
     const int rawDur = (argc >= 5u) ? GetParamInt(4u, Inst, 0) : 0;
     const auto durMs = static_cast<std::uint32_t>((std::max)(0, rawDur));
@@ -1353,21 +1441,32 @@ void __cdecl Builtin_SE_ClearDynamicLights() {
 template <scriptInstance_t Inst>
 void __cdecl Method_SE_AttachDynamicLight(scr_entref_t entref) {
     const unsigned int argc = se::vm::GetNumParam(Inst);
+    const char* tagName = nullptr;
+    float radius = 128.0f;
     if (entref.classnum != 0u || entref.entnum >= MAX_GENTITIES || argc < 3u ||
-        se::vm::GetType(0, Inst) != se::vm::kVarString ||
-        se::vm::GetType(1, Inst) != se::vm::kVarVector) {
+        !TryGetStringParam(0, Inst, tagName) ||
+        se::vm::GetType(1, Inst) != se::vm::kVarVector ||
+        !TryGetFiniteFloatParam(2u, Inst, radius)) {
         se::vm::AddBool(false, Inst);
         return;
     }
+    if constexpr (Inst == SCRIPTINSTANCE_SERVER) {
+        if (!IsEntityInUse(static_cast<int>(entref.entnum))) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
+    }
 
-    const char* tagName = se::vm::GetString(0, Inst);
     float rgb[3]{};
     se::vm::GetVector(1, rgb, Inst);
-    const float radius = GetParamNumber(2u, Inst, 128.0f);
+    if (!IsFiniteVec3(rgb)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
     const float intensity = (argc >= 4u) ? GetParamNumber(3u, Inst, 1.0f) : 1.0f;
 
     const bool ok = se::world::AttachDynamicLight(
-        static_cast<int>(entref.entnum), tagName ? tagName : "",
+        static_cast<int>(entref.entnum), tagName,
         rgb[0], rgb[1], rgb[2], radius, intensity);
     se::vm::AddBool(ok, Inst);
 }
@@ -1378,20 +1477,31 @@ void __cdecl Method_SE_DetachDynamicLight(scr_entref_t entref) {
         se::vm::AddBool(false, Inst);
         return;
     }
+    if constexpr (Inst == SCRIPTINSTANCE_SERVER) {
+        if (!IsEntityInUse(static_cast<int>(entref.entnum))) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
+    }
     se::world::DetachDynamicLight(static_cast<int>(entref.entnum));
     se::vm::AddBool(true, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Method_SE_GetTagOrigin(scr_entref_t entref) {
+    const char* tagName = nullptr;
     if (entref.classnum != 0u || entref.entnum >= MAX_GENTITIES ||
-        se::vm::GetNumParam(Inst) < 1u ||
-        se::vm::GetType(0, Inst) != se::vm::kVarString) {
+        !TryGetStringParam(0, Inst, tagName)) {
         se::vm::AddUndefined(Inst);
         return;
     }
+    if constexpr (Inst == SCRIPTINSTANCE_SERVER) {
+        if (!IsEntityInUse(static_cast<int>(entref.entnum))) {
+            se::vm::AddUndefined(Inst);
+            return;
+        }
+    }
 
-    const char* tagName = se::vm::GetString(0, Inst);
     float outOrg[3]{0.0f, 0.0f, 0.0f};
     if (ResolveEntityTagWorldOrigin(static_cast<int>(entref.entnum), tagName, false, outOrg) == 0) {
         se::vm::AddUndefined(Inst);
@@ -1407,23 +1517,33 @@ void __cdecl Method_SE_GetTagOrigin(scr_entref_t entref) {
 void __cdecl GScr_SE_SetFog() {
     const auto inst = SCRIPTINSTANCE_SERVER;
     const unsigned int argc = se::vm::GetNumParam(inst);
-    if (argc < 3u || se::vm::GetType(2, inst) != se::vm::kVarVector) {
+    float startDist = 0.0f;
+    float halfDist = 1000.0f;
+    if (argc < 3u ||
+        !TryGetFiniteFloatParam(0u, inst, startDist) ||
+        !TryGetFiniteFloatParam(1u, inst, halfDist) ||
+        se::vm::GetType(2, inst) != se::vm::kVarVector) {
         se::vm::AddBool(false, inst);
         return;
     }
 
-    const float startDist = (std::max)(0.0f, GetParamNumber(0u, inst, 0.0f));
-    const float halfDist = (std::max)(0.0f, GetParamNumber(1u, inst, 1000.0f));
+    startDist = (std::max)(0.0f, startDist);
+    halfDist = (std::max)(0.0f, halfDist);
     float rgb[3]{};
     se::vm::GetVector(2u, rgb, inst);
-    const float maxOpacity = (argc >= 4u)
-        ? (std::max)(0.0f, (std::min)(1.0f, GetParamNumber(3u, inst, 1.0f)))
-        : 1.0f;
+    float maxOpacity = 1.0f;
+    if (argc >= 4u && se::vm::IsDefined(3u, inst)) {
+        if (!TryGetFiniteFloatParam(3u, inst, maxOpacity)) {
+            se::vm::AddBool(false, inst);
+            return;
+        }
+        maxOpacity = (std::max)(0.0f, (std::min)(1.0f, maxOpacity));
+    }
     const int transitionMs = (argc >= 5u)
         ? (std::max)(0, GetParamInt(4u, inst, 0))
         : 0;
 
-    if (!std::isfinite(startDist) || !std::isfinite(halfDist) || !IsFiniteVec3(rgb)) {
+    if (!IsFiniteVec3(rgb)) {
         se::vm::AddBool(false, inst);
         return;
     }
@@ -1459,8 +1579,14 @@ void __cdecl GScr_SE_SetSunColor() {
 
     float rgb[3]{};
     se::vm::GetVector(0u, rgb, inst);
-    const float intensity = (argc >= 2u) ? GetParamNumber(1u, inst, 1.0f) : 1.0f;
-    if (!IsFiniteVec3(rgb) || !std::isfinite(intensity) || intensity < 0.0f) {
+    float intensity = 1.0f;
+    if (argc >= 2u && se::vm::IsDefined(1u, inst)) {
+        if (!TryGetFiniteFloatParam(1u, inst, intensity)) {
+            se::vm::AddBool(false, inst);
+            return;
+        }
+    }
+    if (!IsFiniteVec3(rgb) || intensity < 0.0f) {
         se::vm::AddBool(false, inst);
         return;
     }
@@ -1514,13 +1640,8 @@ void __cdecl GScr_SE_ResetSun() {
 void __cdecl GScr_SE_SetTimescaleSmooth() {
     const auto inst = SCRIPTINSTANCE_SERVER;
     const unsigned int argc = se::vm::GetNumParam(inst);
-    if (argc < 1u) {
-        se::vm::AddBool(false, inst);
-        return;
-    }
-
-    const float targetScale = GetParamNumber(0u, inst, -1.0f);
-    if (!std::isfinite(targetScale) || targetScale <= 0.0f) {
+    float targetScale = -1.0f;
+    if (argc < 1u || !TryGetFiniteFloatParam(0u, inst, targetScale) || targetScale <= 0.0f) {
         se::vm::AddBool(false, inst);
         return;
     }

@@ -13,7 +13,24 @@ std::atomic<bool> g_serverPaused{false};
 
 namespace {
 
+std::atomic_flag           g_pauseStateLock = ATOMIC_FLAG_INIT;
 std::atomic<bool>          g_stepPending{false};
+
+struct PauseStateGuard {
+    PauseStateGuard() noexcept {
+        while (g_pauseStateLock.test_and_set(std::memory_order_acquire)) {
+        }
+    }
+    ~PauseStateGuard() noexcept {
+        g_pauseStateLock.clear(std::memory_order_release);
+    }
+    PauseStateGuard(const PauseStateGuard&) = delete;
+    PauseStateGuard& operator=(const PauseStateGuard&) = delete;
+};
+
+double SafeJsonDouble(float v) noexcept {
+    return std::isfinite(v) ? static_cast<double>(v) : 0.0;
+}
 std::atomic<std::uint32_t> g_pauseTransitions{0u};
 std::atomic<std::uint32_t> g_unpauseTransitions{0u};
 std::atomic<std::uint32_t> g_stepsRequested{0u};
@@ -121,10 +138,10 @@ bool DeserializeBlob(BlobKind expectedKind, const std::uint8_t* data, std::size_
 // =========================================================================
 
 void SetServerPaused(bool paused) noexcept {
+    PauseStateGuard guard;
+    // Always clear any pending single-step on both pause and unpause transitions.
+    g_stepPending.store(false, std::memory_order_release);
     const bool prev = g_serverPaused.exchange(paused, std::memory_order_acq_rel);
-    if (!paused) {
-        g_stepPending.store(false, std::memory_order_release);
-    }
     if (paused && !prev) {
         g_pauseTransitions.fetch_add(1u, std::memory_order_relaxed);
     } else if (!paused && prev) {
@@ -133,7 +150,8 @@ void SetServerPaused(bool paused) noexcept {
 }
 
 bool RequestSingleStep() noexcept {
-    if (!IsServerPaused()) {
+    PauseStateGuard guard;
+    if (!g_serverPaused.load(std::memory_order_acquire)) {
         return false;
     }
     bool expected = false;
@@ -145,11 +163,14 @@ bool RequestSingleStep() noexcept {
 }
 
 bool HasPendingStep() noexcept {
-    return IsServerPaused() && g_stepPending.load(std::memory_order_acquire);
+    PauseStateGuard guard;
+    return g_serverPaused.load(std::memory_order_acquire) &&
+           g_stepPending.load(std::memory_order_acquire);
 }
 
 bool ConsumeSingleStep() noexcept {
-    if (!IsServerPaused()) {
+    PauseStateGuard guard;
+    if (!g_serverPaused.load(std::memory_order_acquire)) {
         g_stepPending.store(false, std::memory_order_release);
         return false;
     }
@@ -167,8 +188,11 @@ void RecordStepExecuted() noexcept {
 
 void ResetAll() noexcept {
     // Unpause FIRST so SV_Frame can never remain wedged on map shutdown / disconnect.
-    g_stepPending.store(false, std::memory_order_release);
-    g_serverPaused.store(false, std::memory_order_release);
+    {
+        PauseStateGuard guard;
+        g_stepPending.store(false, std::memory_order_release);
+        g_serverPaused.store(false, std::memory_order_release);
+    }
 
     g_pauseTransitions.store(0u, std::memory_order_relaxed);
     g_unpauseTransitions.store(0u, std::memory_order_relaxed);
@@ -407,11 +431,12 @@ bool CaptureActorFromMemory(int entNum,
     if (!entBuf || !out) return false;
     if (entBufSize < offsets::kEntStride) return false;
     if (entNum < 0 || entNum >= static_cast<int>(LMSE_SNAPSHOT_MAX_GENTITIES)) return false;
+    if (ReadAt<std::uint8_t>(entBuf, offsets::kEntInUse) == 0u) return false;
 
     std::memset(out, 0, sizeof(LmseActorSnapshot));
     out->structSize = static_cast<std::uint32_t>(sizeof(LmseActorSnapshot));
     out->entNum     = entNum;
-    out->inuse      = static_cast<std::int32_t>(ReadAt<std::uint8_t>(entBuf, offsets::kEntInUse) != 0u ? 1 : 0);
+    out->inuse      = 1;
     out->eType      = static_cast<std::int32_t>(ReadAt<std::int16_t>(entBuf, offsets::kEntEType));
 
     for (std::size_t i = 0u; i < 3u; ++i) {
@@ -528,8 +553,7 @@ bool RestoreClockToPointers(const LmseClockSnapshot* in,
 // =========================================================================
 
 std::string SerializePlayerSnapshotJson(const LmsePlayerSnapshot& s) {
-    char buf[1024];
-    std::snprintf(buf, sizeof(buf),
+    static constexpr const char* kFmt =
         "{\"clientNum\":%d,"
         "\"origin\":[%.3f,%.3f,%.3f],"
         "\"viewangles\":[%.3f,%.3f,%.3f],"
@@ -538,37 +562,64 @@ std::string SerializePlayerSnapshotJson(const LmsePlayerSnapshot& s) {
         "\"health\":%d,\"maxHealth\":%d,"
         "\"score\":%d,\"kills\":%d,\"downs\":%d,\"revives\":%d,\"headshots\":%d,"
         "\"perksMask0\":%u,\"activeWeapon\":%u,\"offHandIndex\":%d,"
-        "\"weaponState\":%d,\"heldWeaponCount\":%u}",
+        "\"weaponState\":%d,\"heldWeaponCount\":%u}";
+    const int needed = std::snprintf(
+        nullptr, 0u, kFmt,
         s.clientNum,
-        static_cast<double>(s.origin[0]), static_cast<double>(s.origin[1]), static_cast<double>(s.origin[2]),
-        static_cast<double>(s.viewangles[0]), static_cast<double>(s.viewangles[1]), static_cast<double>(s.viewangles[2]),
-        static_cast<double>(s.velocity[0]), static_cast<double>(s.velocity[1]), static_cast<double>(s.velocity[2]),
-        s.pmFlags, static_cast<double>(s.viewHeightCurrent),
+        SafeJsonDouble(s.origin[0]), SafeJsonDouble(s.origin[1]), SafeJsonDouble(s.origin[2]),
+        SafeJsonDouble(s.viewangles[0]), SafeJsonDouble(s.viewangles[1]), SafeJsonDouble(s.viewangles[2]),
+        SafeJsonDouble(s.velocity[0]), SafeJsonDouble(s.velocity[1]), SafeJsonDouble(s.velocity[2]),
+        s.pmFlags, SafeJsonDouble(s.viewHeightCurrent),
         s.health, s.maxHealth,
         s.score, s.kills, s.downs, s.revives, s.headshots,
         s.perksMask0, s.activeWeapon, s.offHandIndex,
         s.weaponState, s.heldWeaponCount);
-    return std::string(buf);
+    if (needed <= 0) return "{}";
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    std::snprintf(
+        out.data(), out.size() + 1u, kFmt,
+        s.clientNum,
+        SafeJsonDouble(s.origin[0]), SafeJsonDouble(s.origin[1]), SafeJsonDouble(s.origin[2]),
+        SafeJsonDouble(s.viewangles[0]), SafeJsonDouble(s.viewangles[1]), SafeJsonDouble(s.viewangles[2]),
+        SafeJsonDouble(s.velocity[0]), SafeJsonDouble(s.velocity[1]), SafeJsonDouble(s.velocity[2]),
+        s.pmFlags, SafeJsonDouble(s.viewHeightCurrent),
+        s.health, s.maxHealth,
+        s.score, s.kills, s.downs, s.revives, s.headshots,
+        s.perksMask0, s.activeWeapon, s.offHandIndex,
+        s.weaponState, s.heldWeaponCount);
+    return out;
 }
 
 std::string SerializeActorSnapshotJson(const LmseActorSnapshot& s) {
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
+    static constexpr const char* kFmt =
         "{\"entNum\":%d,\"inuse\":%d,\"eType\":%d,"
         "\"origin\":[%.3f,%.3f,%.3f],"
         "\"angles\":[%.3f,%.3f,%.3f],"
         "\"health\":%d,\"maxHealth\":%d,"
         "\"moveMode\":%d,\"animMode\":%d,\"activeState\":%d,"
         "\"goalPos\":[%.3f,%.3f,%.3f],"
-        "\"hasClaimedNode\":%d,\"frozen\":%d}",
+        "\"hasClaimedNode\":%d,\"frozen\":%d}";
+    const int needed = std::snprintf(
+        nullptr, 0u, kFmt,
         s.entNum, s.inuse, s.eType,
-        static_cast<double>(s.origin[0]), static_cast<double>(s.origin[1]), static_cast<double>(s.origin[2]),
-        static_cast<double>(s.angles[0]), static_cast<double>(s.angles[1]), static_cast<double>(s.angles[2]),
+        SafeJsonDouble(s.origin[0]), SafeJsonDouble(s.origin[1]), SafeJsonDouble(s.origin[2]),
+        SafeJsonDouble(s.angles[0]), SafeJsonDouble(s.angles[1]), SafeJsonDouble(s.angles[2]),
         s.health, s.maxHealth,
         s.moveMode, s.animMode, s.activeState,
-        static_cast<double>(s.goalPos[0]), static_cast<double>(s.goalPos[1]), static_cast<double>(s.goalPos[2]),
+        SafeJsonDouble(s.goalPos[0]), SafeJsonDouble(s.goalPos[1]), SafeJsonDouble(s.goalPos[2]),
         s.hasClaimedNode, s.frozen);
-    return std::string(buf);
+    if (needed <= 0) return "{}";
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    std::snprintf(
+        out.data(), out.size() + 1u, kFmt,
+        s.entNum, s.inuse, s.eType,
+        SafeJsonDouble(s.origin[0]), SafeJsonDouble(s.origin[1]), SafeJsonDouble(s.origin[2]),
+        SafeJsonDouble(s.angles[0]), SafeJsonDouble(s.angles[1]), SafeJsonDouble(s.angles[2]),
+        s.health, s.maxHealth,
+        s.moveMode, s.animMode, s.activeState,
+        SafeJsonDouble(s.goalPos[0]), SafeJsonDouble(s.goalPos[1]), SafeJsonDouble(s.goalPos[2]),
+        s.hasClaimedNode, s.frozen);
+    return out;
 }
 
 std::string SerializeClockSnapshotJson(const LmseClockSnapshot& s) {

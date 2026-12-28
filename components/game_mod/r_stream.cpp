@@ -1202,7 +1202,9 @@ void R_StreamUpdateForBModel(const float *viewPos, unsigned int frame, unsigned 
 // /gfx_d3d/r_stream.cpp:3652
 void R_StreamUpdate_AddXModelDistance(XModel *model, const float *viewPos, const float *origin, const float scale, bool visible, float *distanceScale)
 {
-	int modelIndex = DB_GetXModelIndex(model);
+	if (!model) return;
+	unsigned int modelIndex = DB_GetXModelIndex(model);
+	if (modelIndex >= STREAM_MAX_MODELS) return;
 	float distSq = (Vec3DistanceSq(viewPos, origin) / scale) * distanceScale[visible];
 
 	if (IMAGE_BIT_IS_SET(streamFrontendGlob.modelDistanceBits, modelIndex))
@@ -1219,7 +1221,9 @@ void R_StreamUpdate_AddXModelDistance(XModel *model, const float *viewPos, const
 // /gfx_d3d/r_stream.cpp:3670
 void R_StreamUpdate_AddDynamicXModelDistance(XModel *model, const float *viewPos, const float *origin, const float scale, bool visible, float *distanceScale)
 {
-	int modelIndex = DB_GetXModelIndex(model);
+	if (!model) return;
+	unsigned int modelIndex = DB_GetXModelIndex(model);
+	if (modelIndex >= STREAM_MAX_MODELS) return;
 	float distSq = (Vec3DistanceSq(viewPos, origin) / scale) * distanceScale[visible];
 
 	if (IMAGE_BIT_IS_SET(streamFrontendGlob.dynamicModelDistanceBits, modelIndex))
@@ -2056,4 +2060,10 @@ void Patch_R_Stream()
 	ptr = &streamFrontendGlob.sortedImageCount;
 	PatchMemory(0x006F9FBE + 0x2, (PBYTE)&ptr, sizeof(DWORD));
 	PatchMemory(0x006F9FCE + 0x2, (PBYTE)&ptr, sizeof(DWORD));
+
+	// Bounds-check retail DB_GetXModelIndex (0x004F3E30) so NULL or out-of-pool
+	// XModel* pointers encountered by R_StreamUpdateDynamicModels (0x006FA588)
+	// never produce negative/OOB indices into streamFrontendGlob.dynamicModelDistance.
+	// Note: 5-byte JMP occupies 0x004F3E30..0x004F3E34, preserving 0x004F3E36 for se_pools signature checks.
+	Detours::X86::DetourFunction((PBYTE)0x004F3E30, (PBYTE)&DB_GetXModelIndex);
 }

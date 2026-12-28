@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_assets_v3_bridge.hpp"
+#include "se_render_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
 
@@ -23,6 +24,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -102,25 +104,83 @@ std::uint32_t ComputeSndHashName(std::string_view name) noexcept {
     return (h == 0u) ? 1u : h;
 }
 
-float ReadFloatParam(unsigned int idx, scriptInstance_t inst, float defVal) {
-    if (se::vm::GetNumParam(inst) <= idx) return defVal;
+int SafeFloatToInt(float v, int defVal) noexcept {
+    if (!std::isfinite(v)) return defVal;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
+int SafeRoundFloatToInt(float v, int defVal) noexcept {
+    if (!std::isfinite(v)) return defVal;
+    const double d = std::round(static_cast<double>(v));
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
+bool IsFiniteVec3(const float v[3]) noexcept {
+    return v != nullptr && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+const char* ReadStringParamSafe(unsigned int idx, scriptInstance_t inst) {
+    if (se::vm::GetNumParam(inst) <= idx) return nullptr;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
-    if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
-    return defVal;
+    if (t != se::vm::kVarString && t != se::vm::kVarIString) return nullptr;
+    return se::vm::GetString(idx, inst);
+}
+
+bool TryReadFiniteFloatParam(unsigned int idx, scriptInstance_t inst, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    const int t = se::vm::GetType(idx, inst);
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(v)) return false;
+        outVal = v;
+        return true;
+    }
+    if (t == se::vm::kVarInteger) {
+        outVal = static_cast<float>(se::vm::GetInt(idx, inst));
+        return true;
+    }
+    return false;
+}
+
+bool ReadOptionalFiniteFloatParam(unsigned int idx, scriptInstance_t inst, float defVal, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx || se::vm::GetType(idx, inst) == se::vm::kVarUndefined) {
+        outVal = defVal;
+        return true;
+    }
+    return TryReadFiniteFloatParam(idx, inst, outVal);
+}
+
+float ReadFloatParam(unsigned int idx, scriptInstance_t inst, float defVal) {
+    float v = defVal;
+    return TryReadFiniteFloatParam(idx, inst, v) ? v : defVal;
 }
 
 int ReadIntParam(unsigned int idx, scriptInstance_t inst, int defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), defVal);
     return defVal;
 }
 
 gentity_s* ResolveEntityRef(scr_entref_t entref) {
     if (entref.classnum != 0 || entref.entnum >= MAX_GENTITIES) return nullptr;
-    return &g_entities[entref.entnum];
+    gentity_s* ent = &g_entities[entref.entnum];
+    if (reinterpret_cast<const std::uint8_t*>(ent)[0xDDu] == 0u) return nullptr;
+    return ent;
 }
 
 int ResolveClientNumArg(unsigned int idx, scriptInstance_t inst) {
@@ -131,6 +191,10 @@ int ResolveClientNumArg(unsigned int idx, scriptInstance_t inst) {
         return (c >= 0 && c < static_cast<int>(se::weapon_profiles::kMaxClients)) ? c : -1;
     }
     if (t == se::vm::kVarPointer && inst == SCRIPTINSTANCE_SERVER) {
+        const unsigned int objId = se::vm::GetObject(idx, inst);
+        if (se::vm::GetObjectType(inst, objId) != se::vm::kObjTypeEntity) {
+            return -1;
+        }
         const scr_entref_t ref = se::vm::GetEntityRef(idx, inst);
         gentity_s* ent = ResolveEntityRef(ref);
         if (ent && ent->client) {
@@ -323,7 +387,7 @@ int __cdecl hk_FX_SpawnEffect(void* system, const void* def, int msecBegin,
     }
 
     const void* effectiveDef = def;
-    if (hasMod && def) {
+    if (hasMod && def && std::isfinite(mod.speedScale) && mod.speedScale > 0.0f) {
         effectiveDef = GetOrCreateSpeedClonedFxDef(def, mod.speedScale);
     }
 
@@ -334,10 +398,14 @@ int __cdecl hk_FX_SpawnEffect(void* system, const void* def, int msecBegin,
         void* fxEffect = kFX_EffectFromHandle(system, handle);
         if (fxEffect) {
             auto* fxBytes = reinterpret_cast<std::uint8_t*>(fxEffect);
-            const float aScale = std::clamp(mod.alpha, 0.0f, 1.0f);
-            const auto r16 = static_cast<std::uint16_t>(std::clamp(std::lround(mod.r * aScale * 255.0f), 0L, 255L));
-            const auto g16 = static_cast<std::uint16_t>(std::clamp(std::lround(mod.g * aScale * 255.0f), 0L, 255L));
-            const auto b16 = static_cast<std::uint16_t>(std::clamp(std::lround(mod.b * aScale * 255.0f), 0L, 255L));
+            const float safeR = std::isfinite(mod.r) ? mod.r : 1.0f;
+            const float safeG = std::isfinite(mod.g) ? mod.g : 1.0f;
+            const float safeB = std::isfinite(mod.b) ? mod.b : 1.0f;
+            const float safeA = std::isfinite(mod.alpha) ? mod.alpha : 1.0f;
+            const float aScale = std::clamp(safeA, 0.0f, 1.0f);
+            const auto r16 = static_cast<std::uint16_t>(std::clamp(std::lround(safeR * aScale * 255.0f), 0L, 255L));
+            const auto g16 = static_cast<std::uint16_t>(std::clamp(std::lround(safeG * aScale * 255.0f), 0L, 255L));
+            const auto b16 = static_cast<std::uint16_t>(std::clamp(std::lround(safeB * aScale * 255.0f), 0L, 255L));
             // Verified retail FxEffect lightingColor[3] at +0x12/+0x14/+0x16
             *reinterpret_cast<std::uint16_t*>(fxBytes + 0x12u) = r16;
             *reinterpret_cast<std::uint16_t*>(fxBytes + 0x14u) = g16;
@@ -598,6 +666,8 @@ constexpr DWORD kFontQuadFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 std::mutex g_fontDrawMutex;
 std::unordered_map<std::string, FontTextOverlayItem> g_fontDrawItems;
 std::atomic<bool> g_hasActiveFontDraws{false};
+std::atomic<bool> g_pendingFontGpuPurge{false};
+std::atomic<bool> g_pendingFullFontGpuReset{false};
 
 std::mutex g_fontGpuMutex;
 IDirect3DDevice9* g_fontBoundDev = nullptr;
@@ -636,7 +706,7 @@ IDirect3DTexture9* EnsureFontTextureLocked(IDirect3DDevice9* dev,
     }
 
     IDirect3DTexture9* tex = nullptr;
-    // Use D3DPOOL_SYSTEMMEM + UpdateTexture into D3DPOOL_DEFAULT, or D3DPOOL_MANAGED if supported.
+    bool isDynamic = true;
     // D3DPOOL_DEFAULT with D3DUSAGE_DYNAMIC works on both D3D9 and D3D9Ex.
     HRESULT hr = dev->CreateTexture(
         static_cast<UINT>(atlas.atlasWidth),
@@ -648,6 +718,7 @@ IDirect3DTexture9* EnsureFontTextureLocked(IDirect3DDevice9* dev,
         &tex,
         nullptr);
     if (FAILED(hr) || !tex) {
+        isDynamic = false;
         hr = dev->CreateTexture(
             static_cast<UINT>(atlas.atlasWidth),
             static_cast<UINT>(atlas.atlasHeight),
@@ -662,9 +733,15 @@ IDirect3DTexture9* EnsureFontTextureLocked(IDirect3DDevice9* dev,
         }
     }
 
+    const std::size_t rowBytes = static_cast<std::size_t>(atlas.atlasWidth) * 4u;
+    const DWORD lockFlags = isDynamic ? D3DLOCK_DISCARD : 0u;
     D3DLOCKED_RECT locked{};
-    if (SUCCEEDED(tex->LockRect(0u, &locked, nullptr, D3DLOCK_DISCARD))) {
-        const std::size_t rowBytes = static_cast<std::size_t>(atlas.atlasWidth) * 4u;
+    if (SUCCEEDED(tex->LockRect(0u, &locked, nullptr, lockFlags))) {
+        if (locked.pBits == nullptr || locked.Pitch < static_cast<INT>(rowBytes)) {
+            tex->UnlockRect(0u);
+            tex->Release();
+            return nullptr;
+        }
         auto* dst = static_cast<std::uint8_t*>(locked.pBits);
         const auto* src = atlas.rgbaPixels.data();
         for (int row = 0; row < atlas.atlasHeight; ++row) {
@@ -699,18 +776,26 @@ void __cdecl Builtin_SE_OverrideSoundAlias() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* alias = se::vm::GetString(0u, Inst);
-    const char* relPath = se::vm::GetString(1u, Inst);
+    const char* alias = ReadStringParamSafe(0u, Inst);
+    const char* relPath = ReadStringParamSafe(1u, Inst);
     if (!alias || !alias[0] || !relPath || !relPath[0]) {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const float vol = ReadFloatParam(2u, Inst, 1.0f);
-    const float pitchMin = ReadFloatParam(3u, Inst, 1.0f);
-    const float pitchMax = ReadFloatParam(4u, Inst, pitchMin);
+    float vol = 1.0f;
+    float pitchMin = 1.0f;
+    float pitchMax = 1.0f;
+    float minDist = se::sound_override::kDefaultMinDist;
+    float maxDist = se::sound_override::kDefaultMaxDist;
+    if (!ReadOptionalFiniteFloatParam(2u, Inst, 1.0f, vol) ||
+        !ReadOptionalFiniteFloatParam(3u, Inst, 1.0f, pitchMin) ||
+        !ReadOptionalFiniteFloatParam(4u, Inst, pitchMin, pitchMax) ||
+        !ReadOptionalFiniteFloatParam(6u, Inst, se::sound_override::kDefaultMinDist, minDist) ||
+        !ReadOptionalFiniteFloatParam(7u, Inst, se::sound_override::kDefaultMaxDist, maxDist)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
     const bool is3d = ReadIntParam(5u, Inst, 1) != 0;
-    const float minDist = ReadFloatParam(6u, Inst, se::sound_override::kDefaultMinDist);
-    const float maxDist = ReadFloatParam(7u, Inst, se::sound_override::kDefaultMaxDist);
 
     std::string reason;
     const bool ok = se::sound_override::SetOverride(
@@ -730,7 +815,7 @@ void __cdecl Builtin_SE_ClearSoundAliasOverride() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* alias = se::vm::GetString(0u, Inst);
+    const char* alias = ReadStringParamSafe(0u, Inst);
     const bool ok = (alias && alias[0]) ? se::sound_override::ClearOverride(alias) : false;
     if (ok) {
         UnregisterSoundAliasHash(alias);
@@ -751,7 +836,7 @@ void __cdecl Builtin_SE_HasSoundAliasOverride() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* alias = se::vm::GetString(0u, Inst);
+    const char* alias = ReadStringParamSafe(0u, Inst);
     se::vm::AddBool((alias && alias[0]) ? se::sound_override::HasOverride(alias) : false, Inst);
 }
 
@@ -766,8 +851,8 @@ void __cdecl Builtin_SE_LoadWeaponOverride() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* targetName = se::vm::GetString(0u, Inst);
-    const char* relJsonPath = se::vm::GetString(1u, Inst);
+    const char* targetName = ReadStringParamSafe(0u, Inst);
+    const char* relJsonPath = ReadStringParamSafe(1u, Inst);
     if (!targetName || !targetName[0] || !relJsonPath || !relJsonPath[0]) {
         se::vm::AddBool(false, Inst);
         return;
@@ -823,8 +908,15 @@ bool ParseScriptObjectToSpec(scriptInstance_t inst, unsigned int objId,
     }
 
     auto readNum = [](const se::vm::ChildVarEntry& ch, float& outF) -> bool {
-        if (ch.valueType == se::vm::kVarFloat) { outF = ch.u.floatValue; return true; }
-        if (ch.valueType == se::vm::kVarInteger) { outF = static_cast<float>(ch.u.intValue); return true; }
+        if (ch.valueType == se::vm::kVarFloat) {
+            if (!std::isfinite(ch.u.floatValue)) return false;
+            outF = ch.u.floatValue;
+            return true;
+        }
+        if (ch.valueType == se::vm::kVarInteger) {
+            outF = static_cast<float>(ch.u.intValue);
+            return true;
+        }
         return false;
     };
 
@@ -851,27 +943,27 @@ bool ParseScriptObjectToSpec(scriptInstance_t inst, unsigned int objId,
         } else if ((key == "damagescale" || key == "damage_scale") && readNum(ch, num)) {
             outSpec.damageScale = num;
         } else if ((key == "damageflat" || key == "damage_flat" || key == "damage") && readNum(ch, num)) {
-            outSpec.damageFlat = static_cast<int>(std::lround(num));
+            outSpec.damageFlat = SafeRoundFloatToInt(num, 0);
         } else if ((key == "mindamage" || key == "min_damage") && readNum(ch, num)) {
-            outSpec.minDamage = static_cast<int>(std::lround(num));
+            outSpec.minDamage = SafeRoundFloatToInt(num, 0);
         } else if ((key == "fireratescale" || key == "fire_rate_scale") && readNum(ch, num)) {
             outSpec.fireRateScale = num;
         } else if ((key == "firetimems" || key == "fire_time_ms" || key == "firetime") && readNum(ch, num)) {
-            outSpec.fireTimeMs = static_cast<int>(std::lround(num));
+            outSpec.fireTimeMs = SafeRoundFloatToInt(num, 0);
         } else if ((key == "reloadscale" || key == "reload_scale") && readNum(ch, num)) {
             outSpec.reloadScale = num;
         } else if ((key == "reloadtimems" || key == "reload_time_ms" || key == "reloadtime") && readNum(ch, num)) {
-            outSpec.reloadTimeMs = static_cast<int>(std::lround(num));
+            outSpec.reloadTimeMs = SafeRoundFloatToInt(num, 0);
         } else if ((key == "adstimems" || key == "ads_time_ms" || key == "adstime") && readNum(ch, num)) {
-            outSpec.adsTimeMs = static_cast<int>(std::lround(num));
+            outSpec.adsTimeMs = SafeRoundFloatToInt(num, 0);
         } else if ((key == "clipsizescale" || key == "clip_size_scale") && readNum(ch, num)) {
             outSpec.clipSizeScale = num;
         } else if ((key == "clipsize" || key == "clip_size") && readNum(ch, num)) {
-            outSpec.clipSize = static_cast<int>(std::lround(num));
+            outSpec.clipSize = SafeRoundFloatToInt(num, 0);
         } else if ((key == "maxammoscale" || key == "max_ammo_scale") && readNum(ch, num)) {
             outSpec.maxAmmoScale = num;
         } else if ((key == "maxammo" || key == "max_ammo") && readNum(ch, num)) {
-            outSpec.maxAmmo = static_cast<int>(std::lround(num));
+            outSpec.maxAmmo = SafeRoundFloatToInt(num, 0);
         } else if ((key == "spreadscale" || key == "spread_scale") && readNum(ch, num)) {
             outSpec.spreadScale = num;
         } else if ((key == "recoilscale" || key == "recoil_scale") && readNum(ch, num)) {
@@ -895,7 +987,7 @@ void __cdecl Builtin_SE_CreateWeaponProfile() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* profileId = se::vm::GetString(0u, Inst);
+    const char* profileId = ReadStringParamSafe(0u, Inst);
     if (!profileId || !profileId[0]) {
         se::vm::AddBool(false, Inst);
         return;
@@ -914,6 +1006,11 @@ void __cdecl Builtin_SE_CreateWeaponProfile() {
         }
     } else if (argType == se::vm::kVarPointer) {
         const unsigned int objId = se::vm::GetObject(1u, Inst);
+        const unsigned int objType = se::vm::GetObjectType(Inst, objId);
+        if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
         if (!ParseScriptObjectToSpec(Inst, objId, spec)) {
             se::vm::AddBool(false, Inst);
             return;
@@ -938,8 +1035,8 @@ void __cdecl PlayerCmd_SE_ApplyWeaponProfile(scr_entref_t entref) {
         return;
     }
     const int clientNum = static_cast<int>(static_cast<unsigned char>(ent->client->ps.clientNum));
-    const char* weaponName = se::vm::GetString(0u, SCRIPTINSTANCE_SERVER);
-    const char* profileId = se::vm::GetString(1u, SCRIPTINSTANCE_SERVER);
+    const char* weaponName = ReadStringParamSafe(0u, SCRIPTINSTANCE_SERVER);
+    const char* profileId = ReadStringParamSafe(1u, SCRIPTINSTANCE_SERVER);
     se::vm::AddBool(ApplyProfileComposition(clientNum, weaponName, profileId), SCRIPTINSTANCE_SERVER);
 }
 
@@ -952,12 +1049,12 @@ void __cdecl Builtin_SE_ApplyWeaponProfile() {
     }
     if (argc >= 3u) {
         const int clientNum = ResolveClientNumArg(0u, Inst);
-        const char* weaponName = se::vm::GetString(1u, Inst);
-        const char* profileId = se::vm::GetString(2u, Inst);
+        const char* weaponName = ReadStringParamSafe(1u, Inst);
+        const char* profileId = ReadStringParamSafe(2u, Inst);
         se::vm::AddBool(ApplyProfileComposition(clientNum, weaponName, profileId), Inst);
     } else {
-        const char* weaponName = se::vm::GetString(0u, Inst);
-        const char* profileId = se::vm::GetString(1u, Inst);
+        const char* weaponName = ReadStringParamSafe(0u, Inst);
+        const char* profileId = ReadStringParamSafe(1u, Inst);
         se::vm::AddBool(ApplyProfileComposition(0, weaponName, profileId), Inst);
     }
 }
@@ -969,7 +1066,7 @@ void __cdecl PlayerCmd_SE_ClearWeaponProfile(scr_entref_t entref) {
         return;
     }
     const int clientNum = static_cast<int>(static_cast<unsigned char>(ent->client->ps.clientNum));
-    const char* weaponName = se::vm::GetString(0u, SCRIPTINSTANCE_SERVER);
+    const char* weaponName = ReadStringParamSafe(0u, SCRIPTINSTANCE_SERVER);
     se::vm::AddBool(ClearProfileComposition(clientNum, weaponName), SCRIPTINSTANCE_SERVER);
 }
 
@@ -982,10 +1079,10 @@ void __cdecl Builtin_SE_ClearWeaponProfile() {
     }
     if (argc >= 2u) {
         const int clientNum = ResolveClientNumArg(0u, Inst);
-        const char* weaponName = se::vm::GetString(1u, Inst);
+        const char* weaponName = ReadStringParamSafe(1u, Inst);
         se::vm::AddBool(ClearProfileComposition(clientNum, weaponName), Inst);
     } else {
-        const char* weaponName = se::vm::GetString(0u, Inst);
+        const char* weaponName = ReadStringParamSafe(0u, Inst);
         se::vm::AddBool(ClearProfileComposition(0, weaponName), Inst);
     }
 }
@@ -997,7 +1094,7 @@ void __cdecl PlayerCmd_SE_GetWeaponProfile(scr_entref_t entref) {
         return;
     }
     const int clientNum = static_cast<int>(static_cast<unsigned char>(ent->client->ps.clientNum));
-    const char* weaponName = se::vm::GetString(0u, SCRIPTINSTANCE_SERVER);
+    const char* weaponName = ReadStringParamSafe(0u, SCRIPTINSTANCE_SERVER);
     const std::string id = (weaponName && weaponName[0])
         ? se::weapon_profiles::GetPlayerProfileId(clientNum, weaponName)
         : std::string{};
@@ -1015,9 +1112,9 @@ void __cdecl Builtin_SE_GetWeaponProfile() {
     const char* weaponName = nullptr;
     if (argc >= 2u) {
         clientNum = ResolveClientNumArg(0u, Inst);
-        weaponName = se::vm::GetString(1u, Inst);
+        weaponName = ReadStringParamSafe(1u, Inst);
     } else {
-        weaponName = se::vm::GetString(0u, Inst);
+        weaponName = ReadStringParamSafe(0u, Inst);
     }
     const std::string id = (clientNum >= 0 && weaponName && weaponName[0])
         ? se::weapon_profiles::GetPlayerProfileId(clientNum, weaponName)
@@ -1035,8 +1132,8 @@ void __cdecl Builtin_SE_SetLocalizedString() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* key = se::vm::GetString(0u, Inst);
-    const char* val = se::vm::GetString(1u, Inst);
+    const char* key = ReadStringParamSafe(0u, Inst);
+    const char* val = ReadStringParamSafe(1u, Inst);
     if (!key || !key[0] || !val) {
         se::vm::AddBool(false, Inst);
         return;
@@ -1050,7 +1147,7 @@ void __cdecl Builtin_SE_ClearLocalizedString() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* key = se::vm::GetString(0u, Inst);
+    const char* key = ReadStringParamSafe(0u, Inst);
     se::vm::AddBool((key && key[0]) ? se::runtime_assets::ClearLocalizedString(key) : false, Inst);
 }
 
@@ -1061,7 +1158,7 @@ void __cdecl Builtin_SE_LoadLocalizedFile() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* relPath = se::vm::GetString(0u, Inst);
+    const char* relPath = ReadStringParamSafe(0u, Inst);
     if (!relPath || !relPath[0]) {
         se::vm::AddInt(0, Inst);
         return;
@@ -1092,8 +1189,8 @@ void __cdecl Builtin_SE_LoadStringTable() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* virtualName = se::vm::GetString(0u, Inst);
-    const char* relCsvPath = se::vm::GetString(1u, Inst);
+    const char* virtualName = ReadStringParamSafe(0u, Inst);
+    const char* relCsvPath = ReadStringParamSafe(1u, Inst);
     if (!virtualName || !virtualName[0] || !relCsvPath || !relCsvPath[0]) {
         se::vm::AddBool(false, Inst);
         return;
@@ -1127,7 +1224,7 @@ void __cdecl Builtin_SE_UnloadStringTable() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* virtualName = se::vm::GetString(0u, Inst);
+    const char* virtualName = ReadStringParamSafe(0u, Inst);
     se::vm::AddBool((virtualName && virtualName[0]) ? se::runtime_assets::UnloadStringTable(virtualName) : false, Inst);
 }
 
@@ -1137,9 +1234,9 @@ void __cdecl Builtin_SE_TableLookup() {
         se::vm::AddString("", Inst);
         return;
     }
-    const char* tableName = se::vm::GetString(0u, Inst);
+    const char* tableName = ReadStringParamSafe(0u, Inst);
     const int searchCol = ReadIntParam(1u, Inst, -1);
-    const char* searchVal = se::vm::GetString(2u, Inst);
+    const char* searchVal = ReadStringParamSafe(2u, Inst);
     const int returnCol = ReadIntParam(3u, Inst, -1);
     if (!tableName || !tableName[0] || !searchVal || searchCol < 0 || returnCol < 0) {
         se::vm::AddString("", Inst);
@@ -1222,7 +1319,7 @@ void __cdecl Builtin_SE_PlayFxEx() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* fxName = se::vm::GetString(0u, Inst);
+    const char* fxName = ReadStringParamSafe(0u, Inst);
     if (!fxName || !fxName[0] || se::vm::GetType(1u, Inst) != se::vm::kVarVector) {
         se::vm::AddInt(0, Inst);
         return;
@@ -1230,11 +1327,19 @@ void __cdecl Builtin_SE_PlayFxEx() {
 
     float origin[3]{};
     se::vm::GetVector(1u, origin, Inst);
+    if (!IsFiniteVec3(origin)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
 
     float forward[3]{1.0f, 0.0f, 0.0f};
     bool hasForward = false;
     if (argc >= 3u && se::vm::GetType(2u, Inst) == se::vm::kVarVector) {
         se::vm::GetVector(2u, forward, Inst);
+        if (!IsFiniteVec3(forward)) {
+            se::vm::AddInt(0, Inst);
+            return;
+        }
         hasForward = true;
     }
 
@@ -1242,6 +1347,10 @@ void __cdecl Builtin_SE_PlayFxEx() {
     bool hasUp = false;
     if (argc >= 4u && se::vm::GetType(3u, Inst) == se::vm::kVarVector) {
         se::vm::GetVector(3u, up, Inst);
+        if (!IsFiniteVec3(up)) {
+            se::vm::AddInt(0, Inst);
+            return;
+        }
         hasUp = true;
     }
 
@@ -1249,13 +1358,27 @@ void __cdecl Builtin_SE_PlayFxEx() {
     if (argc >= 5u && se::vm::GetType(4u, Inst) == se::vm::kVarVector) {
         float rgb[3]{1.0f, 1.0f, 1.0f};
         se::vm::GetVector(4u, rgb, Inst);
+        if (!IsFiniteVec3(rgb)) {
+            se::vm::AddInt(0, Inst);
+            return;
+        }
         mod.r = std::clamp(rgb[0], 0.0f, 4.0f);
         mod.g = std::clamp(rgb[1], 0.0f, 4.0f);
         mod.b = std::clamp(rgb[2], 0.0f, 4.0f);
     }
-    mod.alpha = std::clamp(ReadFloatParam(5u, Inst, 1.0f), 0.0f, 4.0f);
-    mod.sizeScale = std::clamp(ReadFloatParam(6u, Inst, 1.0f), 0.05f, 20.0f);
-    mod.speedScale = std::clamp(ReadFloatParam(7u, Inst, 1.0f), 0.05f, 20.0f);
+
+    float alpha = 1.0f;
+    float sizeScale = 1.0f;
+    float speedScale = 1.0f;
+    if (!ReadOptionalFiniteFloatParam(5u, Inst, 1.0f, alpha) ||
+        !ReadOptionalFiniteFloatParam(6u, Inst, 1.0f, sizeScale) ||
+        !ReadOptionalFiniteFloatParam(7u, Inst, 1.0f, speedScale)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    mod.alpha = std::clamp(alpha, 0.0f, 4.0f);
+    mod.sizeScale = std::clamp(sizeScale, 0.05f, 20.0f);
+    mod.speedScale = std::clamp(speedScale, 0.05f, 20.0f);
 
     const void* fxDef = kDB_FindXAssetHeader(kAssetTypeFx, fxName, false, -1);
     if (!fxDef) {
@@ -1288,16 +1411,23 @@ void __cdecl Builtin_SE_SetFxTint() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* fxName = se::vm::GetString(0u, Inst);
+    const char* fxName = ReadStringParamSafe(0u, Inst);
     if (!fxName || !fxName[0]) {
         se::vm::AddBool(false, Inst);
         return;
     }
     float rgb[3]{1.0f, 1.0f, 1.0f};
     se::vm::GetVector(1u, rgb, Inst);
-    const float alpha = ReadFloatParam(2u, Inst, 1.0f);
-    const float sizeScale = ReadFloatParam(3u, Inst, 1.0f);
-    const float speedScale = ReadFloatParam(4u, Inst, 1.0f);
+    float alpha = 1.0f;
+    float sizeScale = 1.0f;
+    float speedScale = 1.0f;
+    if (!IsFiniteVec3(rgb) ||
+        !ReadOptionalFiniteFloatParam(2u, Inst, 1.0f, alpha) ||
+        !ReadOptionalFiniteFloatParam(3u, Inst, 1.0f, sizeScale) ||
+        !ReadOptionalFiniteFloatParam(4u, Inst, 1.0f, speedScale)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
     se::vm::AddBool(se::runtime_assets::SetFxTint(fxName, rgb, alpha, sizeScale, speedScale), Inst);
 }
 
@@ -1307,7 +1437,7 @@ void __cdecl Builtin_SE_ClearFxTint() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* fxName = se::vm::GetString(0u, Inst);
+    const char* fxName = ReadStringParamSafe(0u, Inst);
     se::vm::AddBool((fxName && fxName[0]) ? se::runtime_assets::ClearFxTint(fxName) : false, Inst);
 }
 
@@ -1323,16 +1453,21 @@ void __cdecl Builtin_SE_LoadFont() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* fontId = se::vm::GetString(0u, Inst);
-    const char* relTtfPath = se::vm::GetString(1u, Inst);
+    const char* fontId = ReadStringParamSafe(0u, Inst);
+    const char* relTtfPath = ReadStringParamSafe(1u, Inst);
     if (!fontId || !fontId[0] || !relTtfPath || !relTtfPath[0]) {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const float pixelSize = ReadFloatParam(2u, Inst, 24.0f);
+    float pixelSize = 24.0f;
+    if (!ReadOptionalFiniteFloatParam(2u, Inst, 24.0f, pixelSize)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
     auto preset = se::runtime_assets::FontGlyphPreset::Ascii;
     if (argc >= 4u) {
-        if (se::vm::GetType(3u, Inst) == se::vm::kVarString || se::vm::GetType(3u, Inst) == se::vm::kVarIString) {
+        const int pType = se::vm::GetType(3u, Inst);
+        if (pType == se::vm::kVarString || pType == se::vm::kVarIString) {
             const char* p = se::vm::GetString(3u, Inst);
             if (p && (std::strcmp(p, "latin") == 0 || std::strcmp(p, "extended") == 0 || std::strcmp(p, "extended_latin") == 0)) {
                 preset = se::runtime_assets::FontGlyphPreset::ExtendedLatin;
@@ -1369,8 +1504,11 @@ void __cdecl Builtin_SE_UnloadFont() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* fontId = se::vm::GetString(0u, Inst);
+    const char* fontId = ReadStringParamSafe(0u, Inst);
     const bool ok = (fontId && fontId[0]) ? se::runtime_assets::UnloadFont(fontId) : false;
+    if (ok) {
+        g_pendingFontGpuPurge.store(true, std::memory_order_release);
+    }
     se::vm::AddBool(ok, Inst);
 }
 
@@ -1380,7 +1518,7 @@ void __cdecl Builtin_SE_HasFont() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* fontId = se::vm::GetString(0u, Inst);
+    const char* fontId = ReadStringParamSafe(0u, Inst);
     se::vm::AddBool((fontId && fontId[0]) ? se::runtime_assets::HasFont(fontId) : false, Inst);
 }
 
@@ -1391,9 +1529,16 @@ void __cdecl Builtin_SE_DrawFontText() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0u, Inst);
-    const char* fontId = se::vm::GetString(1u, Inst);
-    const char* text = se::vm::GetString(2u, Inst);
+    const char* id = ReadStringParamSafe(0u, Inst);
+    const char* fontId = ReadStringParamSafe(1u, Inst);
+    const int textType = se::vm::GetType(2u, Inst);
+    const char* text = nullptr;
+    if (textType == se::vm::kVarString || textType == se::vm::kVarIString) {
+        text = se::vm::GetString(2u, Inst);
+    } else if (textType != se::vm::kVarUndefined) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
     if (!id || !id[0] || !fontId || !fontId[0]) {
         se::vm::AddBool(false, Inst);
         return;
@@ -1412,22 +1557,40 @@ void __cdecl Builtin_SE_DrawFontText() {
         return;
     }
 
+    float x = 0.0f;
+    float y = 0.0f;
+    float scale = 1.0f;
+    float r = 1.0f;
+    float g = 1.0f;
+    float b = 1.0f;
+    float a = 1.0f;
+    if (!TryReadFiniteFloatParam(3u, Inst, x) ||
+        !TryReadFiniteFloatParam(4u, Inst, y) ||
+        !ReadOptionalFiniteFloatParam(5u, Inst, 1.0f, scale) ||
+        !ReadOptionalFiniteFloatParam(6u, Inst, 1.0f, r) ||
+        !ReadOptionalFiniteFloatParam(7u, Inst, 1.0f, g) ||
+        !ReadOptionalFiniteFloatParam(8u, Inst, 1.0f, b) ||
+        !ReadOptionalFiniteFloatParam(9u, Inst, 1.0f, a)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+
     FontTextOverlayItem item{};
     item.id = id;
     item.fontId = fontId;
     item.text = text;
-    item.x = ReadFloatParam(3u, Inst, 0.0f);
-    item.y = ReadFloatParam(4u, Inst, 0.0f);
-    item.scale = std::clamp(ReadFloatParam(5u, Inst, 1.0f), 0.1f, 16.0f);
-    const float r = std::clamp(ReadFloatParam(6u, Inst, 1.0f), 0.0f, 1.0f);
-    const float g = std::clamp(ReadFloatParam(7u, Inst, 1.0f), 0.0f, 1.0f);
-    const float b = std::clamp(ReadFloatParam(8u, Inst, 1.0f), 0.0f, 1.0f);
-    const float a = std::clamp(ReadFloatParam(9u, Inst, 1.0f), 0.0f, 1.0f);
+    item.x = x;
+    item.y = y;
+    item.scale = std::clamp(scale, 0.1f, 16.0f);
+    const float cr = std::clamp(r, 0.0f, 1.0f);
+    const float cg = std::clamp(g, 0.0f, 1.0f);
+    const float cb = std::clamp(b, 0.0f, 1.0f);
+    const float ca = std::clamp(a, 0.0f, 1.0f);
     item.colorArgb = static_cast<std::uint32_t>(D3DCOLOR_ARGB(
-        static_cast<int>(a * 255.0f),
-        static_cast<int>(r * 255.0f),
-        static_cast<int>(g * 255.0f),
-        static_cast<int>(b * 255.0f)));
+        static_cast<int>(ca * 255.0f),
+        static_cast<int>(cr * 255.0f),
+        static_cast<int>(cg * 255.0f),
+        static_cast<int>(cb * 255.0f)));
 
     std::lock_guard<std::mutex> lock(g_fontDrawMutex);
     if (g_fontDrawItems.find(item.id) == g_fontDrawItems.end() && g_fontDrawItems.size() >= 256u) {
@@ -1448,7 +1611,7 @@ void __cdecl Builtin_SE_ClearFontText() {
         se::vm::AddBool(true, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0u, Inst);
+    const char* id = ReadStringParamSafe(0u, Inst);
     std::lock_guard<std::mutex> lock(g_fontDrawMutex);
     const bool removed = (id && id[0]) ? (g_fontDrawItems.erase(id) > 0u) : false;
     g_hasActiveFontDraws.store(!g_fontDrawItems.empty(), std::memory_order_release);
@@ -1667,26 +1830,72 @@ void SE_ShutdownAssetsV3(scriptInstance_t inst) {
         g_hasActiveFontDraws.store(false, std::memory_order_release);
     }
 
+    g_pendingFullFontGpuReset.store(true, std::memory_order_release);
+    g_pendingFontGpuPurge.store(true, std::memory_order_release);
+
     se::log::Info("assets_v3", "shutdown_cleanup reset_all=1");
 }
 
 void SE_AssetsV3OnDeviceLost() {
     std::lock_guard<std::mutex> lock(g_fontGpuMutex);
     ReleaseFontGpuResourcesLocked();
+    g_pendingFontGpuPurge.store(false, std::memory_order_release);
+    g_pendingFullFontGpuReset.store(false, std::memory_order_release);
 }
 
 void SE_AssetsV3OnDeviceReset() {
     std::lock_guard<std::mutex> lock(g_fontGpuMutex);
     ReleaseFontGpuResourcesLocked();
+    g_pendingFontGpuPurge.store(false, std::memory_order_release);
+    g_pendingFullFontGpuReset.store(false, std::memory_order_release);
 }
 
 bool SE_AssetsV3HasFontOverlays() noexcept {
     return g_hasActiveFontDraws.load(std::memory_order_acquire);
 }
 
+bool SE_AssetsV3HasPendingCleanup() {
+    return g_pendingFontGpuPurge.load(std::memory_order_acquire) ||
+           g_pendingFullFontGpuReset.load(std::memory_order_acquire);
+}
+
 void SE_AssetsV3RenderFontOverlays(IDirect3DDevice9* dev) {
+    if (!dev) {
+        return;
+    }
+
+    // Drain any pending render-thread GPU font texture purge BEFORE gating on gameplay/active draws.
+    const bool fullReset = g_pendingFullFontGpuReset.exchange(false, std::memory_order_acq_rel);
+    const bool pruneOrphans = g_pendingFontGpuPurge.exchange(false, std::memory_order_acq_rel);
+    if (fullReset || pruneOrphans) {
+        std::lock_guard<std::mutex> gpuLock(g_fontGpuMutex);
+        if (fullReset) {
+            ReleaseFontGpuResourcesLocked();
+        } else {
+            for (auto it = g_fontTextures.begin(); it != g_fontTextures.end(); ) {
+                if (!se::runtime_assets::HasFont(it->first)) {
+                    if (it->second.tex) {
+                        it->second.tex->Release();
+                        it->second.tex = nullptr;
+                    }
+                    it = g_fontTextures.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (g_fontTextures.empty()) {
+                ReleaseFontGpuResourcesLocked();
+            }
+        }
+    }
+
+    // Never draw gameplay font overlays over menus/loading screens.
+    if (!SE_IsActiveGameplayForOverlays()) {
+        return;
+    }
+
     // Lock-free atomic fast-path: zero overhead when no font overlays are queued
-    if (!g_hasActiveFontDraws.load(std::memory_order_acquire) || !dev) {
+    if (!g_hasActiveFontDraws.load(std::memory_order_acquire)) {
         return;
     }
 

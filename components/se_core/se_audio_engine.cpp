@@ -63,6 +63,7 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr std::size_t kMaxAudioFileBytes = 64u * 1024u * 1024u; // 64 MiB safety cap
+std::atomic<bool> g_processDetaching{false};
 
 std::uint16_t ReadU16LE(const std::uint8_t* p) {
     return static_cast<std::uint16_t>(p[0]) |
@@ -76,8 +77,19 @@ std::uint32_t ReadU32LE(const std::uint8_t* p) {
            (static_cast<std::uint32_t>(p[3]) << 24u);
 }
 
-float ClampFloat(float v, float lo, float hi) {
+float ClampFloat(float v, float lo, float hi) noexcept {
+    if (!std::isfinite(v)) return lo;
     return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+float ClampFloatOr(float v, float lo, float hi, float fallback) noexcept {
+    if (!std::isfinite(v)) return fallback;
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+bool IsFiniteVec3(const float v[3]) noexcept {
+    return v != nullptr &&
+           std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
 void ResampleStereoTo48k(const std::vector<float>& srcStereo,
@@ -114,6 +126,10 @@ void ResampleStereoTo48k(const std::vector<float>& srcStereo,
 bool DecodeWithMediaFoundation(const std::filesystem::path& path,
                                DecodedPcm& outPcm, std::string& outErr) {
     outPcm = {};
+    if (g_processDetaching.load(std::memory_order_acquire)) {
+        outErr = "process detaching";
+        return false;
+    }
     HMODULE hMfPlat = LoadLibraryW(L"mfplat.dll");
     HMODULE hMfReadWrite = LoadLibraryW(L"mfreadwrite.dll");
     if (!hMfPlat || !hMfReadWrite) {
@@ -225,13 +241,16 @@ bool DecodeWithMediaFoundation(const std::filesystem::path& path,
                     DWORD maxLen = 0;
                     DWORD curLen = 0;
                     if (SUCCEEDED(buf->Lock(&ptr, &maxLen, &curLen)) && ptr && curLen >= 4u) {
+                        const DWORD safeLen = (maxLen > 0u && curLen > maxLen) ? maxLen : curLen;
                         const float* fptr = reinterpret_cast<const float*>(ptr);
-                        const std::size_t totalFloats = curLen / sizeof(float);
+                        const std::size_t totalFloats = safeLen / sizeof(float);
                         const std::size_t frames = totalFloats / channels;
                         stereoSrc.reserve(stereoSrc.size() + frames * 2u);
                         for (std::size_t i = 0; i < frames; ++i) {
-                            const float l = fptr[i * channels];
-                            const float r = (channels >= 2u) ? fptr[i * channels + 1u] : l;
+                            const float rawL = fptr[i * channels];
+                            const float rawR = (channels >= 2u) ? fptr[i * channels + 1u] : rawL;
+                            const float l = !std::isfinite(rawL) ? 0.0f : std::clamp(rawL, -1.0f, 1.0f);
+                            const float r = !std::isfinite(rawR) ? 0.0f : std::clamp(rawR, -1.0f, 1.0f);
                             stereoSrc.push_back(l);
                             stereoSrc.push_back(r);
                         }
@@ -351,7 +370,7 @@ bool DecodeWavFromBytes(const std::uint8_t* data, std::size_t size,
         if (audioFormat == 3u) {
             float v = 0.0f;
             std::memcpy(&v, p, sizeof(float));
-            return ClampFloat(v, -1.0f, 1.0f);
+            return !std::isfinite(v) ? 0.0f : std::clamp(v, -1.0f, 1.0f);
         }
         if (bitsPerSample == 8u) {
             return (static_cast<float>(p[0]) - 128.0f) / 128.0f;
@@ -513,6 +532,10 @@ RetailMixerState& Mixer() {
 // =========================================================================
 
 AudioEngine::~AudioEngine() {
+    if (g_processDetaching.load(std::memory_order_acquire)) {
+        StopOutputThread();
+        return;
+    }
     Shutdown();
 }
 
@@ -520,49 +543,63 @@ void AudioEngine::ComputeSpatialGains(const ListenerPose& listener,
                                       const float srcPos[3],
                                       float minDist, float maxDist,
                                       float& outGainL, float& outGainR) {
-    if (!listener.valid || !srcPos) {
+    if (!listener.valid || !IsFiniteVec3(srcPos) ||
+        !IsFiniteVec3(listener.origin) || !IsFiniteVec3(listener.left)) {
         outGainL = 0.70710678f;
         outGainR = 0.70710678f;
         return;
     }
-    const float dx = srcPos[0] - listener.origin[0];
-    const float dy = srcPos[1] - listener.origin[1];
-    const float dz = srcPos[2] - listener.origin[2];
-    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-
-    const float safeMin = std::max(0.0f, minDist);
-    const float safeMax = std::max(safeMin + 1.0f, maxDist);
-
-    float atten = 1.0f;
-    if (dist >= safeMax) {
-        atten = 0.0f;
-    } else if (dist > safeMin) {
-        atten = 1.0f - (dist - safeMin) / (safeMax - safeMin);
-    }
-
-    if (atten <= 0.0f) {
+    const double dx = static_cast<double>(srcPos[0]) - static_cast<double>(listener.origin[0]);
+    const double dy = static_cast<double>(srcPos[1]) - static_cast<double>(listener.origin[1]);
+    const double dz = static_cast<double>(srcPos[2]) - static_cast<double>(listener.origin[2]);
+    const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(dist)) {
         outGainL = 0.0f;
         outGainR = 0.0f;
         return;
     }
 
+    const double safeMin = std::isfinite(minDist) ? std::max(0.0, static_cast<double>(minDist)) : 0.0;
+    const double safeMax = std::isfinite(maxDist)
+        ? std::max(safeMin + 1.0, static_cast<double>(maxDist))
+        : (safeMin + 1200.0);
+
+    double atten = 1.0;
+    if (dist >= safeMax) {
+        atten = 0.0;
+    } else if (dist > safeMin) {
+        const double span = safeMax - safeMin;
+        atten = (span > 0.0 && std::isfinite(span)) ? (1.0 - (dist - safeMin) / span) : 0.0;
+    }
+
+    if (!std::isfinite(atten) || atten <= 0.0) {
+        outGainL = 0.0f;
+        outGainR = 0.0f;
+        return;
+    }
+    if (atten > 1.0) {
+        atten = 1.0;
+    }
+
     float pan = 0.0f;
-    if (dist > 1e-3f) {
-        const float invD = 1.0f / dist;
-        const float nx = dx * invD;
-        const float ny = dy * invD;
-        const float nz = dz * invD;
+    if (dist > 1e-3) {
+        const double invD = 1.0 / dist;
+        const double nx = dx * invD;
+        const double ny = dy * invD;
+        const double nz = dz * invD;
         // BO1 viewaxis[1] is LEFT, so RIGHT = -viewaxis[1]
-        const float rightDot = -(nx * listener.left[0] +
-                                 ny * listener.left[1] +
-                                 nz * listener.left[2]);
-        pan = ClampFloat(rightDot, -1.0f, 1.0f);
+        const double rightDot = -(nx * static_cast<double>(listener.left[0]) +
+                                  ny * static_cast<double>(listener.left[1]) +
+                                  nz * static_cast<double>(listener.left[2]));
+        pan = ClampFloatOr(static_cast<float>(rightDot), -1.0f, 1.0f, 0.0f);
     }
 
     // Equal-power stereo panning: pan=-1 -> full L, pan=0 -> 0.707/0.707, pan=+1 -> full R
     const float angle = (pan + 1.0f) * (kPi * 0.25f);
-    outGainL = std::cos(angle) * atten;
-    outGainR = std::sin(angle) * atten;
+    outGainL = static_cast<float>(std::cos(angle) * atten);
+    outGainR = static_cast<float>(std::sin(angle) * atten);
+    if (!std::isfinite(outGainL)) outGainL = 0.0f;
+    if (!std::isfinite(outGainR)) outGainR = 0.0f;
 }
 
 std::uint32_t AudioEngine::AllocVoiceLocked(std::shared_ptr<const DecodedPcm> pcm,
@@ -591,17 +628,23 @@ std::uint32_t AudioEngine::AllocVoiceLocked(std::shared_ptr<const DecodedPcm> pc
     slot->music_group_id = 0u;
     slot->pcm = std::move(pcm);
     slot->frame_pos = 0.0;
-    slot->volume = ClampFloat(volume, 0.0f, 2.0f);
-    slot->pitch = ClampFloat(pitch, 0.1f, 4.0f);
+    slot->volume = ClampFloatOr(volume, 0.0f, 2.0f, 1.0f);
+    slot->pitch = ClampFloatOr(pitch, 0.1f, 4.0f, 1.0f);
     if (pos) {
-        slot->pos[0] = pos[0];
-        slot->pos[1] = pos[1];
-        slot->pos[2] = pos[2];
+        slot->pos[0] = std::isfinite(pos[0]) ? pos[0] : 0.0f;
+        slot->pos[1] = std::isfinite(pos[1]) ? pos[1] : 0.0f;
+        slot->pos[2] = std::isfinite(pos[2]) ? pos[2] : 0.0f;
     } else {
         slot->pos[0] = slot->pos[1] = slot->pos[2] = 0.0f;
     }
-    slot->min_dist = std::max(0.0f, minDist);
-    slot->max_dist = std::max(slot->min_dist + 1.0f, maxDist);
+    slot->min_dist = std::isfinite(minDist) ? std::max(0.0f, minDist) : 64.0f;
+    slot->max_dist = std::isfinite(maxDist)
+        ? std::max(slot->min_dist + 1.0f, maxDist)
+        : std::max(slot->min_dist + 1.0f, 1200.0f);
+    if (!std::isfinite(slot->max_dist)) {
+        slot->min_dist = 64.0f;
+        slot->max_dist = 1200.0f;
+    }
     slot->filter.Clear();
     slot->filter.ResetState();
     slot->vol_fade.Cancel();
@@ -693,11 +736,13 @@ bool AudioEngine::Update3D(std::uint32_t handle, const float pos[3],
     std::lock_guard<std::mutex> lock(mutex_);
     Voice* v = FindVoiceLocked(handle);
     if (!v || !v->is_3d || !pos) return false;
-    v->pos[0] = pos[0];
-    v->pos[1] = pos[1];
-    v->pos[2] = pos[2];
-    if (minDist >= 0.0f) v->min_dist = minDist;
-    if (maxDist >= 0.0f) v->max_dist = std::max(v->min_dist + 1.0f, maxDist);
+    v->pos[0] = std::isfinite(pos[0]) ? pos[0] : 0.0f;
+    v->pos[1] = std::isfinite(pos[1]) ? pos[1] : 0.0f;
+    v->pos[2] = std::isfinite(pos[2]) ? pos[2] : 0.0f;
+    if (std::isfinite(minDist) && minDist >= 0.0f) v->min_dist = minDist;
+    if (std::isfinite(maxDist) && maxDist >= 0.0f) {
+        v->max_dist = std::max(v->min_dist + 1.0f, maxDist);
+    }
     return true;
 }
 
@@ -705,10 +750,12 @@ void AudioEngine::UpdateListener(const float origin[3], const float forward[3],
                                  const float left[3], const float up[3]) {
     if (!origin || !forward || !left || !up) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    std::memcpy(listener_.origin, origin, sizeof(listener_.origin));
-    std::memcpy(listener_.forward, forward, sizeof(listener_.forward));
-    std::memcpy(listener_.left, left, sizeof(listener_.left));
-    std::memcpy(listener_.up, up, sizeof(listener_.up));
+    for (int i = 0; i < 3; ++i) {
+        listener_.origin[i] = std::isfinite(origin[i]) ? origin[i] : 0.0f;
+        listener_.forward[i] = std::isfinite(forward[i]) ? forward[i] : (i == 0 ? 1.0f : 0.0f);
+        listener_.left[i] = std::isfinite(left[i]) ? left[i] : (i == 1 ? 1.0f : 0.0f);
+        listener_.up[i] = std::isfinite(up[i]) ? up[i] : (i == 2 ? 1.0f : 0.0f);
+    }
     listener_.valid = true;
 }
 
@@ -774,7 +821,7 @@ bool AudioEngine::SetVolume(std::uint32_t handle, float volume) {
     Voice* v = FindVoiceLocked(handle);
     if (!v) return false;
     v->vol_fade.Cancel();
-    v->volume = ClampFloat(volume, 0.0f, 2.0f);
+    v->volume = ClampFloatOr(volume, 0.0f, 2.0f, 1.0f);
     return true;
 }
 
@@ -783,7 +830,7 @@ bool AudioEngine::SetPitch(std::uint32_t handle, float pitch) {
     Voice* v = FindVoiceLocked(handle);
     if (!v) return false;
     v->pitch_fade.Cancel();
-    v->pitch = ClampFloat(pitch, 0.1f, 4.0f);
+    v->pitch = ClampFloatOr(pitch, 0.1f, 4.0f, 1.0f);
     return true;
 }
 
@@ -806,8 +853,11 @@ bool AudioEngine::SeekMs(std::uint32_t handle, std::uint32_t ms) {
 std::uint32_t AudioEngine::GetPositionMs(std::uint32_t handle) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const Voice* v = FindVoiceLocked(handle);
-    if (!v || !v->pcm) return 0u;
-    return static_cast<std::uint32_t>((v->frame_pos * 1000.0) / static_cast<double>(kSampleRate));
+    if (!v || !v->pcm || !std::isfinite(v->frame_pos) || v->frame_pos <= 0.0) return 0u;
+    const double ms = (v->frame_pos * 1000.0) / static_cast<double>(kSampleRate);
+    if (!std::isfinite(ms) || ms <= 0.0) return 0u;
+    if (ms >= static_cast<double>(UINT32_MAX)) return UINT32_MAX;
+    return static_cast<std::uint32_t>(ms);
 }
 
 double AudioEngine::GetVoiceFramePos(std::uint32_t handle) const {
@@ -821,6 +871,11 @@ bool AudioEngine::IsPlaying(std::uint32_t handle) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const Voice* v = FindVoiceLocked(handle);
     return v != nullptr && !v->paused;
+}
+
+bool AudioEngine::VoiceExists(std::uint32_t handle) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return FindVoiceLocked(handle) != nullptr;
 }
 
 std::size_t AudioEngine::ActiveVoiceCount() const {
@@ -905,7 +960,7 @@ bool AudioEngine::FadeVolume(int handle, float targetVol, std::uint32_t duration
     std::lock_guard<std::mutex> lock(mutex_);
     Voice* v = FindVoiceLocked(static_cast<std::uint32_t>(handle));
     if (!v) return false;
-    const float clamped = ClampFloat(targetVol, 0.0f, 2.0f);
+    const float clamped = ClampFloatOr(targetVol, 0.0f, 2.0f, 1.0f);
     if (durationMs == 0u) {
         v->vol_fade.Cancel();
         v->volume = clamped;
@@ -926,7 +981,7 @@ bool AudioEngine::FadePitch(int handle, float targetPitch, std::uint32_t duratio
     std::lock_guard<std::mutex> lock(mutex_);
     Voice* v = FindVoiceLocked(static_cast<std::uint32_t>(handle));
     if (!v) return false;
-    const float clamped = ClampFloat(targetPitch, 0.1f, 4.0f);
+    const float clamped = ClampFloatOr(targetPitch, 0.1f, 4.0f, 1.0f);
     if (durationMs == 0u) {
         v->pitch_fade.Cancel();
         v->pitch = clamped;
@@ -1107,6 +1162,7 @@ void AudioEngine::Shutdown() {
 
 void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float masterScale) {
     std::memset(acc, 0, chunkFrames * 2u * sizeof(float));
+    masterScale = ClampFloat(masterScale, 0.0f, 2.0f);
 
     // 1. Standalone voices (not owned by a synchronized MusicStemGroup)
     for (auto& v : voices_) {
@@ -1118,6 +1174,11 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
             v.meter.Reset();
             continue;
         }
+        if (!std::isfinite(v.frame_pos) || v.frame_pos < 0.0) {
+            v.frame_pos = 0.0;
+        }
+        v.volume = ClampFloatOr(v.volume, 0.0f, 2.0f, 1.0f);
+        v.pitch = ClampFloatOr(v.pitch, 0.1f, 4.0f, 1.0f);
 
         float spL = 1.0f;
         float spR = 1.0f;
@@ -1146,18 +1207,22 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
                 if (v.frame_pos >= static_cast<double>(totalFrames)) {
                     if (v.loop) {
                         v.frame_pos = std::fmod(v.frame_pos, static_cast<double>(totalFrames));
+                        if (!std::isfinite(v.frame_pos) || v.frame_pos < 0.0) v.frame_pos = 0.0;
                     } else {
                         v.active = false;
                         v.pcm.reset();
                         break;
                     }
                 }
-                const std::size_t idx0 = static_cast<std::size_t>(v.frame_pos);
+                std::size_t idx0 = static_cast<std::size_t>(v.frame_pos);
+                if (idx0 >= totalFrames) idx0 = totalFrames - 1u;
                 const std::size_t idx1 = (idx0 + 1u < totalFrames) ? (idx0 + 1u) : (v.loop ? 0u : idx0);
                 const float frac = static_cast<float>(v.frame_pos - static_cast<double>(idx0));
 
-                const float l = (src[idx0 * 2u] + (src[idx1 * 2u] - src[idx0 * 2u]) * frac) * gainL;
-                const float r = (src[idx0 * 2u + 1u] + (src[idx1 * 2u + 1u] - src[idx0 * 2u + 1u]) * frac) * gainR;
+                const float rawL = (src[idx0 * 2u] + (src[idx1 * 2u] - src[idx0 * 2u]) * frac) * gainL;
+                const float rawR = (src[idx0 * 2u + 1u] + (src[idx1 * 2u + 1u] - src[idx0 * 2u + 1u]) * frac) * gainR;
+                const float l = std::isfinite(rawL) ? rawL : 0.0f;
+                const float r = std::isfinite(rawR) ? rawR : 0.0f;
                 acc[i * 2u] += l;
                 acc[i * 2u + 1u] += r;
                 const float al = std::fabs(l);
@@ -1172,7 +1237,7 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
             for (std::size_t i = 0; i < chunkFrames; ++i) {
                 if (v.vol_fade.active) {
                     bool stopNow = false;
-                    v.volume = ClampFloat(v.vol_fade.StepSample(stopNow), 0.0f, 2.0f);
+                    v.volume = ClampFloatOr(v.vol_fade.StepSample(stopNow), 0.0f, 2.0f, 1.0f);
                     if (stopNow) {
                         v.active = false;
                         v.pcm.reset();
@@ -1181,26 +1246,30 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
                 }
                 if (v.pitch_fade.active) {
                     bool unusedStop = false;
-                    v.pitch = ClampFloat(v.pitch_fade.StepSample(unusedStop), 0.1f, 4.0f);
+                    v.pitch = ClampFloatOr(v.pitch_fade.StepSample(unusedStop), 0.1f, 4.0f, 1.0f);
                 }
 
                 if (v.frame_pos >= static_cast<double>(totalFrames)) {
                     if (v.loop) {
                         v.frame_pos = std::fmod(v.frame_pos, static_cast<double>(totalFrames));
+                        if (!std::isfinite(v.frame_pos) || v.frame_pos < 0.0) v.frame_pos = 0.0;
                     } else {
                         v.active = false;
                         v.pcm.reset();
                         break;
                     }
                 }
-                const std::size_t idx0 = static_cast<std::size_t>(v.frame_pos);
+                std::size_t idx0 = static_cast<std::size_t>(v.frame_pos);
+                if (idx0 >= totalFrames) idx0 = totalFrames - 1u;
                 const std::size_t idx1 = (idx0 + 1u < totalFrames) ? (idx0 + 1u) : (v.loop ? 0u : idx0);
                 const float frac = static_cast<float>(v.frame_pos - static_cast<double>(idx0));
 
                 const float gainL = v.volume * spL * masterScale;
                 const float gainR = v.volume * spR * masterScale;
-                voice_buf_[i * 2u] = (src[idx0 * 2u] + (src[idx1 * 2u] - src[idx0 * 2u]) * frac) * gainL;
-                voice_buf_[i * 2u + 1u] = (src[idx0 * 2u + 1u] + (src[idx1 * 2u + 1u] - src[idx0 * 2u + 1u]) * frac) * gainR;
+                const float rawL = (src[idx0 * 2u] + (src[idx1 * 2u] - src[idx0 * 2u]) * frac) * gainL;
+                const float rawR = (src[idx0 * 2u + 1u] + (src[idx1 * 2u + 1u] - src[idx0 * 2u + 1u]) * frac) * gainR;
+                voice_buf_[i * 2u] = std::isfinite(rawL) ? rawL : 0.0f;
+                voice_buf_[i * 2u + 1u] = std::isfinite(rawR) ? rawR : 0.0f;
                 v.frame_pos += static_cast<double>(v.pitch);
                 ++rendered;
             }
@@ -1213,8 +1282,8 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
                     se::audio_v3::ProcessVoiceAudioBlock(v.handle, voice_buf_, rendered, kSampleRate);
                 }
                 for (std::size_t i = 0; i < rendered; ++i) {
-                    const float l = voice_buf_[i * 2u];
-                    const float r = voice_buf_[i * 2u + 1u];
+                    const float l = std::isfinite(voice_buf_[i * 2u]) ? voice_buf_[i * 2u] : 0.0f;
+                    const float r = std::isfinite(voice_buf_[i * 2u + 1u]) ? voice_buf_[i * 2u + 1u] : 0.0f;
                     acc[i * 2u] += l;
                     acc[i * 2u + 1u] += r;
                     const float al = std::fabs(l);
@@ -1237,8 +1306,11 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
     for (auto& grp : music_groups_) {
         if (!grp.active || grp.stem_count == 0u) continue;
 
+        if (!std::isfinite(grp.shared_frame_pos) || grp.shared_frame_pos < 0.0) {
+            grp.shared_frame_pos = 0.0;
+        }
         const double startPos = grp.shared_frame_pos;
-        const double step = static_cast<double>(grp.master_pitch);
+        const double step = static_cast<double>(ClampFloatOr(grp.master_pitch, 0.1f, 4.0f, 1.0f));
         std::size_t minLoopFrames = 0u;
         std::size_t maxStemFrames = 0u;
         bool anyActiveStem = false;
@@ -1270,11 +1342,11 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
             for (std::size_t i = 0; i < chunkFrames; ++i) {
                 if (stem.volume_fade.active) {
                     bool unusedStop = false;
-                    stem.volume = ClampFloat(stem.volume_fade.StepSample(unusedStop), 0.0f, 2.0f);
+                    stem.volume = ClampFloatOr(stem.volume_fade.StepSample(unusedStop), 0.0f, 2.0f, 1.0f);
                 }
                 if (v->vol_fade.active) {
                     bool stopNow = false;
-                    v->volume = ClampFloat(v->vol_fade.StepSample(stopNow), 0.0f, 2.0f);
+                    v->volume = ClampFloatOr(v->vol_fade.StepSample(stopNow), 0.0f, 2.0f, 1.0f);
                     if (stopNow) {
                         v->volume = 0.0f;
                     }
@@ -1282,17 +1354,21 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
                 if (pos >= static_cast<double>(totalFrames)) {
                     if (grp.loop) {
                         pos = std::fmod(pos, static_cast<double>(totalFrames));
+                        if (!std::isfinite(pos) || pos < 0.0) pos = 0.0;
                     } else {
                         break;
                     }
                 }
-                const std::size_t idx0 = static_cast<std::size_t>(pos);
+                std::size_t idx0 = static_cast<std::size_t>(pos);
+                if (idx0 >= totalFrames) idx0 = totalFrames - 1u;
                 const std::size_t idx1 = (idx0 + 1u < totalFrames) ? (idx0 + 1u) : (grp.loop ? 0u : idx0);
                 const float frac = static_cast<float>(pos - static_cast<double>(idx0));
 
                 const float g = v->volume * stem.volume * masterScale;
-                voice_buf_[i * 2u] = (src[idx0 * 2u] + (src[idx1 * 2u] - src[idx0 * 2u]) * frac) * g;
-                voice_buf_[i * 2u + 1u] = (src[idx0 * 2u + 1u] + (src[idx1 * 2u + 1u] - src[idx0 * 2u + 1u]) * frac) * g;
+                const float rawL = (src[idx0 * 2u] + (src[idx1 * 2u] - src[idx0 * 2u]) * frac) * g;
+                const float rawR = (src[idx0 * 2u + 1u] + (src[idx1 * 2u + 1u] - src[idx0 * 2u + 1u]) * frac) * g;
+                voice_buf_[i * 2u] = std::isfinite(rawL) ? rawL : 0.0f;
+                voice_buf_[i * 2u + 1u] = std::isfinite(rawR) ? rawR : 0.0f;
                 pos += step;
                 ++rendered;
             }
@@ -1304,8 +1380,8 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
                 float vPeak = 0.0f;
                 double vSumSq = 0.0;
                 for (std::size_t i = 0; i < rendered; ++i) {
-                    const float l = voice_buf_[i * 2u];
-                    const float r = voice_buf_[i * 2u + 1u];
+                    const float l = std::isfinite(voice_buf_[i * 2u]) ? voice_buf_[i * 2u] : 0.0f;
+                    const float r = std::isfinite(voice_buf_[i * 2u + 1u]) ? voice_buf_[i * 2u + 1u] : 0.0f;
                     acc[i * 2u] += l;
                     acc[i * 2u + 1u] += r;
                     const float al = std::fabs(l);
@@ -1327,6 +1403,9 @@ void AudioEngine::MixChunkLocked(float* acc, std::size_t chunkFrames, float mast
         grp.shared_frame_pos = startPos + step * static_cast<double>(chunkFrames);
         if (grp.loop && minLoopFrames > 0u && grp.shared_frame_pos >= static_cast<double>(minLoopFrames)) {
             grp.shared_frame_pos = std::fmod(grp.shared_frame_pos, static_cast<double>(minLoopFrames));
+            if (!std::isfinite(grp.shared_frame_pos) || grp.shared_frame_pos < 0.0) {
+                grp.shared_frame_pos = 0.0;
+            }
         } else if (!grp.loop && maxStemFrames > 0u && grp.shared_frame_pos >= static_cast<double>(maxStemFrames)) {
             for (std::size_t si = 0; si < grp.stem_count; ++si) {
                 if (Voice* v = FindVoiceLocked(grp.stems[si].voice_handle)) {
@@ -1369,7 +1448,7 @@ void AudioEngine::MixFrames(std::int16_t* outInterleavedStereo, std::size_t fram
     if (!outInterleavedStereo || frameCount == 0u) return;
 
     const bool muted = Mixer().GetMasterMute();
-    const float masterScale = muted ? 0.0f : Mixer().GetMasterVolumeScale();
+    const float masterScale = muted ? 0.0f : ClampFloat(Mixer().GetMasterVolumeScale(), 0.0f, 2.0f);
     const bool focusPaused = focus_paused_.load(std::memory_order_acquire);
 
     if (focusPaused) {
@@ -1384,18 +1463,18 @@ void AudioEngine::MixFrames(std::int16_t* outInterleavedStereo, std::size_t fram
 
     while (offset < frameCount) {
         const std::size_t chunk = std::min<std::size_t>(kMixChunkFrames, frameCount - offset);
+        std::int16_t* dst = outInterleavedStereo + offset * 2u;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             MixChunkLocked(mix_acc_, chunk, masterScale);
-        }
-
-        std::int16_t* dst = outInterleavedStereo + offset * 2u;
-        for (std::size_t i = 0; i < chunk * 2u; ++i) {
-            const float clamped = ClampFloat(mix_acc_[i], -1.0f, 1.0f);
-            const float a = std::fabs(clamped);
-            if (a > masterPeak) masterPeak = a;
-            masterSumSq += static_cast<double>(clamped) * clamped;
-            dst[i] = static_cast<std::int16_t>(clamped * 32767.0f);
+            for (std::size_t i = 0; i < chunk * 2u; ++i) {
+                const float s = mix_acc_[i];
+                const float clamped = !std::isfinite(s) ? 0.0f : ClampFloat(s, -1.0f, 1.0f);
+                const float a = std::fabs(clamped);
+                if (a > masterPeak) masterPeak = a;
+                masterSumSq += static_cast<double>(clamped) * static_cast<double>(clamped);
+                dst[i] = static_cast<std::int16_t>(clamped * 32767.0f);
+            }
         }
         offset += chunk;
     }
@@ -1405,8 +1484,14 @@ void AudioEngine::MixFrames(std::int16_t* outInterleavedStereo, std::size_t fram
 
 void AudioEngine::EnsureOutputStarted() {
 #if defined(_WIN32) && !defined(LMSE_HOST_TEST)
+    if (g_processDetaching.load(std::memory_order_acquire)) return;
+
     std::lock_guard<std::mutex> lock(output_mutex_);
     if (output_running_.load(std::memory_order_acquire)) return;
+    if (output_thread_.joinable()) {
+        output_thread_.join();
+    }
+    if (g_processDetaching.load(std::memory_order_acquire)) return;
 
     output_running_.store(true, std::memory_order_release);
     output_thread_ = std::thread([this]() {
@@ -1443,7 +1528,7 @@ void AudioEngine::EnsureOutputStarted() {
         HWAVEOUT hwo = nullptr;
         HANDLE hEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!hEvent) {
-            if (hWinmm) FreeLibrary(hWinmm);
+            if (hWinmm && !g_processDetaching.load(std::memory_order_acquire)) FreeLibrary(hWinmm);
             output_running_.store(false, std::memory_order_release);
             return;
         }
@@ -1455,11 +1540,12 @@ void AudioEngine::EnsureOutputStarted() {
             // Headless / no audio device fallback: still advance voice clocks at ~21ms cadence
             CloseHandle(hEvent);
             std::int16_t scratch[1024 * 2]{};
-            while (output_running_.load(std::memory_order_acquire)) {
+            while (output_running_.load(std::memory_order_acquire) &&
+                   !g_processDetaching.load(std::memory_order_acquire)) {
                 MixFrames(scratch, 1024u);
                 Sleep(21);
             }
-            if (hWinmm) FreeLibrary(hWinmm);
+            if (hWinmm && !g_processDetaching.load(std::memory_order_acquire)) FreeLibrary(hWinmm);
             return;
         }
 
@@ -1477,7 +1563,8 @@ void AudioEngine::EnsureOutputStarted() {
             pWrite(hwo, &hdrs[i], sizeof(WAVEHDR));
         }
 
-        while (output_running_.load(std::memory_order_acquire)) {
+        while (output_running_.load(std::memory_order_acquire) &&
+               !g_processDetaching.load(std::memory_order_acquire)) {
             WaitForSingleObject(hEvent, 25);
             for (std::size_t i = 0; i < kBufCount; ++i) {
                 if ((hdrs[i].dwFlags & WHDR_DONE) != 0) {
@@ -1487,23 +1574,34 @@ void AudioEngine::EnsureOutputStarted() {
             }
         }
 
-        pReset(hwo);
-        for (std::size_t i = 0; i < kBufCount; ++i) {
-            pUnprep(hwo, &hdrs[i], sizeof(WAVEHDR));
+        if (!g_processDetaching.load(std::memory_order_acquire)) {
+            pReset(hwo);
+            for (std::size_t i = 0; i < kBufCount; ++i) {
+                pUnprep(hwo, &hdrs[i], sizeof(WAVEHDR));
+            }
+            pClose(hwo);
         }
-        pClose(hwo);
         CloseHandle(hEvent);
-        if (hWinmm) FreeLibrary(hWinmm);
+        if (hWinmm && !g_processDetaching.load(std::memory_order_acquire)) FreeLibrary(hWinmm);
     });
 #endif
 }
 
 void AudioEngine::StopOutputThread() {
 #if defined(_WIN32) && !defined(LMSE_HOST_TEST)
+    const bool detaching = g_processDetaching.load(std::memory_order_acquire);
+    output_running_.store(false, std::memory_order_release);
+    if (detaching) {
+        std::unique_lock<std::mutex> lock(output_mutex_, std::try_to_lock);
+        if (output_thread_.joinable()) {
+            output_thread_.detach();
+        }
+        return;
+    }
+
     std::thread toJoin;
     {
         std::lock_guard<std::mutex> lock(output_mutex_);
-        output_running_.store(false, std::memory_order_release);
         if (output_thread_.joinable()) {
             toJoin = std::move(output_thread_);
         }
@@ -1517,6 +1615,10 @@ void AudioEngine::StopOutputThread() {
 AudioEngine& Engine() {
     static AudioEngine instance;
     return instance;
+}
+
+void NotifyProcessDetach() noexcept {
+    g_processDetaching.store(true, std::memory_order_release);
 }
 
 } // namespace se::audio

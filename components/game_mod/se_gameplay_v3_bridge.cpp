@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -64,25 +65,58 @@ se::pmove_v2::WallTraceResult PmoveWallTraceCallback(void* userData,
     return out;
 }
 
-float ReadParamFloat(unsigned int idx, scriptInstance_t inst, float fallback = 0.0f) {
-    if (se::vm::GetNumParam(inst) <= idx) return fallback;
+bool IsFiniteVec3(const float v[3]) noexcept {
+    return v != nullptr && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+int SafeFloatToInt(float v, int fallback) noexcept {
+    if (!std::isfinite(v)) return fallback;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
+const char* ReadParamStringSafe(unsigned int idx, scriptInstance_t inst) {
+    if (se::vm::GetNumParam(inst) <= idx) return nullptr;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
-    if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
-    return fallback;
+    if (t != se::vm::kVarString && t != se::vm::kVarIString) return nullptr;
+    return se::vm::GetString(idx, inst);
+}
+
+bool TryReadFiniteFloat(unsigned int idx, scriptInstance_t inst, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    const int t = se::vm::GetType(idx, inst);
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(v)) return false;
+        outVal = v;
+        return true;
+    }
+    if (t == se::vm::kVarInteger) {
+        outVal = static_cast<float>(se::vm::GetInt(idx, inst));
+        return true;
+    }
+    return false;
 }
 
 int ReadParamInt(unsigned int idx, scriptInstance_t inst, int fallback = 0) {
     if (se::vm::GetNumParam(inst) <= idx) return fallback;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), fallback);
     return fallback;
 }
 
 gentity_s* ResolveEntityRef(scr_entref_t entref) {
     if (entref.classnum != 0 || entref.entnum >= MAX_GENTITIES) return nullptr;
-    return &g_entities[entref.entnum];
+    gentity_s* ent = &g_entities[entref.entnum];
+    if (reinterpret_cast<const std::uint8_t*>(ent)[0xDDu] == 0u) return nullptr;
+    return ent;
 }
 
 int ResolveClientNumFromEntref(scr_entref_t entref) {
@@ -106,6 +140,10 @@ int ResolveClientNumFromParam(unsigned int idx) {
     }
     if constexpr (Inst == SCRIPTINSTANCE_SERVER) {
         if (t == se::vm::kVarPointer) {
+            const unsigned int objId = se::vm::GetObject(idx, Inst);
+            if (se::vm::GetObjectType(Inst, objId) != se::vm::kObjTypeEntity) {
+                return -1;
+            }
             return ResolveClientNumFromEntref(se::vm::GetEntityRef(idx, Inst));
         }
     }
@@ -159,9 +197,13 @@ void __cdecl Builtin_SE_SetMoveV2Config() {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* prop = se::vm::GetString(0, Inst);
-    const float val = ReadParamFloat(1, Inst, 0.0f);
-    const bool ok = se::pmove_v2::SetConfigProp(prop ? prop : "", val);
+    const char* prop = ReadParamStringSafe(0, Inst);
+    float val = 0.0f;
+    if (!prop || !prop[0] || !TryReadFiniteFloat(1, Inst, val)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    const bool ok = se::pmove_v2::SetConfigProp(prop, val);
     if (ok && Inst == SCRIPTINSTANCE_SERVER) {
         SE_NetVarsNotifyAbilityChanged();
     }
@@ -174,9 +216,13 @@ void __cdecl Builtin_SE_GetMoveV2Config() {
         se::vm::AddUndefined(Inst);
         return;
     }
-    const char* prop = se::vm::GetString(0, Inst);
+    const char* prop = ReadParamStringSafe(0, Inst);
+    if (!prop || !prop[0]) {
+        se::vm::AddUndefined(Inst);
+        return;
+    }
     bool valid = false;
-    const float val = se::pmove_v2::GetConfigProp(prop ? prop : "", &valid);
+    const float val = se::pmove_v2::GetConfigProp(prop, &valid);
     if (!valid) {
         se::vm::AddUndefined(Inst);
         return;
@@ -208,7 +254,10 @@ bool ExecStartGrappleParams(int clientNum, unsigned int firstParamIdx) {
 
     float target[3]{};
     se::vm::GetVector(firstParamIdx, target, Inst);
-    const float speed = ReadParamFloat(firstParamIdx + 1u, Inst, 600.0f);
+    float speed = 600.0f;
+    if (!IsFiniteVec3(target) || !TryReadFiniteFloat(firstParamIdx + 1u, Inst, speed)) {
+        return false;
+    }
     const int maxTimeMs = (argc >= firstParamIdx + 3u)
         ? ReadParamInt(firstParamIdx + 2u, Inst, 3000)
         : 3000;
@@ -223,7 +272,10 @@ bool ExecApplyDashParams(int clientNum, unsigned int firstParamIdx) {
 
     float dir[3]{};
     se::vm::GetVector(firstParamIdx, dir, Inst);
-    const float speed = ReadParamFloat(firstParamIdx + 1u, Inst, 600.0f);
+    float speed = 600.0f;
+    if (!IsFiniteVec3(dir) || !TryReadFiniteFloat(firstParamIdx + 1u, Inst, speed)) {
+        return false;
+    }
     const int durationMs = (argc >= firstParamIdx + 3u)
         ? ReadParamInt(firstParamIdx + 2u, Inst, 200)
         : 200;
@@ -237,6 +289,7 @@ bool ExecApplyImpulseParams(int clientNum, unsigned int firstParamIdx) {
 
     float vec[3]{};
     se::vm::GetVector(firstParamIdx, vec, Inst);
+    if (!IsFiniteVec3(vec)) return false;
     return se::pmove_v2::ApplyImpulse(clientNum, vec);
 }
 
@@ -306,14 +359,25 @@ void __cdecl Builtin_SE_AddPhysicsZone() {
     float maxs[3]{};
     se::vm::GetVector(1u, mins, Inst);
     se::vm::GetVector(2u, maxs, Inst);
-    const float gravityScale = ReadParamFloat(3u, Inst, 1.0f);
-    const float frictionScale = ReadParamFloat(4u, Inst, 1.0f);
-    const float speedScale = ReadParamFloat(5u, Inst, 1.0f);
+    float gravityScale = 1.0f;
+    float frictionScale = 1.0f;
+    float speedScale = 1.0f;
+    if (!IsFiniteVec3(mins) || !IsFiniteVec3(maxs) ||
+        !TryReadFiniteFloat(3u, Inst, gravityScale) ||
+        !TryReadFiniteFloat(4u, Inst, frictionScale) ||
+        !TryReadFiniteFloat(5u, Inst, speedScale)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
 
     float launchVec[3]{0.0f, 0.0f, 0.0f};
     const float* launchPtr = nullptr;
     if (argc >= 7u && se::vm::GetType(6u, Inst) == se::vm::kVarVector) {
         se::vm::GetVector(6u, launchVec, Inst);
+        if (!IsFiniteVec3(launchVec)) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
         launchPtr = launchVec;
     }
 
@@ -355,7 +419,8 @@ void __cdecl Builtin_SE_ClearPhysicsZones() {
 
 template <scriptInstance_t Inst, bool IsStart>
 void __cdecl Builtin_SE_OnWallrunEvent() {
-    if (se::vm::GetNumParam(Inst) < 1u) {
+    if (se::vm::GetNumParam(Inst) < 1u ||
+        se::vm::GetType(0u, Inst) != se::vm::kVarFunction) {
         se::vm::AddInt(0, Inst);
         return;
     }

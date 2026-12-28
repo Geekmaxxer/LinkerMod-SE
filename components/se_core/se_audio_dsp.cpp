@@ -17,7 +17,11 @@ inline float ClampF(float v, float lo, float hi) noexcept {
 }
 
 inline float FlushDenormal(float v) noexcept {
-    return (std::fabs(v) < kDenormalEps) ? 0.0f : v;
+    return (!std::isfinite(v) || std::fabs(v) < kDenormalEps) ? 0.0f : v;
+}
+
+inline float SanitizeSample(float v) noexcept {
+    return std::isfinite(v) ? v : 0.0f;
 }
 
 bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
@@ -124,8 +128,12 @@ void BiquadFilter::SetParams(FilterType type, float cutoffHz, float q,
     while (writer_lock_.test_and_set(std::memory_order_acquire)) {
     }
     const std::uint32_t s = seq_.load(std::memory_order_relaxed);
-    seq_.store(s + 1u, std::memory_order_release);
+    seq_.store(s + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
 
+    if (c.type == FilterType::None) {
+        clear_gen_.store(clear_gen_.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+    }
     shared_b0_.store(c.b0, std::memory_order_relaxed);
     shared_b1_.store(c.b1, std::memory_order_relaxed);
     shared_b2_.store(c.b2, std::memory_order_relaxed);
@@ -161,11 +169,16 @@ void BiquadFilter::SyncLocalCoeffs() noexcept {
     snap.b2 = shared_b2_.load(std::memory_order_relaxed);
     snap.a1 = shared_a1_.load(std::memory_order_relaxed);
     snap.a2 = shared_a2_.load(std::memory_order_relaxed);
+    const std::uint32_t clearGen = clear_gen_.load(std::memory_order_relaxed);
 
+    std::atomic_thread_fence(std::memory_order_acquire);
     const std::uint32_t s2 = seq_.load(std::memory_order_acquire);
     if (s1 == s2) {
-        if (local_coeffs_.type == FilterType::None && snap.type != FilterType::None) {
+        if (clearGen != local_clear_gen_ ||
+            snap.type == FilterType::None ||
+            (local_coeffs_.type == FilterType::None && snap.type != FilterType::None)) {
             ResetState();
+            local_clear_gen_ = clearGen;
         }
         local_coeffs_ = snap;
         local_seq_ = s1;
@@ -188,14 +201,16 @@ void BiquadFilter::ProcessSample(float& l, float& r) noexcept {
     const float a1 = local_coeffs_.a1;
     const float a2 = local_coeffs_.a2;
 
-    const float inL = l;
-    const float outL = b0 * inL + z1_l_;
+    const float inL = SanitizeSample(l);
+    float outL = b0 * inL + z1_l_;
+    if (!std::isfinite(outL)) outL = 0.0f;
     z1_l_ = FlushDenormal(b1 * inL - a1 * outL + z2_l_);
     z2_l_ = FlushDenormal(b2 * inL - a2 * outL);
     l = outL;
 
-    const float inR = r;
-    const float outR = b0 * inR + z1_r_;
+    const float inR = SanitizeSample(r);
+    float outR = b0 * inR + z1_r_;
+    if (!std::isfinite(outR)) outR = 0.0f;
     z1_r_ = FlushDenormal(b1 * inR - a1 * outR + z2_r_);
     z2_r_ = FlushDenormal(b2 * inR - a2 * outR);
     r = outR;
@@ -224,14 +239,16 @@ void BiquadFilter::ProcessStereo(float* interleavedStereo, std::size_t frameCoun
     float z2R = z2_r_;
 
     for (std::size_t i = 0; i < frameCount; ++i) {
-        const float inL = interleavedStereo[i * 2u];
-        const float outL = b0 * inL + z1L;
+        const float inL = SanitizeSample(interleavedStereo[i * 2u]);
+        float outL = b0 * inL + z1L;
+        if (!std::isfinite(outL)) outL = 0.0f;
         z1L = FlushDenormal(b1 * inL - a1 * outL + z2L);
         z2L = FlushDenormal(b2 * inL - a2 * outL);
         interleavedStereo[i * 2u] = outL;
 
-        const float inR = interleavedStereo[i * 2u + 1u];
-        const float outR = b0 * inR + z1R;
+        const float inR = SanitizeSample(interleavedStereo[i * 2u + 1u]);
+        float outR = b0 * inR + z1R;
+        if (!std::isfinite(outR)) outR = 0.0f;
         z1R = FlushDenormal(b1 * inR - a1 * outR + z2R);
         z2R = FlushDenormal(b2 * inR - a2 * outR);
         interleavedStereo[i * 2u + 1u] = outR;
@@ -335,9 +352,10 @@ void StereoReverb::ProcessStereoWithParams(float* interleavedStereo, std::size_t
     const float dry = 1.0f - wet;
 
     for (std::size_t i = 0; i < frameCount; ++i) {
-        const float inL = interleavedStereo[i * 2u];
-        const float inR = interleavedStereo[i * 2u + 1u];
-        const float monoIn = (inL + inR) * 0.5f;
+        const float inL = SanitizeSample(interleavedStereo[i * 2u]);
+        const float inR = SanitizeSample(interleavedStereo[i * 2u + 1u]);
+        float monoIn = (inL + inR) * 0.5f;
+        if (!std::isfinite(monoIn)) monoIn = 0.0f;
 
         float sumL = 0.0f;
         float sumR = 0.0f;
@@ -358,27 +376,31 @@ void StereoReverb::ProcessStereoWithParams(float* interleavedStereo, std::size_t
             sumR += outR;
         }
 
-        float wetL = sumL * 0.25f;
-        float wetR = sumR * 0.25f;
+        float wetL = FlushDenormal(sumL * 0.25f);
+        float wetR = FlushDenormal(sumR * 0.25f);
 
         for (std::size_t a = 0; a < kNumAllpasses; ++a) {
             auto& al = ap_l_[a];
             const float bufL = al.buf[al.idx];
-            const float outL = -wetL + bufL;
+            float outL = -wetL + bufL;
+            if (!std::isfinite(outL)) outL = 0.0f;
             al.buf[al.idx] = FlushDenormal(wetL + bufL * 0.5f);
             if (++al.idx >= al.len) al.idx = 0u;
             wetL = outL;
 
             auto& ar = ap_r_[a];
             const float bufR = ar.buf[ar.idx];
-            const float outR = -wetR + bufR;
+            float outR = -wetR + bufR;
+            if (!std::isfinite(outR)) outR = 0.0f;
             ar.buf[ar.idx] = FlushDenormal(wetR + bufR * 0.5f);
             if (++ar.idx >= ar.len) ar.idx = 0u;
             wetR = outR;
         }
 
-        interleavedStereo[i * 2u] = inL * dry + wetL * wet;
-        interleavedStereo[i * 2u + 1u] = inR * dry + wetR * wet;
+        const float finalL = inL * dry + wetL * wet;
+        const float finalR = inR * dry + wetR * wet;
+        interleavedStereo[i * 2u] = std::isfinite(finalL) ? finalL : 0.0f;
+        interleavedStereo[i * 2u + 1u] = std::isfinite(finalR) ? finalR : 0.0f;
     }
 }
 
@@ -394,8 +416,8 @@ void ReverbZone::Set(std::string_view zoneId, const float boxMins[3], const floa
         std::memcpy(id, zoneId.data(), copyLen);
     }
     for (int axis = 0; axis < 3; ++axis) {
-        const float a = boxMins ? boxMins[axis] : 0.0f;
-        const float b = boxMaxs ? boxMaxs[axis] : 0.0f;
+        const float a = (boxMins && std::isfinite(boxMins[axis])) ? boxMins[axis] : 0.0f;
+        const float b = (boxMaxs && std::isfinite(boxMaxs[axis])) ? boxMaxs[axis] : 0.0f;
         mins[axis] = (a < b) ? a : b;
         maxs[axis] = (a < b) ? b : a;
     }
@@ -439,8 +461,8 @@ bool EvaluateReverbZones(const ReverbZone* zones, std::size_t count,
 
 void FadeEnvelope::Start(float currentValue, float targetValue, std::uint32_t durationMs,
                          bool stopAtEnd, FadeCurve fadeCurve, std::uint32_t sampleRate) noexcept {
-    start_value = currentValue;
-    target_value = targetValue;
+    start_value = std::isfinite(currentValue) ? currentValue : 1.0f;
+    target_value = std::isfinite(targetValue) ? targetValue : 1.0f;
     stop_at_end = stopAtEnd;
     curve = fadeCurve;
     elapsed_frames = 0u;
@@ -602,7 +624,7 @@ void LevelMeter::UpdateBlock(const float* interleavedStereo, std::size_t frameCo
     float blockPeak = 0.0f;
     double sumSq = 0.0;
     for (std::size_t i = 0; i < totalSamples; ++i) {
-        const float s = interleavedStereo[i];
+        const float s = SanitizeSample(interleavedStereo[i]);
         const float a = std::fabs(s);
         if (a > blockPeak) blockPeak = a;
         sumSq += static_cast<double>(s) * static_cast<double>(s);
@@ -611,12 +633,20 @@ void LevelMeter::UpdateBlock(const float* interleavedStereo, std::size_t frameCo
 }
 
 void LevelMeter::UpdateFromStats(float blockPeak, double sumSq, std::size_t sampleCount) noexcept {
-    const float prevPeak = peak_.load(std::memory_order_relaxed);
+    const float safeBlockPeak = (std::isfinite(blockPeak) && blockPeak >= 0.0f) ? blockPeak : 0.0f;
+    const double safeSumSq = (std::isfinite(sumSq) && sumSq >= 0.0) ? sumSq : 0.0;
+    float prevPeak = peak_.load(std::memory_order_relaxed);
+    if (!std::isfinite(prevPeak) || prevPeak < 0.0f) {
+        prevPeak = 0.0f;
+    }
     const float decayed = prevPeak * 0.85f;
-    const float nextPeak = (blockPeak >= decayed) ? blockPeak : (decayed < 1e-6f ? 0.0f : decayed);
-    const float nextRms = (sampleCount > 0u)
-        ? static_cast<float>(std::sqrt(sumSq / static_cast<double>(sampleCount)))
+    const float nextPeak = (safeBlockPeak >= decayed) ? safeBlockPeak : (decayed < 1e-6f ? 0.0f : decayed);
+    float nextRms = (sampleCount > 0u)
+        ? static_cast<float>(std::sqrt(safeSumSq / static_cast<double>(sampleCount)))
         : 0.0f;
+    if (!std::isfinite(nextRms) || nextRms < 0.0f) {
+        nextRms = 0.0f;
+    }
     peak_.store(nextPeak, std::memory_order_release);
     rms_.store(nextRms, std::memory_order_release);
 }

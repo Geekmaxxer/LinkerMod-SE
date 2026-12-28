@@ -74,6 +74,7 @@ std::uint32_t RegisterLoadedPlugin(PluginRecord rec, std::string* outError = nul
 bool MarkPluginFaulted(std::uint32_t pluginId);
 bool IsPluginFaulted(std::uint32_t pluginId);
 std::string GetPluginNameById(std::uint32_t pluginId);
+std::uint32_t FindPluginIdByModuleHandle(const void* moduleHandle);
 std::uint32_t GetPluginApiVersionById(std::uint32_t pluginId);
 std::uint32_t GetPluginApiVersion(std::string_view name);
 bool HasPlugin(std::string_view name);
@@ -83,7 +84,8 @@ std::size_t GetPluginCount();
 void SetCurrentLoadingPluginId(std::uint32_t pluginId);
 std::uint32_t GetCurrentLoadingPluginId();
 
-std::uint32_t AddCallback(CallbackKind kind, void* fn, void* userData, void* fn2 = nullptr);
+std::uint32_t AddCallback(CallbackKind kind, void* fn, void* userData,
+                          void* fn2 = nullptr, std::uint32_t pluginIdOverride = 0u);
 bool RemoveCallback(std::uint32_t handle);
 void RemoveCallbacksForPlugin(std::uint32_t pluginId);
 void ClearAllCallbacks();

@@ -29,3 +29,8 @@ bool SE_PluginHasDrawCallbacks();
 void SE_PluginDispatchD3D9Draw(void* d3d9Device, std::uint32_t vpWidth, std::uint32_t vpHeight, float timeSec, float dtSec);
 void SE_PluginDispatchD3D9DeviceLost(void* d3d9Device);
 void SE_PluginDispatchD3D9DeviceReset(void* d3d9Device);
+
+// Cross-bridge plugin attribution & SEH fault isolation helpers
+std::uint32_t SE_ResolvePluginIdFromAddress(const void* addr);
+void SE_MarkPluginFaultedWithAddress(std::uint32_t pluginId, const char* context,
+                                     unsigned long excCode, const void* excAddr);

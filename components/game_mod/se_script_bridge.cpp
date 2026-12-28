@@ -149,34 +149,58 @@ void __cdecl Builtin_SE_GetVersionString() {
     se::vm::AddString(LMSE_VERSION_STRING, Inst);
 }
 
+bool IsStringType(int t) {
+    return t == se::vm::kVarString || t == se::vm::kVarIString;
+}
+
+bool TryGetStringParam(unsigned int idx, scriptInstance_t inst, const char*& outStr) {
+    outStr = nullptr;
+    if (idx >= se::vm::GetNumParam(inst)) return false;
+    if (!IsStringType(se::vm::GetType(idx, inst))) return false;
+    outStr = se::vm::GetString(idx, inst);
+    return outStr != nullptr;
+}
+
+bool IsEntityInUse(int entnum) {
+    if (entnum < 0 || entnum >= MAX_GENTITIES) return false;
+    return reinterpret_cast<const std::uint8_t*>(&g_entities[entnum])[0xDDu] != 0u;
+}
+
+bool TryGetEntityRefParam(unsigned int idx, scriptInstance_t inst, scr_entref_t& outRef) {
+    if (idx >= se::vm::GetNumParam(inst)) return false;
+    if (se::vm::GetType(idx, inst) != se::vm::kVarPointer) return false;
+    const unsigned int objId = se::vm::GetObject(idx, inst);
+    if (objId == 0u || se::vm::GetObjectType(inst, objId) != se::vm::kObjTypeEntity) {
+        return false;
+    }
+    outRef = se::vm::GetEntityRef(idx, inst);
+    return true;
+}
+
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_HasFeature() {
-    if (se::vm::GetNumParam(Inst) < 1) {
+    const char* name = nullptr;
+    if (!TryGetStringParam(0, Inst, name)) {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* name = se::vm::GetString(0, Inst);
-    se::vm::AddBool(name && se::script_reg::HasFeature(name), Inst);
+    se::vm::AddBool(se::script_reg::HasFeature(name), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_HasPlugin() {
-    if (se::vm::GetNumParam(Inst) < 1) {
+    const char* name = nullptr;
+    if (!TryGetStringParam(0, Inst, name)) {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* name = se::vm::GetString(0, Inst);
-    se::vm::AddBool(name && se::script_reg::HasPlugin(name), Inst);
+    se::vm::AddBool(se::script_reg::HasPlugin(name), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_BuiltinFunctionExists() {
-    if (se::vm::GetNumParam(Inst) < 1) {
-        se::vm::AddBool(false, Inst);
-        return;
-    }
-    const char* raw = se::vm::GetString(0, Inst);
-    if (!raw || !*raw) {
+    const char* raw = nullptr;
+    if (!TryGetStringParam(0, Inst, raw) || !*raw) {
         se::vm::AddBool(false, Inst);
         return;
     }
@@ -196,12 +220,8 @@ void __cdecl Builtin_BuiltinFunctionExists() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_BuiltinMethodExists() {
-    if (se::vm::GetNumParam(Inst) < 1) {
-        se::vm::AddBool(false, Inst);
-        return;
-    }
-    const char* raw = se::vm::GetString(0, Inst);
-    if (!raw || !*raw) {
+    const char* raw = nullptr;
+    if (!TryGetStringParam(0, Inst, raw) || !*raw) {
         se::vm::AddBool(false, Inst);
         return;
     }
@@ -222,9 +242,9 @@ void __cdecl Builtin_BuiltinMethodExists() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ListBuiltins() {
     std::string filter = "all";
-    if (se::vm::GetNumParam(Inst) >= 1 && se::vm::GetType(0, Inst) == se::vm::kVarString) {
-        const char* s = se::vm::GetString(0, Inst);
-        if (s && *s) filter = se::script_reg::NormalizeName(s);
+    const char* s = nullptr;
+    if (TryGetStringParam(0, Inst, s) && *s) {
+        filter = se::script_reg::NormalizeName(s);
     }
 
     constexpr auto funcDomain = (Inst == SCRIPTINSTANCE_SERVER)
@@ -416,9 +436,9 @@ void __cdecl Builtin_RegisterEventListener() {
     }
     const unsigned int funcHandle = se::vm::GetFunc(0, Inst);
     std::string filter;
-    if (se::vm::GetNumParam(Inst) >= 2 && se::vm::GetType(1, Inst) == se::vm::kVarString) {
-        const char* f = se::vm::GetString(1, Inst);
-        if (f) filter = f;
+    const char* f = nullptr;
+    if (TryGetStringParam(1, Inst, f)) {
+        filter = f;
     }
     const std::uint32_t id = se::events::AddListener(EvType, static_cast<int>(Inst), funcHandle, filter);
     se::vm::AddInt(static_cast<int>(id), Inst);
@@ -445,8 +465,11 @@ void __cdecl GScr_SE_SendToClient() {
     if (t0 == se::vm::kVarInteger) {
         clientNum = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
     } else if (t0 == se::vm::kVarPointer) {
-        const scr_entref_t ref = se::vm::GetEntityRef(0, SCRIPTINSTANCE_SERVER);
-        if (ref.classnum != 0 || ref.entnum >= MAX_GENTITIES) {
+        scr_entref_t ref{};
+        if (!TryGetEntityRefParam(0, SCRIPTINSTANCE_SERVER, ref) ||
+            ref.classnum != 0 || ref.entnum >= MAX_GENTITIES ||
+            !IsEntityInUse(static_cast<int>(ref.entnum)) ||
+            g_entities[ref.entnum].client == nullptr) {
             se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
             return;
         }
@@ -455,31 +478,38 @@ void __cdecl GScr_SE_SendToClient() {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* channel = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    const char* payload = se::vm::GetString(2, SCRIPTINSTANCE_SERVER);
-    const bool ok = SE_SendNetMessageToClient(clientNum, channel ? channel : "", payload ? payload : "");
+    const char* channel = nullptr;
+    const char* payload = nullptr;
+    if (!TryGetStringParam(1, SCRIPTINSTANCE_SERVER, channel) ||
+        !TryGetStringParam(2, SCRIPTINSTANCE_SERVER, payload)) {
+        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+        return;
+    }
+    const bool ok = SE_SendNetMessageToClient(clientNum, channel, payload);
     se::vm::AddBool(ok, SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_BroadcastToClients() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    const char* channel = nullptr;
+    const char* payload = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, channel) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, payload)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* channel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* payload = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    const bool ok = SE_SendNetMessageToClient(-1, channel ? channel : "", payload ? payload : "");
+    const bool ok = SE_SendNetMessageToClient(-1, channel, payload);
     se::vm::AddBool(ok, SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl CScr_SE_SendToServer() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_CLIENT) < 2) {
+    const char* channel = nullptr;
+    const char* payload = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_CLIENT, channel) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_CLIENT, payload)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_CLIENT);
         return;
     }
-    const char* channel = se::vm::GetString(0, SCRIPTINSTANCE_CLIENT);
-    const char* payload = se::vm::GetString(1, SCRIPTINSTANCE_CLIENT);
-    const bool ok = SE_SendNetMessageToServer(channel ? channel : "", payload ? payload : "");
+    const bool ok = SE_SendNetMessageToServer(channel, payload);
     se::vm::AddBool(ok, SCRIPTINSTANCE_CLIENT);
 }
 

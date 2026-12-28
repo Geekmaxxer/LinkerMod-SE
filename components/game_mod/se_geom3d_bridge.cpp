@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "se_geom3d_bridge.hpp"
+#include "se_render_bridge.hpp"
+#include "se_render_v3_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
 
@@ -11,12 +13,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -114,6 +119,8 @@ struct AnimatedImageGpuRecord {
 
 std::mutex g_animGpuMutex;
 std::unordered_map<std::string, AnimatedImageGpuRecord> g_animGpuRecords;
+std::vector<IDirect3DTexture9*> g_deferredReleaseTextures;
+std::atomic<bool> g_hasPendingGpuCleanup{false};
 
 std::mutex g_tagAtomMutex;
 std::unordered_map<std::string, std::uint16_t> g_tagAtomCache;
@@ -123,6 +130,17 @@ IDirect3DStateBlock9* g_stateBlock = nullptr;
 std::unordered_map<int, ID3DXFont*> g_text3dFonts;
 std::vector<se::geom3d::Vertex3D> g_scratchDepthTris;
 std::vector<se::geom3d::Vertex3D> g_scratchOverlayTris;
+
+std::string ToLowerNormPath(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        char ch = static_cast<char>(std::tolower(c));
+        if (ch == '\\') ch = '/';
+        out.push_back(ch);
+    }
+    return out;
+}
 
 // =========================================================================
 // Math & Argument Helpers
@@ -177,10 +195,23 @@ void QuatToForward(const float q[4], float outForward[3]) {
     }
 }
 
+int SafeFloatToInt(float v, int defVal) {
+    if (!std::isfinite(v)) return defVal;
+    const double d = static_cast<double>(v);
+    constexpr double kMaxI = static_cast<double>((std::numeric_limits<int>::max)());
+    constexpr double kMinI = static_cast<double>((std::numeric_limits<int>::min)());
+    if (d >= kMaxI) return (std::numeric_limits<int>::max)();
+    if (d <= kMinI) return (std::numeric_limits<int>::min)();
+    return static_cast<int>(d);
+}
+
 float ReadNumArg(scriptInstance_t inst, unsigned int idx, float defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        return std::isfinite(v) ? v : defVal;
+    }
     if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
     return defVal;
 }
@@ -189,8 +220,15 @@ int ReadIntArg(scriptInstance_t inst, unsigned int idx, int defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), defVal);
     return defVal;
+}
+
+const char* ReadStringArgSafe(scriptInstance_t inst, unsigned int idx) {
+    if (se::vm::GetNumParam(inst) <= idx) return nullptr;
+    const int t = se::vm::GetType(idx, inst);
+    if (t != se::vm::kVarString && t != se::vm::kVarIString) return nullptr;
+    return se::vm::GetString(idx, inst);
 }
 
 bool ReadVec3Arg(scriptInstance_t inst, unsigned int idx, float outVec[3]) {
@@ -390,10 +428,10 @@ static int TryReadBonePoseSeh(int entNum, std::uint16_t tagAtom, bool isClient,
 
         const float* t = mats[boneIdx].trans;
         if (!IsFiniteVec3(t)) return 0;
-        const float dx = t[0] - entOrg[0];
-        const float dy = t[1] - entOrg[1];
-        const float dz = t[2] - entOrg[2];
-        if (dx * dx + dy * dy + dz * dz > 180.0f * 180.0f) return 0;
+        const float deltaX = t[0] - entOrg[0];
+        const float deltaY = t[1] - entOrg[1];
+        const float deltaZ = t[2] - entOrg[2];
+        if (deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ > 180.0f * 180.0f) return 0;
         if (t[0] == 0.0f && t[1] == 0.0f && t[2] == 0.0f) return 0;
 
         outOrigin[0] = t[0]; outOrigin[1] = t[1]; outOrigin[2] = t[2];
@@ -658,19 +696,37 @@ void ApplyDirtyAtmosphereLerps() {
 // Animated Runtime Textures (D3D9 GfxImage Frame Updater)
 // =========================================================================
 
-void RestoreAnimGpuRecordLocked(AnimatedImageGpuRecord& rec) {
+void RestoreGfxImageOnlyLocked(AnimatedImageGpuRecord& rec) {
     if (rec.active && rec.gfxImage) {
         rec.gfxImage->texture.basemap = rec.origTex;
         rec.gfxImage->width = rec.origW;
         rec.gfxImage->height = rec.origH;
         rec.gfxImage->levelCount = rec.origLevels;
     }
+    rec.uploadedFrame = -1;
+    rec.active = false;
+}
+
+void RestoreAnimGpuRecordLocked(AnimatedImageGpuRecord& rec) {
+    RestoreGfxImageOnlyLocked(rec);
     if (rec.frameTex) {
         rec.frameTex->Release();
         rec.frameTex = nullptr;
     }
-    rec.uploadedFrame = -1;
-    rec.active = false;
+}
+
+void DrainDeferredTextureReleasesOnRenderThread() {
+    if (!g_hasPendingGpuCleanup.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    std::vector<IDirect3DTexture9*> toRelease;
+    {
+        std::lock_guard<std::mutex> lock(g_animGpuMutex);
+        toRelease.swap(g_deferredReleaseTextures);
+    }
+    for (IDirect3DTexture9* tex : toRelease) {
+        if (tex) tex->Release();
+    }
 }
 
 bool DecodeSpriteSheetToRgba(IDirect3DDevice9* dev, const std::filesystem::path& absPath,
@@ -776,74 +832,86 @@ void ProcessAnimatedImagesOnRenderThread(IDirect3DDevice9* dev) {
         int dirtyFrame = item.currentFrame;
         const bool frameChanged = se::geom3d::ConsumeAnimatedImageFrameDirty(item.targetImageLower, dirtyFrame);
 
-        std::lock_guard<std::mutex> lock(g_animGpuMutex);
-        auto& rec = g_animGpuRecords[item.targetImageLower];
-        const bool pathChanged = (rec.absPath != item.absPath || rec.cols != item.cols || rec.rows != item.rows);
+        std::unique_lock<std::mutex> lock(g_animGpuMutex);
+        AnimatedImageGpuRecord* rec = &g_animGpuRecords[item.targetImageLower];
+        const bool pathChanged = (rec->absPath != item.absPath || rec->cols != item.cols || rec->rows != item.rows);
         if (pathChanged) {
-            RestoreAnimGpuRecordLocked(rec);
-            rec.targetLower = item.targetImageLower;
-            rec.absPath = item.absPath;
-            rec.cols = item.cols;
-            rec.rows = item.rows;
-            rec.sheetRgba.clear();
-            rec.sheetW = rec.sheetH = rec.frameW = rec.frameH = 0u;
-            rec.loadFailed = false;
+            RestoreAnimGpuRecordLocked(*rec);
+            rec->targetLower = item.targetImageLower;
+            rec->absPath = item.absPath;
+            rec->cols = item.cols;
+            rec->rows = item.rows;
+            rec->sheetRgba.clear();
+            rec->sheetW = rec->sheetH = rec->frameW = rec->frameH = 0u;
+            rec->loadFailed = false;
         }
 
-        if (rec.loadFailed) continue;
+        if (rec->loadFailed) continue;
 
-        if (rec.sheetRgba.empty()) {
-            if (!DecodeSpriteSheetToRgba(dev, rec.absPath, rec.sheetRgba, rec.sheetW, rec.sheetH)) {
-                rec.loadFailed = true;
+        if (rec->sheetRgba.empty()) {
+            if (!DecodeSpriteSheetToRgba(dev, rec->absPath, rec->sheetRgba, rec->sheetW, rec->sheetH)) {
+                rec->loadFailed = true;
                 se::log::Warn("geom3d", "SE_LoadAnimatedImage: failed to decode '%s'",
                               item.relPath.c_str());
                 continue;
             }
-            rec.frameW = rec.sheetW / static_cast<UINT>((std::max)(1, rec.cols));
-            rec.frameH = rec.sheetH / static_cast<UINT>((std::max)(1, rec.rows));
-            if (rec.frameW == 0u || rec.frameH == 0u) {
-                rec.loadFailed = true;
+            rec->frameW = rec->sheetW / static_cast<UINT>((std::max)(1, rec->cols));
+            rec->frameH = rec->sheetH / static_cast<UINT>((std::max)(1, rec->rows));
+            if (rec->frameW == 0u || rec->frameH == 0u) {
+                rec->loadFailed = true;
                 continue;
             }
         }
 
-        if (!rec.gfxImage || !rec.active) {
+        if (!rec->gfxImage || !rec->active) {
             XAssetHeader hdr = kDB_FindXAssetHeader(ASSET_TYPE_IMAGE, item.targetImageLower.c_str(), false, 0);
             GfxImage* img = hdr.image;
             if (!img) {
-                rec.loadFailed = true;
+                rec->loadFailed = true;
                 se::log::Warn("geom3d", "SE_LoadAnimatedImage: GfxImage '%s' not found",
                               item.targetImageLower.c_str());
                 continue;
             }
-            rec.gfxImage = img;
-            rec.origTex = img->texture.basemap;
-            rec.origW = img->width;
-            rec.origH = img->height;
-            rec.origLevels = img->levelCount;
+            // L5-02: Evict any competing static image swap or RTT bind outside g_animGpuMutex
+            // so we capture the true stock origTex and avoid UAF / lock-order inversion.
+            lock.unlock();
+            SE_RenderRestoreSwappedImageIfOwned(img);
+            SE_RttRestoreBoundImageIfOwned(img);
+            lock.lock();
+
+            auto recIt = g_animGpuRecords.find(item.targetImageLower);
+            if (recIt == g_animGpuRecords.end()) {
+                continue;
+            }
+            rec = &recIt->second;
+            rec->gfxImage = img;
+            rec->origTex = img->texture.basemap;
+            rec->origW = img->width;
+            rec->origH = img->height;
+            rec->origLevels = img->levelCount;
         }
 
-        if (!rec.frameTex) {
+        if (!rec->frameTex) {
             IDirect3DTexture9* tex = nullptr;
             const HRESULT hr = dev->CreateTexture(
-                rec.frameW, rec.frameH, 1, usage, D3DFMT_A8R8G8B8, pool, &tex, nullptr);
+                rec->frameW, rec->frameH, 1, usage, D3DFMT_A8R8G8B8, pool, &tex, nullptr);
             if (FAILED(hr) || !tex) {
                 continue;
             }
-            rec.frameTex = tex;
-            rec.uploadedFrame = -1;
+            rec->frameTex = tex;
+            rec->uploadedFrame = -1;
         }
 
-        if (!rec.active) {
-            rec.gfxImage->texture.map = rec.frameTex;
-            rec.gfxImage->width = static_cast<std::uint16_t>(rec.frameW);
-            rec.gfxImage->height = static_cast<std::uint16_t>(rec.frameH);
-            rec.gfxImage->levelCount = 1;
-            rec.active = true;
+        if (!rec->active) {
+            rec->gfxImage->texture.map = rec->frameTex;
+            rec->gfxImage->width = static_cast<std::uint16_t>(rec->frameW);
+            rec->gfxImage->height = static_cast<std::uint16_t>(rec->frameH);
+            rec->gfxImage->levelCount = 1;
+            rec->active = true;
         }
 
-        if (frameChanged || rec.uploadedFrame != dirtyFrame) {
-            UploadAnimatedFrameToTexture(rec, dirtyFrame);
+        if (frameChanged || rec->uploadedFrame != dirtyFrame) {
+            UploadAnimatedFrameToTexture(*rec, dirtyFrame);
         }
     }
 }
@@ -853,6 +921,7 @@ void ProcessAnimatedImagesOnRenderThread(IDirect3DDevice9* dev) {
 // =========================================================================
 
 void ReleaseD3DResources() {
+    DrainDeferredTextureReleasesOnRenderThread();
     if (g_stateBlock) {
         g_stateBlock->Release();
         g_stateBlock = nullptr;
@@ -921,7 +990,8 @@ bool BuildFallbackViewProjFromCamera(float outViewProj[16]) {
 }
 
 void RenderGeom3DPrimitives(IDirect3DDevice9* dev, const float viewProj[16]) {
-    if (!dev || !se::geom3d::HasActiveGeom3D()) return;
+    // L5-11: Gate 3D world geometry & Text3D on active gameplay so nothing bleeds through Pause Menu.
+    if (!dev || !se::geom3d::HasActiveGeom3D() || !SE_IsActiveGameplayForOverlays()) return;
 
     const auto items = se::geom3d::SnapshotGeom3D();
     if (items.empty()) return;
@@ -1079,12 +1149,14 @@ void __cdecl Builtin_SE_AddDynamicSpotLight() {
     const auto durationMs = static_cast<std::uint32_t>((std::max)(0, ReadIntArg(Inst, 7u, 0)));
 
     se::geom3d::LightCurve curve = se::geom3d::LightCurve::None;
-    if (argc >= 9u && se::vm::GetType(8u, Inst) == se::vm::kVarString) {
-        const char* cStr = se::vm::GetString(8u, Inst);
-        if (cStr) curve = se::geom3d::ParseLightCurve(cStr);
-    } else if (argc >= 9u && se::vm::GetType(8u, Inst) == se::vm::kVarInteger) {
-        const int ci = se::vm::GetInt(8u, Inst);
-        if (ci >= 0 && ci <= 4) curve = static_cast<se::geom3d::LightCurve>(ci);
+    if (argc >= 9u) {
+        const char* cStr = ReadStringArgSafe(Inst, 8u);
+        if (cStr) {
+            curve = se::geom3d::ParseLightCurve(cStr);
+        } else if (se::vm::GetType(8u, Inst) == se::vm::kVarInteger) {
+            const int ci = se::vm::GetInt(8u, Inst);
+            if (ci >= 0 && ci <= 4) curve = static_cast<se::geom3d::LightCurve>(ci);
+        }
     }
     const float curveHz = ReadNumArg(Inst, 9u, 4.0f);
 
@@ -1102,8 +1174,15 @@ void __cdecl Method_SE_AttachSpotLight(scr_entref_t entref) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* tagName = (se::vm::GetType(0u, Inst) == se::vm::kVarString)
-        ? se::vm::GetString(0u, Inst) : "";
+    if (Inst == SCRIPTINSTANCE_SERVER) {
+        const auto* gent = reinterpret_cast<const std::uint8_t*>(&g_entities[entref.entnum]);
+        if (gent[0xDDu] == 0u) {
+            se::vm::AddInt(0, Inst);
+            return;
+        }
+    }
+    const char* tagName = ReadStringArgSafe(Inst, 0u);
+    if (!tagName) tagName = "";
     const float innerCone = ReadNumArg(Inst, 1u, 20.0f);
     const float outerCone = ReadNumArg(Inst, 2u, 45.0f);
     float rgb[3]{};
@@ -1115,17 +1194,19 @@ void __cdecl Method_SE_AttachSpotLight(scr_entref_t entref) {
     const float intensity = ReadNumArg(Inst, 5u, 1.0f);
 
     se::geom3d::LightCurve curve = se::geom3d::LightCurve::None;
-    if (argc >= 7u && se::vm::GetType(6u, Inst) == se::vm::kVarString) {
-        const char* cStr = se::vm::GetString(6u, Inst);
-        if (cStr) curve = se::geom3d::ParseLightCurve(cStr);
-    } else if (argc >= 7u && se::vm::GetType(6u, Inst) == se::vm::kVarInteger) {
-        const int ci = se::vm::GetInt(6u, Inst);
-        if (ci >= 0 && ci <= 4) curve = static_cast<se::geom3d::LightCurve>(ci);
+    if (argc >= 7u) {
+        const char* cStr = ReadStringArgSafe(Inst, 6u);
+        if (cStr) {
+            curve = se::geom3d::ParseLightCurve(cStr);
+        } else if (se::vm::GetType(6u, Inst) == se::vm::kVarInteger) {
+            const int ci = se::vm::GetInt(6u, Inst);
+            if (ci >= 0 && ci <= 4) curve = static_cast<se::geom3d::LightCurve>(ci);
+        }
     }
     const float curveHz = ReadNumArg(Inst, 7u, 4.0f);
 
     const int id = se::geom3d::AttachSpotLight(
-        static_cast<int>(entref.entnum), tagName ? tagName : "",
+        static_cast<int>(entref.entnum), tagName,
         innerCone, outerCone, rgb, radius, intensity, curve, curveHz);
     se::vm::AddInt(id, Inst);
 }
@@ -1290,6 +1371,11 @@ void __cdecl Builtin_SE_WorldDrawRibbon() {
         return;
     }
     const unsigned int arrObj = se::vm::GetObject(0u, Inst);
+    const unsigned int objType = (arrObj != 0u) ? se::vm::GetObjectType(Inst, arrObj) : 0u;
+    if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
     std::vector<se::vm::ChildVarEntry> children;
     if (!se::vm::ReadArrayOrStructChildren(Inst, arrObj, children)) {
         se::vm::AddInt(0, Inst);
@@ -1379,7 +1465,8 @@ void __cdecl Builtin_SE_WorldDrawDecal() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_WorldDrawText3D() {
     // SE_WorldDrawText3D(origin, text, scale, rgb, alpha[, riseSpeed, ttlMs])
-    if (se::vm::GetNumParam(Inst) < 5u || se::vm::GetType(1u, Inst) != se::vm::kVarString) {
+    const char* text = ReadStringArgSafe(Inst, 1u);
+    if (se::vm::GetNumParam(Inst) < 5u || !text || !*text) {
         se::vm::AddInt(0, Inst);
         return;
     }
@@ -1388,15 +1475,12 @@ void __cdecl Builtin_SE_WorldDrawText3D() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* text = se::vm::GetString(1u, Inst);
     const float scale = ReadNumArg(Inst, 2u, 1.0f);
     const float alpha = ReadNumArg(Inst, 4u, 1.0f);
     const float riseSpeed = ReadNumArg(Inst, 5u, 0.0f);
     const auto ttlMs = static_cast<std::uint32_t>((std::max)(0, ReadIntArg(Inst, 6u, 0)));
 
-    const int id = (text && *text)
-        ? se::geom3d::AddText3D(origin, text, scale, rgb, alpha, riseSpeed, ttlMs)
-        : 0;
+    const int id = se::geom3d::AddText3D(origin, text, scale, rgb, alpha, riseSpeed, ttlMs);
     se::vm::AddInt(id, Inst);
 }
 
@@ -1414,23 +1498,16 @@ template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_LoadAnimatedImage() {
     // SE_LoadAnimatedImage(targetGfxImage, relSheetPath, cols, rows, fps[, loopBool])
     SE_EnsureSandboxRootConfigured();
-    if (se::vm::GetNumParam(Inst) < 5u ||
-        se::vm::GetType(0u, Inst) != se::vm::kVarString ||
-        se::vm::GetType(1u, Inst) != se::vm::kVarString) {
+    const char* targetImg = ReadStringArgSafe(Inst, 0u);
+    const char* relPath = ReadStringArgSafe(Inst, 1u);
+    if (se::vm::GetNumParam(Inst) < 5u || !targetImg || !*targetImg || !relPath || !*relPath) {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* targetImg = se::vm::GetString(0u, Inst);
-    const char* relPath = se::vm::GetString(1u, Inst);
     const int cols = ReadIntArg(Inst, 2u, 1);
     const int rows = ReadIntArg(Inst, 3u, 1);
     const float fps = ReadNumArg(Inst, 4u, 12.0f);
     const bool loop = ReadIntArg(Inst, 5u, 1) != 0;
-
-    if (!targetImg || !*targetImg || !relPath || !*relPath) {
-        se::vm::AddBool(false, Inst);
-        return;
-    }
 
     std::filesystem::path absPath;
     std::string reason;
@@ -1447,12 +1524,12 @@ void __cdecl Builtin_SE_LoadAnimatedImage() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_UnloadAnimatedImage() {
     // SE_UnloadAnimatedImage(targetGfxImage)
-    if (se::vm::GetNumParam(Inst) < 1u || se::vm::GetType(0u, Inst) != se::vm::kVarString) {
+    const char* targetImg = ReadStringArgSafe(Inst, 0u);
+    if (!targetImg || !*targetImg) {
         se::vm::AddBool(false, Inst);
         return;
     }
-    const char* targetImg = se::vm::GetString(0u, Inst);
-    se::vm::AddBool((targetImg && se::geom3d::UnregisterAnimatedImage(targetImg)), Inst);
+    se::vm::AddBool(se::geom3d::UnregisterAnimatedImage(targetImg), Inst);
 }
 
 } // namespace
@@ -1546,7 +1623,16 @@ void SE_Geom3dSubmitSpotLights() {
     }
 }
 
+bool SE_Geom3dHasPendingCleanup() noexcept {
+    return g_hasPendingGpuCleanup.load(std::memory_order_acquire);
+}
+
 void SE_Geom3dRenderOnPresent(IDirect3DDevice9* dev, const float viewProj[16], float dtSec) {
+    // Drain any cross-thread deferred texture releases on the render thread first (L5-14).
+    if (dev != nullptr) {
+        DrainDeferredTextureReleasesOnRenderThread();
+    }
+
     // Lock-free atomic fast-path: zero overhead on vanilla/legacy mods
     if (!se::geom3d::HasAnyActiveItems()) return;
 
@@ -1592,11 +1678,85 @@ void SE_Geom3dOnImageRelease(GfxImage* image) {
     std::lock_guard<std::mutex> lock(g_animGpuMutex);
     for (auto& kv : g_animGpuRecords) {
         if (kv.second.gfxImage == image) {
-            RestoreAnimGpuRecordLocked(kv.second);
+            RestoreGfxImageOnlyLocked(kv.second);
+            if (kv.second.frameTex) {
+                g_deferredReleaseTextures.push_back(kv.second.frameTex);
+                kv.second.frameTex = nullptr;
+                g_hasPendingGpuCleanup.store(true, std::memory_order_release);
+            }
             kv.second.gfxImage = nullptr;
             break;
         }
     }
+}
+
+void SE_Geom3dRestoreAnimatedImageIfOwned(GfxImage* image) {
+    if (!image) return;
+    std::string evictedTarget;
+    {
+        std::lock_guard<std::mutex> lock(g_animGpuMutex);
+        for (auto it = g_animGpuRecords.begin(); it != g_animGpuRecords.end(); ++it) {
+            if (it->second.gfxImage == image) {
+                RestoreAnimGpuRecordLocked(it->second);
+                evictedTarget = it->first;
+                g_animGpuRecords.erase(it);
+                break;
+            }
+        }
+    }
+    if (!evictedTarget.empty()) {
+        se::geom3d::UnregisterAnimatedImage(evictedTarget);
+        se::geom3d::MarkAnimatedImageUnloaded(evictedTarget);
+    }
+}
+
+bool SE_Geom3dReloadAnimatedImage(const char* targetId, const char* relPath,
+                                  const std::filesystem::path& absPath, bool* outMatched) {
+    if (outMatched) *outMatched = false;
+    if (!se::geom3d::HasActiveAnimatedImages()) {
+        return false;
+    }
+
+    const std::string targetLower = targetId ? ToLowerNormPath(targetId) : std::string();
+    const std::string relLower = relPath ? ToLowerNormPath(relPath) : std::string();
+
+    const auto items = se::geom3d::SnapshotAnimatedImages();
+    const se::geom3d::AnimatedImageItem* found = nullptr;
+    for (const auto& item : items) {
+        if (item.unloadRequested) continue;
+        if ((!targetLower.empty() && item.targetImageLower == targetLower) ||
+            (!relLower.empty() && ToLowerNormPath(item.relPath) == relLower)) {
+            found = &item;
+            break;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+
+    if (outMatched) *outMatched = true;
+
+    std::ifstream ifs(absPath, std::ios::binary);
+    if (!ifs.is_open() || ifs.peek() == std::ifstream::traits_type::eof()) {
+        return false;
+    }
+
+    // Invalidate render-thread GPU record so ProcessAnimatedImagesOnRenderThread re-decodes the updated sheet.
+    {
+        std::lock_guard<std::mutex> lock(g_animGpuMutex);
+        auto it = g_animGpuRecords.find(found->targetImageLower);
+        if (it != g_animGpuRecords.end()) {
+            RestoreAnimGpuRecordLocked(it->second);
+            it->second.sheetRgba.clear();
+            it->second.sheetW = it->second.sheetH = it->second.frameW = it->second.frameH = 0u;
+            it->second.loadFailed = false;
+            it->second.gfxImage = nullptr;
+        }
+    }
+
+    return se::geom3d::RegisterAnimatedImage(
+        found->targetImageLower, found->relPath, absPath,
+        found->cols, found->rows, found->fps, found->loop);
 }
 
 void SE_ShutdownGeom3d(scriptInstance_t inst) {
@@ -1622,13 +1782,23 @@ void SE_ShutdownGeom3d(scriptInstance_t inst) {
         RevertFilmTweaksToBaseline();
     }
 
-    // 2. Restore original GfxImage textures and release animated texture GPU resources
+    // 2. Restore original GfxImage textures immediately before zone unload,
+    // and defer D3D9 frameTex->Release() to the render thread (L5-14).
     {
         std::lock_guard<std::mutex> lock(g_animGpuMutex);
+        bool queuedAny = false;
         for (auto& kv : g_animGpuRecords) {
-            RestoreAnimGpuRecordLocked(kv.second);
+            RestoreGfxImageOnlyLocked(kv.second);
+            if (kv.second.frameTex) {
+                g_deferredReleaseTextures.push_back(kv.second.frameTex);
+                kv.second.frameTex = nullptr;
+                queuedAny = true;
+            }
         }
         g_animGpuRecords.clear();
+        if (queuedAny) {
+            g_hasPendingGpuCleanup.store(true, std::memory_order_release);
+        }
     }
 
     // 3. Clear tag atom cache & reset all core state atomically

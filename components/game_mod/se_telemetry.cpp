@@ -5,6 +5,7 @@
 #include "se_vm_provenance.hpp"
 
 #include "../se_core/se_compiler_arena.hpp"
+#include "../se_core/se_debugger.hpp"
 #include "../se_core/se_log.hpp"
 #include "../se_core/se_pools.hpp"
 
@@ -158,6 +159,26 @@ void ProbePipeServerThread() {
 							std::lock_guard<std::mutex> lock(g_pipeCmdMutex);
 							g_pipeCmdQueue.push_back(cmd);
 							g_pipeCmdPending.store(static_cast<std::uint32_t>(g_pipeCmdQueue.size()), std::memory_order_release);
+						}
+						// If a server VM breakpoint is currently paused, the Main thread is blocked
+						// waiting on SV_WaitServer and cannot drain g_pipeCmdQueue until the pause
+						// releases. Auto-resume on shutdown/transition commands so restarts/quits
+						// never deadlock.
+						if (se::debugger::GlobalDebugger().IsPaused()) {
+							std::string lowerCmd = cmd;
+							std::transform(lowerCmd.begin(), lowerCmd.end(), lowerCmd.begin(),
+								[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+							if (lowerCmd.find("map_restart") != std::string::npos ||
+								lowerCmd.find("fast_restart") != std::string::npos ||
+								lowerCmd.find("devmap") != std::string::npos ||
+								lowerCmd.find("disconnect") != std::string::npos ||
+								lowerCmd.find("quit") != std::string::npos ||
+								lowerCmd.rfind("map ", 0u) == 0u ||
+								lowerCmd.find(";map ") != std::string::npos ||
+								lowerCmd.find("; map ") != std::string::npos) {
+								se::log::Info("debugger", "pipe lifecycle cmd='%s' triggering emergency auto-resume", cmd.c_str());
+								se::debugger::GlobalDebugger().RequestEmergencyResume();
+							}
 						}
 						se::log::Info("pipe", "queued cmd='%s'", cmd.c_str());
 						se::log::Flush();

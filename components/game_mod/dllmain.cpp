@@ -1,7 +1,12 @@
 #define G_VERSION 1, 3, 2
 #include "stdafx.h"
+#include "../se_core/se_async_worker.hpp"
+#include "../se_core/se_audio_engine.hpp"
 #include "../se_core/se_core.hpp"
 #include "../se_core/se_crash_report.hpp"
+#include "../se_core/se_executable.hpp"
+#include "../se_core/se_hotwatch.hpp"
+#include "../se_core/se_log.hpp"
 #include "../se_core/se_pools.hpp"
 #include "../se_core/se_render_lifecycle.hpp"
 #include "se_assets_v3_bridge.hpp"
@@ -59,10 +64,11 @@ bool GameMod_IsGermanBinary(void)
 	size_t len = _countof(pdb);
 
 	DWORD dwProtect = 0;
-	VirtualProtect((LPVOID)pStr, len + 1, PAGE_EXECUTE_READ, &dwProtect);
-	
+	if (!VirtualProtect((LPVOID)pStr, len + 1, PAGE_EXECUTE_READ, &dwProtect))
+		return false;
+
 	bool result = strncmp(pStr, pdb, len) == 0;
-	
+
 	VirtualProtect((LPVOID)pStr, len + 1, dwProtect, &dwProtect);
 
 	return result;
@@ -87,6 +93,23 @@ BOOL GameMod_Init(HMODULE hModule)
 	se::crash::SetGameContextProvider(&GameMod_BuildCrashContext);
 	se::crash::SetVmStackProvider(&SE_BuildCrashVmStackReport);
 	se::EarlyInit(hModule);
+
+	//
+	// Fail closed on foreign/unsupported executables before installing CEG or retail hooks
+	//
+	const auto& exeId = se::VerifyCurrentExecutable();
+	if (!exeId.is_supported_blackops)
+	{
+		se::log::Error("core",
+			"Unsupported executable '%s' (base=0x%08X sha256=%s reason=%s); refusing to install retail hooks",
+			exeId.exe_path.c_str(),
+			static_cast<unsigned int>(exeId.image_base),
+			exeId.sha256.c_str(),
+			exeId.reason.c_str());
+		se::log::Flush();
+		se::Shutdown();
+		return FALSE;
+	}
 
 	//
 	// Bypass CEG's code hashes
@@ -830,15 +853,28 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 	}
 	else if(ul_reason_for_call == DLL_PROCESS_DETACH)
 	{
-		SE_UnloadPlugins(lpReserved != nullptr);
-		SE_UninstallWorldHooks();
-		SE_UninstallNetVarsHooks();
-		SE_UninstallCoopHooks();
-		SE_UninstallUiHooks();
-		SE_UninstallProfilerHooks();
-		SE_UninstallDebugHooks();
-		se::Shutdown();
-		ReShade_Free();
+		if (lpReserved != nullptr)
+		{
+			// Process termination under OS Loader Lock: notify background worker owners
+			// BEFORE C++ static destructors run so exiting never deadlocks in thread::join().
+			se::async_worker::NotifyProcessDetach();
+			se::hotwatch::NotifyProcessDetach();
+			se::audio::NotifyProcessDetach();
+			se::log::Flush();
+		}
+		else
+		{
+			SE_UnloadPlugins(false);
+			SE_UninstallSnapshotHooks();
+			SE_UninstallWorldHooks();
+			SE_UninstallNetVarsHooks();
+			SE_UninstallCoopHooks();
+			SE_UninstallUiHooks();
+			SE_UninstallProfilerHooks();
+			SE_UninstallDebugHooks();
+			se::Shutdown();
+			ReShade_Free();
+		}
 		if (ReflectionsWereUpdated() && IsInjectionMode())
 			return InjectReflections();
 	}

@@ -9,33 +9,62 @@
 
 #include "../shared/imgui/imgui.h"
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace {
 
-float ReadFloatArg(scriptInstance_t inst, unsigned int index, float fallback) {
+int SafeFloatToInt(float v, int fallback) noexcept {
+    if (!std::isfinite(v)) return fallback;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
+bool TryReadFiniteFloatArg(scriptInstance_t inst, unsigned int index, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= index) return false;
     const int ty = se::vm::GetType(index, inst);
     if (ty == se::vm::kVarFloat) {
-        return se::vm::GetFloat(index, inst);
+        const float v = se::vm::GetFloat(index, inst);
+        if (!std::isfinite(v)) return false;
+        outVal = v;
+        return true;
     }
     if (ty == se::vm::kVarInteger) {
-        return static_cast<float>(se::vm::GetInt(index, inst));
+        outVal = static_cast<float>(se::vm::GetInt(index, inst));
+        return true;
     }
-    return fallback;
+    return false;
+}
+
+bool ReadOptionalFiniteFloatArg(scriptInstance_t inst, unsigned int index, float fallback, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= index || se::vm::GetType(index, inst) == se::vm::kVarUndefined) {
+        outVal = fallback;
+        return true;
+    }
+    return TryReadFiniteFloatArg(inst, index, outVal);
 }
 
 int ReadIntArg(scriptInstance_t inst, unsigned int index, int fallback) {
+    if (se::vm::GetNumParam(inst) <= index) return fallback;
     const int ty = se::vm::GetType(index, inst);
     if (ty == se::vm::kVarInteger) {
         return se::vm::GetInt(index, inst);
     }
     if (ty == se::vm::kVarFloat) {
-        return static_cast<int>(se::vm::GetFloat(index, inst));
+        return SafeFloatToInt(se::vm::GetFloat(index, inst), fallback);
     }
     return fallback;
 }
 
 const char* ReadStringArg(scriptInstance_t inst, unsigned int index) {
+    if (se::vm::GetNumParam(inst) <= index) return nullptr;
     const int ty = se::vm::GetType(index, inst);
     if (ty != se::vm::kVarString && ty != se::vm::kVarIString) {
         return nullptr;
@@ -101,8 +130,12 @@ void __cdecl Builtin_SE_SetRumble() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const float left = ReadFloatArg(Inst, 0u, 0.0f);
-    const float right = ReadFloatArg(Inst, 1u, 0.0f);
+    float left = 0.0f;
+    float right = 0.0f;
+    if (!TryReadFiniteFloatArg(Inst, 0u, left) || !TryReadFiniteFloatArg(Inst, 1u, right)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
     const int durRaw = ReadIntArg(Inst, 2u, 0);
     const std::uint32_t durationMs = (durRaw > 0) ? static_cast<std::uint32_t>(durRaw) : 0u;
     const int padIndex = (n >= 4u) ? ReadIntArg(Inst, 3u, 0) : 0;
@@ -129,8 +162,13 @@ void __cdecl Builtin_SE_SetGamepadAimAssist() {
     }
     const bool enabled = ReadIntArg(Inst, 0u, 0) != 0;
     const se::gamepad::AimAssistConfig cur = se::gamepad::GetAimAssistConfig();
-    const float strength = (n >= 2u) ? ReadFloatArg(Inst, 1u, cur.strength) : cur.strength;
-    const float maxRange = (n >= 3u) ? ReadFloatArg(Inst, 2u, cur.maxRange) : cur.maxRange;
+    float strength = cur.strength;
+    float maxRange = cur.maxRange;
+    if (!ReadOptionalFiniteFloatArg(Inst, 1u, cur.strength, strength) ||
+        !ReadOptionalFiniteFloatArg(Inst, 2u, cur.maxRange, maxRange)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
     const bool ok = se::gamepad::SetAimAssistConfig(enabled, strength, maxRange);
     se::vm::AddInt(ok ? 1 : 0, Inst);
 }

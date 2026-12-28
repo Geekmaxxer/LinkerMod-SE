@@ -10,8 +10,10 @@
 #include "../se_core/se_sandbox_fs.hpp"
 #include "../se_core/se_script_registry.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -49,20 +51,75 @@ float __cdecl hk_SND_GetCinematicVolume() {
     return (scale == 1.0f) ? v : (v * scale);
 }
 
-float ReadNumArg(scriptInstance_t inst, unsigned int idx, float defVal) {
-    if (se::vm::GetNumParam(inst) <= idx) return defVal;
+int SafeFloatToInt(float v, int defVal) noexcept {
+    if (!std::isfinite(v)) return defVal;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
+bool IsFiniteVec3(const float v[3]) noexcept {
+    return v != nullptr && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+const char* ReadStringArgSafe(scriptInstance_t inst, unsigned int idx) {
+    if (se::vm::GetNumParam(inst) <= idx) return nullptr;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
-    if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
-    return defVal;
+    if (t != se::vm::kVarString && t != se::vm::kVarIString) return nullptr;
+    return se::vm::GetString(idx, inst);
+}
+
+bool TryReadFiniteNumArg(scriptInstance_t inst, unsigned int idx, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    const int t = se::vm::GetType(idx, inst);
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(v)) return false;
+        outVal = v;
+        return true;
+    }
+    if (t == se::vm::kVarInteger) {
+        outVal = static_cast<float>(se::vm::GetInt(idx, inst));
+        return true;
+    }
+    return false;
+}
+
+bool ReadOptionalFiniteNumArg(scriptInstance_t inst, unsigned int idx, float defVal, float& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx || se::vm::GetType(idx, inst) == se::vm::kVarUndefined) {
+        outVal = defVal;
+        return true;
+    }
+    return TryReadFiniteNumArg(inst, idx, outVal);
 }
 
 int ReadIntArg(scriptInstance_t inst, unsigned int idx, int defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), defVal);
     return defVal;
+}
+
+bool TryReadIntArg(scriptInstance_t inst, unsigned int idx, int& outVal) {
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    const int t = se::vm::GetType(idx, inst);
+    if (t == se::vm::kVarInteger) {
+        outVal = se::vm::GetInt(idx, inst);
+        return true;
+    }
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        if (!std::isfinite(v)) return false;
+        outVal = SafeFloatToInt(v, 0);
+        return true;
+    }
+    return false;
 }
 
 // =========================================================================
@@ -71,11 +128,12 @@ int ReadIntArg(scriptInstance_t inst, unsigned int idx, int defVal) {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetMasterMute() {
-    if (se::vm::GetNumParam(Inst) < 1) {
+    int muted = 0;
+    if (!TryReadIntArg(Inst, 0, muted)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    se::audio::Mixer().SetMasterMute(ReadIntArg(Inst, 0, 0) != 0);
+    se::audio::Mixer().SetMasterMute(muted != 0);
     se::vm::AddInt(1, Inst);
 }
 
@@ -86,11 +144,12 @@ void __cdecl Builtin_SE_GetMasterMute() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetMasterVolumeScale() {
-    if (se::vm::GetNumParam(Inst) < 1) {
+    float scale = 1.0f;
+    if (!TryReadFiniteNumArg(Inst, 0, scale)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    se::audio::Mixer().SetMasterVolumeScale(ReadNumArg(Inst, 0, 1.0f));
+    se::audio::Mixer().SetMasterVolumeScale(scale);
     se::vm::AddInt(1, Inst);
 }
 
@@ -101,11 +160,12 @@ void __cdecl Builtin_SE_GetMasterVolumeScale() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_SetCinematicVolumeScale() {
-    if (se::vm::GetNumParam(Inst) < 1) {
+    float scale = 1.0f;
+    if (!TryReadFiniteNumArg(Inst, 0, scale)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    se::audio::Mixer().SetCinematicVolumeScale(ReadNumArg(Inst, 0, 1.0f));
+    se::audio::Mixer().SetCinematicVolumeScale(scale);
     se::vm::AddInt(1, Inst);
 }
 
@@ -134,8 +194,15 @@ void __cdecl Builtin_SE_AudioPlayFile() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* relPath = se::vm::GetString(0, Inst);
+    const char* relPath = ReadStringArgSafe(Inst, 0);
     if (!relPath || !*relPath) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    float vol = 1.0f;
+    float pitch = 1.0f;
+    if (!ReadOptionalFiniteNumArg(Inst, 1, 1.0f, vol) ||
+        !ReadOptionalFiniteNumArg(Inst, 3, 1.0f, pitch)) {
         se::vm::AddInt(0, Inst);
         return;
     }
@@ -146,9 +213,7 @@ void __cdecl Builtin_SE_AudioPlayFile() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const float vol = ReadNumArg(Inst, 1, 1.0f);
     const bool loop = ReadIntArg(Inst, 2, 0) != 0;
-    const float pitch = ReadNumArg(Inst, 3, 1.0f);
     const std::uint32_t h = se::audio::Engine().PlayFile2D(absPath, vol, loop, pitch);
     se::vm::AddInt(static_cast<int>(h), Inst);
 }
@@ -160,13 +225,25 @@ void __cdecl Builtin_SE_AudioPlay3D() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* relPath = se::vm::GetString(0, Inst);
+    const char* relPath = ReadStringArgSafe(Inst, 0);
     if (!relPath || !*relPath || se::vm::GetType(1, Inst) != se::vm::kVarVector) {
         se::vm::AddInt(0, Inst);
         return;
     }
     float pos[3]{};
     se::vm::GetVector(1, pos, Inst);
+    float vol = 1.0f;
+    float minDist = 64.0f;
+    float maxDist = 1200.0f;
+    float pitch = 1.0f;
+    if (!IsFiniteVec3(pos) ||
+        !ReadOptionalFiniteNumArg(Inst, 2, 1.0f, vol) ||
+        !ReadOptionalFiniteNumArg(Inst, 3, 64.0f, minDist) ||
+        !ReadOptionalFiniteNumArg(Inst, 4, 1200.0f, maxDist) ||
+        !ReadOptionalFiniteNumArg(Inst, 6, 1.0f, pitch)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
 
     std::filesystem::path absPath;
     std::string reason;
@@ -175,11 +252,7 @@ void __cdecl Builtin_SE_AudioPlay3D() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const float vol = ReadNumArg(Inst, 2, 1.0f);
-    const float minDist = ReadNumArg(Inst, 3, 64.0f);
-    const float maxDist = ReadNumArg(Inst, 4, 1200.0f);
     const bool loop = ReadIntArg(Inst, 5, 0) != 0;
-    const float pitch = ReadNumArg(Inst, 6, 1.0f);
     const std::uint32_t h = se::audio::Engine().PlayFile3D(absPath, pos, vol, minDist, maxDist, loop, pitch);
     if (h != 0u) {
         se::audio_v3::SetVoicePosition(h, pos);
@@ -194,11 +267,22 @@ void __cdecl Builtin_SE_AudioUpdate3D() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
+    const int rawH = ReadIntArg(Inst, 0, 0);
+    if (rawH <= 0) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
     float pos[3]{};
     se::vm::GetVector(1, pos, Inst);
-    const float minDist = ReadNumArg(Inst, 2, -1.0f);
-    const float maxDist = ReadNumArg(Inst, 3, -1.0f);
+    float minDist = -1.0f;
+    float maxDist = -1.0f;
+    if (!IsFiniteVec3(pos) ||
+        !ReadOptionalFiniteNumArg(Inst, 2, -1.0f, minDist) ||
+        !ReadOptionalFiniteNumArg(Inst, 3, -1.0f, maxDist)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const auto h = static_cast<std::uint32_t>(rawH);
     const bool ok = se::audio::Engine().Update3D(h, pos, minDist, maxDist);
     if (ok) {
         se::audio_v3::SetVoicePosition(h, pos);
@@ -208,7 +292,12 @@ void __cdecl Builtin_SE_AudioUpdate3D() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_AudioStop() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
+    const int rawH = ReadIntArg(Inst, 0, 0);
+    if (rawH <= 0) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const auto h = static_cast<std::uint32_t>(rawH);
     se::audio_v3::ClearVoice(h);
     se::vm::AddInt(se::audio::Engine().Stop(h) ? 1 : 0, Inst);
 }
@@ -222,14 +311,22 @@ void __cdecl Builtin_SE_AudioStopAll() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_AudioPause() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
-    se::vm::AddInt(se::audio::Engine().Pause(h) ? 1 : 0, Inst);
+    const int rawH = ReadIntArg(Inst, 0, 0);
+    if (rawH <= 0) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::audio::Engine().Pause(static_cast<std::uint32_t>(rawH)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_AudioResume() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
-    se::vm::AddInt(se::audio::Engine().Resume(h) ? 1 : 0, Inst);
+    const int rawH = ReadIntArg(Inst, 0, 0);
+    if (rawH <= 0) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::audio::Engine().Resume(static_cast<std::uint32_t>(rawH)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -238,9 +335,13 @@ void __cdecl Builtin_SE_AudioSetVolume() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
-    const float vol = ReadNumArg(Inst, 1, 1.0f);
-    se::vm::AddInt(se::audio::Engine().SetVolume(h, vol) ? 1 : 0, Inst);
+    const int rawH = ReadIntArg(Inst, 0, 0);
+    float vol = 1.0f;
+    if (rawH <= 0 || !TryReadFiniteNumArg(Inst, 1, vol)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::audio::Engine().SetVolume(static_cast<std::uint32_t>(rawH), vol) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -249,8 +350,13 @@ void __cdecl Builtin_SE_AudioSetPitch() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
-    const float pitch = ReadNumArg(Inst, 1, 1.0f);
+    const int rawH = ReadIntArg(Inst, 0, 0);
+    float pitch = 1.0f;
+    if (rawH <= 0 || !TryReadFiniteNumArg(Inst, 1, pitch)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const auto h = static_cast<std::uint32_t>(rawH);
     se::audio_v3::SetVoiceBasePitch(h, pitch);
     se::vm::AddInt(se::audio::Engine().SetPitch(h, pitch) ? 1 : 0, Inst);
 }
@@ -261,21 +367,34 @@ void __cdecl Builtin_SE_AudioSeekMs() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
-    const int ms = ReadIntArg(Inst, 1, 0);
-    se::vm::AddInt(se::audio::Engine().SeekMs(h, static_cast<std::uint32_t>(ms < 0 ? 0 : ms)) ? 1 : 0, Inst);
+    const int rawH = ReadIntArg(Inst, 0, 0);
+    int ms = 0;
+    if (rawH <= 0 || !TryReadIntArg(Inst, 1, ms)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::audio::Engine().SeekMs(
+        static_cast<std::uint32_t>(rawH), static_cast<std::uint32_t>(ms < 0 ? 0 : ms)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_AudioGetPositionMs() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
-    se::vm::AddInt(static_cast<int>(se::audio::Engine().GetPositionMs(h)), Inst);
+    const int rawH = ReadIntArg(Inst, 0, 0);
+    if (rawH <= 0) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(static_cast<int>(se::audio::Engine().GetPositionMs(static_cast<std::uint32_t>(rawH))), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_AudioIsPlaying() {
-    const auto h = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
-    se::vm::AddInt(se::audio::Engine().IsPlaying(h) ? 1 : 0, Inst);
+    const int rawH = ReadIntArg(Inst, 0, 0);
+    if (rawH <= 0) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::audio::Engine().IsPlaying(static_cast<std::uint32_t>(rawH)) ? 1 : 0, Inst);
 }
 
 // =========================================================================
@@ -289,10 +408,15 @@ void __cdecl Builtin_SE_AudioSetFilter() {
         return;
     }
     const int handleOrMaster = ReadIntArg(Inst, 0, 0);
-    const char* typeStr = se::vm::GetString(1, Inst);
-    const float cutoffHz = ReadNumArg(Inst, 2, 1000.0f);
-    const float q = ReadNumArg(Inst, 3, 0.70710678f);
-    const bool ok = (typeStr && se::audio::Engine().SetFilter(handleOrMaster, typeStr, cutoffHz, q));
+    const char* typeStr = ReadStringArgSafe(Inst, 1);
+    float cutoffHz = 1000.0f;
+    float q = 0.70710678f;
+    if (!typeStr || !TryReadFiniteNumArg(Inst, 2, cutoffHz) ||
+        !ReadOptionalFiniteNumArg(Inst, 3, 0.70710678f, q)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const bool ok = se::audio::Engine().SetFilter(handleOrMaster, typeStr, cutoffHz, q);
     se::vm::AddInt(ok ? 1 : 0, Inst);
 }
 
@@ -308,9 +432,15 @@ void __cdecl Builtin_SE_AudioSetReverb() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const float wetMix = ReadNumArg(Inst, 0, 0.0f);
-    const float roomSize = ReadNumArg(Inst, 1, 0.5f);
-    const float damping = ReadNumArg(Inst, 2, 0.4f);
+    float wetMix = 0.0f;
+    float roomSize = 0.5f;
+    float damping = 0.4f;
+    if (!TryReadFiniteNumArg(Inst, 0, wetMix) ||
+        !TryReadFiniteNumArg(Inst, 1, roomSize) ||
+        !ReadOptionalFiniteNumArg(Inst, 2, 0.4f, damping)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
     se::vm::AddInt(se::audio::Engine().SetReverb(wetMix, roomSize, damping) ? 1 : 0, Inst);
 }
 
@@ -329,10 +459,11 @@ void __cdecl Builtin_SE_AudioAddReverbZone() {
         return;
     }
     std::string zoneId;
-    if (se::vm::GetType(0, Inst) == se::vm::kVarString) {
+    const int idType = se::vm::GetType(0, Inst);
+    if (idType == se::vm::kVarString || idType == se::vm::kVarIString) {
         const char* s = se::vm::GetString(0, Inst);
         if (s) zoneId = s;
-    } else {
+    } else if (idType == se::vm::kVarInteger || idType == se::vm::kVarFloat) {
         zoneId = std::to_string(ReadIntArg(Inst, 0, 0));
     }
     if (zoneId.empty()) {
@@ -343,9 +474,16 @@ void __cdecl Builtin_SE_AudioAddReverbZone() {
     float maxs[3]{};
     se::vm::GetVector(1, mins, Inst);
     se::vm::GetVector(2, maxs, Inst);
-    const float wet = ReadNumArg(Inst, 3, 0.35f);
-    const float roomSize = ReadNumArg(Inst, 4, 0.6f);
-    const float damping = ReadNumArg(Inst, 5, 0.4f);
+    float wet = 0.35f;
+    float roomSize = 0.6f;
+    float damping = 0.4f;
+    if (!IsFiniteVec3(mins) || !IsFiniteVec3(maxs) ||
+        !TryReadFiniteNumArg(Inst, 3, wet) ||
+        !TryReadFiniteNumArg(Inst, 4, roomSize) ||
+        !ReadOptionalFiniteNumArg(Inst, 5, 0.4f, damping)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
     se::vm::AddInt(se::audio::Engine().AddReverbZone(zoneId, mins, maxs, wet, roomSize, damping) ? 1 : 0, Inst);
 }
 
@@ -362,8 +500,12 @@ void __cdecl Builtin_SE_AudioFadeVolume() {
         return;
     }
     const int handle = ReadIntArg(Inst, 0, 0);
-    const float targetVol = ReadNumArg(Inst, 1, 0.0f);
-    const int durMs = ReadIntArg(Inst, 2, 0);
+    float targetVol = 0.0f;
+    int durMs = 0;
+    if (!TryReadFiniteNumArg(Inst, 1, targetVol) || !TryReadIntArg(Inst, 2, durMs)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
     const bool stopAtEnd = ReadIntArg(Inst, 3, 0) != 0;
     const auto safeDur = static_cast<std::uint32_t>(durMs < 0 ? 0 : durMs);
     se::vm::AddInt(se::audio::Engine().FadeVolume(handle, targetVol, safeDur, stopAtEnd) ? 1 : 0, Inst);
@@ -376,8 +518,12 @@ void __cdecl Builtin_SE_AudioFadePitch() {
         return;
     }
     const int handle = ReadIntArg(Inst, 0, 0);
-    const float targetPitch = ReadNumArg(Inst, 1, 1.0f);
-    const int durMs = ReadIntArg(Inst, 2, 0);
+    float targetPitch = 1.0f;
+    int durMs = 0;
+    if (!TryReadFiniteNumArg(Inst, 1, targetPitch) || !TryReadIntArg(Inst, 2, durMs)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
     const auto safeDur = static_cast<std::uint32_t>(durMs < 0 ? 0 : durMs);
     se::vm::AddInt(se::audio::Engine().FadePitch(handle, targetPitch, safeDur) ? 1 : 0, Inst);
 }
@@ -392,12 +538,13 @@ void __cdecl Builtin_SE_AudioMusicCreateGroup() {
     }
 
     const int firstType = se::vm::GetType(0, Inst);
-    if (firstType == se::vm::kVarString) {
+    if (firstType == se::vm::kVarString || firstType == se::vm::kVarIString) {
         std::vector<std::filesystem::path> paths;
         const unsigned int maxStems = (argc > static_cast<unsigned int>(se::audio::kMaxStemsPerGroup))
             ? static_cast<unsigned int>(se::audio::kMaxStemsPerGroup) : argc;
         for (unsigned int i = 0; i < maxStems; ++i) {
-            if (se::vm::GetType(i, Inst) != se::vm::kVarString) break;
+            const int ti = se::vm::GetType(i, Inst);
+            if (ti != se::vm::kVarString && ti != se::vm::kVarIString) break;
             const char* relPath = se::vm::GetString(i, Inst);
             if (!relPath || !*relPath) {
                 se::vm::AddInt(0, Inst);
@@ -444,17 +591,17 @@ void __cdecl Builtin_SE_AudioMusicSetStemVolume() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const auto gid = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
+    const int rawGid = ReadIntArg(Inst, 0, 0);
     const int stemIdx = ReadIntArg(Inst, 1, -1);
-    if (stemIdx < 0) {
+    float vol = 1.0f;
+    if (rawGid <= 0 || stemIdx < 0 || !TryReadFiniteNumArg(Inst, 2, vol)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const float vol = ReadNumArg(Inst, 2, 1.0f);
     const int fadeMs = ReadIntArg(Inst, 3, 0);
     const auto safeFade = static_cast<std::uint32_t>(fadeMs < 0 ? 0 : fadeMs);
     se::vm::AddInt(se::audio::Engine().SetMusicStemVolume(
-        gid, static_cast<std::size_t>(stemIdx), vol, safeFade) ? 1 : 0, Inst);
+        static_cast<std::uint32_t>(rawGid), static_cast<std::size_t>(stemIdx), vol, safeFade) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -463,22 +610,26 @@ void __cdecl Builtin_SE_AudioMusicCrossfade() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const auto gid = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
+    const int rawGid = ReadIntArg(Inst, 0, 0);
     const int activeStemIdx = ReadIntArg(Inst, 1, -1);
-    if (activeStemIdx < 0) {
+    if (rawGid <= 0 || activeStemIdx < 0) {
         se::vm::AddInt(0, Inst);
         return;
     }
     const int fadeMs = ReadIntArg(Inst, 2, 500);
     const auto safeFade = static_cast<std::uint32_t>(fadeMs < 0 ? 0 : fadeMs);
     se::vm::AddInt(se::audio::Engine().CrossfadeMusicGroup(
-        gid, static_cast<std::size_t>(activeStemIdx), safeFade) ? 1 : 0, Inst);
+        static_cast<std::uint32_t>(rawGid), static_cast<std::size_t>(activeStemIdx), safeFade) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_AudioMusicStop() {
-    const auto gid = static_cast<std::uint32_t>(ReadIntArg(Inst, 0, 0));
-    se::vm::AddInt(se::audio::Engine().StopMusicGroup(gid) ? 1 : 0, Inst);
+    const int rawGid = ReadIntArg(Inst, 0, 0);
+    if (rawGid <= 0) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::audio::Engine().StopMusicGroup(static_cast<std::uint32_t>(rawGid)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>

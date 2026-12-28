@@ -198,6 +198,10 @@ private:
     void EraseTombstoneLocked(int entNum, std::string_view key);
     void RecordTombstoneLocked(int entNum, std::string key, std::uint64_t rev);
     void RefreshAtomicFlagsLocked() noexcept;
+    bool BuildFullSnapshotPagesLocked(std::vector<std::string>& outPayloads,
+                                      std::uint64_t& outRevision,
+                                      std::size_t maxPayloadBytes) const;
+    void ResetSnapshotTrackingLocked() noexcept;
 
     mutable std::mutex mutex_;
     std::unordered_map<VarKey, VarEntry, VarKeyHash> vars_;
@@ -206,6 +210,23 @@ private:
     std::uint64_t appliedRevision_ = 0u;
     std::uint64_t lastFlushedRevision_ = 0u;
     std::uint64_t oldestRetainedTombstoneRev_ = 0u;
+
+    // Multi-page snapshot receive tracking (client-side)
+    bool snapshotInProgress_ = false;
+    std::uint64_t snapshotBaseRev_ = 0u;
+    std::uint32_t snapshotExpectedPages_ = 0u;
+    std::vector<std::uint8_t> snapshotReceivedPages_;
+    std::uint32_t snapshotReceivedCount_ = 0u;
+    std::uint32_t snapshotInterleavedDeltas_ = 0u;
+    std::vector<Tombstone> snapshotPendingDeletes_;
+
+    // Multi-page fallback cache when tombstone history wraps on >60 KiB stores
+    mutable std::uint64_t tombstoneFallbackSnapRev_ = 0u;
+    mutable std::uint64_t tombstoneFallbackExpectedSinceRev_ = 0u;
+    mutable std::size_t tombstoneFallbackMaxBytes_ = 0u;
+    mutable std::size_t tombstoneFallbackNextPage_ = 0u;
+    mutable std::vector<std::string> tombstoneFallbackPages_;
+
     std::atomic<bool> active_{false};
     std::atomic<bool> dirty_{false};
 };

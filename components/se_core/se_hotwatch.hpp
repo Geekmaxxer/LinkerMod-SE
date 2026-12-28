@@ -137,6 +137,7 @@ HotWatchStats GetStats();
 
 bool IsWatcherThreadRunning() noexcept;
 void Stop();
+void NotifyProcessDetach() noexcept;
 void ResetAll();
 
 } // namespace se::hotwatch

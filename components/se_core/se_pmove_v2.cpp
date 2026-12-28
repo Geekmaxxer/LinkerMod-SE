@@ -199,7 +199,8 @@ bool SetConfigProp(std::string_view prop, float value) {
         return true;
     }
     if (k == "wallrun_max_duration_ms" || k == "wallrunmaxdurationms") {
-        st.wallrun.maxDurationMs = ClampI(static_cast<int>(value), 100, 30000);
+        const float clamped = ClampF(value, 100.0f, 30000.0f);
+        st.wallrun.maxDurationMs = ClampI(static_cast<int>(clamped), 100, 30000);
         return true;
     }
     if (k == "wallrun_tilt_deg" || k == "wallruntiltdeg") {
@@ -518,15 +519,17 @@ int ComputeStepMsec(bool isClient, int clientNum, int cmdServerTime, int oldCmdS
 
     int msec = 0;
     if (rt.hasLastCmdServerTime) {
-        const int delta = cmdServerTime - rt.lastCmdServerTime;
+        const std::int64_t delta = static_cast<std::int64_t>(cmdServerTime) -
+                                   static_cast<std::int64_t>(rt.lastCmdServerTime);
         if (delta >= 1 && delta <= 200) {
-            msec = delta;
+            msec = static_cast<int>(delta);
         }
     }
     if (msec == 0) {
-        const int delta = cmdServerTime - oldCmdServerTime;
+        const std::int64_t delta = static_cast<std::int64_t>(cmdServerTime) -
+                                   static_cast<std::int64_t>(oldCmdServerTime);
         if (delta >= 1 && delta <= 200) {
-            msec = delta;
+            msec = static_cast<int>(delta);
         } else {
             msec = 20;
         }
@@ -547,10 +550,12 @@ void StepPmoveV2(bool isClient, int clientNum, PmoveV2Input& io, PmoveV2Events& 
     }
 
     int msec = io.msec;
-    float frametime = io.frametime;
+    float frametime = std::isfinite(io.frametime) ? io.frametime : 0.0f;
     if (frametime <= 0.0f && msec > 0) {
+        msec = ClampI(msec, 0, 200);
         frametime = static_cast<float>(msec) * 0.001f;
     } else if (msec <= 0 && frametime > 0.0f) {
+        frametime = ClampF(frametime, 0.0f, 0.2f);
         msec = static_cast<int>(std::lround(frametime * 1000.0f));
     }
     msec = ClampI(msec, 0, 200);
@@ -613,6 +618,9 @@ void StepPmoveV2(bool isClient, int clientNum, PmoveV2Input& io, PmoveV2Events& 
         rt.insideZoneIds = std::move(currentInside);
 
         if (inAny) {
+            gravScale = ClampF(gravScale, 0.0f, 100.0f);
+            fricScale = ClampF(fricScale, 0.0f, 100.0f);
+            spdScale = ClampF(spdScale, 0.05f, 100.0f);
             outEvents.inPhysicsZone = true;
             outEvents.physicsZoneId = firstId;
             outEvents.effectiveGravityScale = gravScale;

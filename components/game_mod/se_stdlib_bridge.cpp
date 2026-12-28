@@ -13,11 +13,12 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <filesystem>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -35,11 +36,14 @@ constexpr std::uintptr_t kSvsClientsPtrAddr = 0x0286D01Cu;
 constexpr std::size_t kClientStride = 0x406C0u;
 constexpr std::size_t kClientUserinfoOffset = 0x71Cu;
 
-// Persistent string backing for dynamically registered DVARs & commands (never freed while engine runs)
-std::deque<std::string> g_ownedStrings;
+// Persistent deduplicated string backing for dynamically registered DVARs & commands (never freed while engine runs)
+std::mutex g_ownedStringsMutex;
+std::unordered_set<std::string> g_ownedStrings;
 const char* InternOwnedString(std::string_view sv) {
-    g_ownedStrings.emplace_back(sv);
-    return g_ownedStrings.back().c_str();
+    std::lock_guard<std::mutex> lock(g_ownedStringsMutex);
+    auto [it, inserted] = g_ownedStrings.emplace(sv);
+    (void)inserted;
+    return it->c_str();
 }
 
 // =========================================================================
@@ -92,12 +96,18 @@ void PushJsonToVm(scriptInstance_t inst, const se::json::JsonValue& val, int dep
     case se::json::Type::Bool:
         se::vm::AddInt(val.boolVal ? 1 : 0, inst);
         break;
-    case se::json::Type::Int:
-        se::vm::AddInt(static_cast<int>(val.intVal), inst);
+    case se::json::Type::Int: {
+        std::int64_t iv = val.intVal;
+        if (iv < static_cast<std::int64_t>(INT_MIN)) iv = static_cast<std::int64_t>(INT_MIN);
+        if (iv > static_cast<std::int64_t>(INT_MAX)) iv = static_cast<std::int64_t>(INT_MAX);
+        se::vm::AddInt(static_cast<int>(iv), inst);
         break;
-    case se::json::Type::Double:
-        se::vm::AddFloat(static_cast<float>(val.doubleVal), inst);
+    }
+    case se::json::Type::Double: {
+        const float fv = static_cast<float>(val.doubleVal);
+        se::vm::AddFloat(std::isfinite(fv) ? fv : 0.0f, inst);
         break;
+    }
     case se::json::Type::String:
         se::vm::AddString(val.strVal.c_str(), inst);
         break;
@@ -131,7 +141,9 @@ se::json::JsonValue ReadVmUnionToJson(scriptInstance_t inst, int valType, Variab
     case se::vm::kVarInteger:
         return se::json::JsonValue::MakeInt(u.intValue);
     case se::vm::kVarFloat:
-        return se::json::JsonValue::MakeDouble(static_cast<double>(u.floatValue));
+        return std::isfinite(u.floatValue)
+            ? se::json::JsonValue::MakeDouble(static_cast<double>(u.floatValue))
+            : se::json::JsonValue::MakeNull();
     case se::vm::kVarString:
     case se::vm::kVarIString: {
         const char* s = se::vm::SL_ConvertToString(u.stringValue, inst);
@@ -140,9 +152,9 @@ se::json::JsonValue ReadVmUnionToJson(scriptInstance_t inst, int valType, Variab
     case se::vm::kVarVector: {
         se::json::JsonValue arr = se::json::JsonValue::MakeArray();
         if (u.vectorValue) {
-            arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(u.vectorValue[0]));
-            arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(u.vectorValue[1]));
-            arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(u.vectorValue[2]));
+            arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(std::isfinite(u.vectorValue[0]) ? u.vectorValue[0] : 0.0));
+            arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(std::isfinite(u.vectorValue[1]) ? u.vectorValue[1] : 0.0));
+            arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(std::isfinite(u.vectorValue[2]) ? u.vectorValue[2] : 0.0));
         }
         return arr;
     }
@@ -220,8 +232,12 @@ se::json::JsonValue ReadParamToJson(unsigned int index, scriptInstance_t inst) {
         return se::json::JsonValue::MakeNull();
     case se::vm::kVarInteger:
         return se::json::JsonValue::MakeInt(se::vm::GetInt(index, inst));
-    case se::vm::kVarFloat:
-        return se::json::JsonValue::MakeDouble(static_cast<double>(se::vm::GetFloat(index, inst)));
+    case se::vm::kVarFloat: {
+        const float f = se::vm::GetFloat(index, inst);
+        return std::isfinite(f)
+            ? se::json::JsonValue::MakeDouble(static_cast<double>(f))
+            : se::json::JsonValue::MakeNull();
+    }
     case se::vm::kVarString:
     case se::vm::kVarIString: {
         const char* s = se::vm::GetString(index, inst);
@@ -231,9 +247,9 @@ se::json::JsonValue ReadParamToJson(unsigned int index, scriptInstance_t inst) {
         float v[3]{};
         se::vm::GetVector(index, v, inst);
         se::json::JsonValue arr = se::json::JsonValue::MakeArray();
-        arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(v[0]));
-        arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(v[1]));
-        arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(v[2]));
+        arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(std::isfinite(v[0]) ? v[0] : 0.0));
+        arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(std::isfinite(v[1]) ? v[1] : 0.0));
+        arr.arrayVal.push_back(se::json::JsonValue::MakeDouble(std::isfinite(v[2]) ? v[2] : 0.0));
         return arr;
     }
     case se::vm::kVarPointer: {
@@ -247,18 +263,101 @@ se::json::JsonValue ReadParamToJson(unsigned int index, scriptInstance_t inst) {
     }
 }
 
-double GetParamDouble(unsigned int index, scriptInstance_t inst) {
+int SafeFloatToInt(float v, int fallback = 0, int minVal = INT_MIN, int maxVal = INT_MAX) {
+    if (!std::isfinite(v)) return fallback;
+    const double d = static_cast<double>(v);
+    if (d <= static_cast<double>(minVal)) return minVal;
+    if (d >= static_cast<double>(maxVal)) return maxVal;
+    return static_cast<int>(d);
+}
+
+bool IsStringType(int t) {
+    return t == se::vm::kVarString || t == se::vm::kVarIString;
+}
+
+bool TryGetStringParam(unsigned int index, scriptInstance_t inst, const char*& outStr) {
+    outStr = nullptr;
+    if (index >= se::vm::GetNumParam(inst)) return false;
+    if (!IsStringType(se::vm::GetType(index, inst))) return false;
+    outStr = se::vm::GetString(index, inst);
+    return outStr != nullptr;
+}
+
+bool TryGetStrictIntParam(unsigned int index, scriptInstance_t inst, int& outVal) {
+    if (index >= se::vm::GetNumParam(inst)) return false;
+    if (se::vm::GetType(index, inst) != se::vm::kVarInteger) return false;
+    outVal = se::vm::GetInt(index, inst);
+    return true;
+}
+
+bool TryGetIntParam(unsigned int index, scriptInstance_t inst, int& outVal) {
+    if (index >= se::vm::GetNumParam(inst)) return false;
     const int t = se::vm::GetType(index, inst);
-    if (t == se::vm::kVarInteger) return static_cast<double>(se::vm::GetInt(index, inst));
-    if (t == se::vm::kVarFloat) return static_cast<double>(se::vm::GetFloat(index, inst));
-    return 0.0;
+    if (t == se::vm::kVarInteger) {
+        outVal = se::vm::GetInt(index, inst);
+        return true;
+    }
+    if (t == se::vm::kVarFloat) {
+        const float f = se::vm::GetFloat(index, inst);
+        if (!std::isfinite(f)) return false;
+        outVal = SafeFloatToInt(f, 0);
+        return true;
+    }
+    return false;
+}
+
+bool TryGetRawDoubleParam(unsigned int index, scriptInstance_t inst, double& outVal) {
+    if (index >= se::vm::GetNumParam(inst)) return false;
+    const int t = se::vm::GetType(index, inst);
+    if (t == se::vm::kVarInteger) {
+        outVal = static_cast<double>(se::vm::GetInt(index, inst));
+        return true;
+    }
+    if (t == se::vm::kVarFloat) {
+        outVal = static_cast<double>(se::vm::GetFloat(index, inst));
+        return true;
+    }
+    return false;
+}
+
+bool TryGetFiniteDoubleParam(unsigned int index, scriptInstance_t inst, double& outVal) {
+    if (!TryGetRawDoubleParam(index, inst, outVal)) return false;
+    return std::isfinite(outVal);
+}
+
+bool TryGetFiniteFloatParam(unsigned int index, scriptInstance_t inst, float& outVal) {
+    double d = 0.0;
+    if (!TryGetFiniteDoubleParam(index, inst, d)) return false;
+    const float f = static_cast<float>(d);
+    if (!std::isfinite(f)) return false;
+    outVal = f;
+    return true;
+}
+
+bool IsEntityInUse(int entnum) {
+    if (entnum < 0 || entnum >= MAX_GENTITIES) return false;
+    return reinterpret_cast<const std::uint8_t*>(&g_entities[entnum])[0xDDu] != 0u;
+}
+
+bool TryGetEntityRefParam(unsigned int index, scriptInstance_t inst, scr_entref_t& outRef) {
+    if (index >= se::vm::GetNumParam(inst)) return false;
+    if (se::vm::GetType(index, inst) != se::vm::kVarPointer) return false;
+    const unsigned int objId = se::vm::GetObject(index, inst);
+    if (objId == 0u || se::vm::GetObjectType(inst, objId) != se::vm::kObjTypeEntity) {
+        return false;
+    }
+    outRef = se::vm::GetEntityRef(index, inst);
+    return true;
 }
 
 bool GetParamBool(unsigned int index, scriptInstance_t inst, bool defaultVal = false) {
     if (index >= se::vm::GetNumParam(inst)) return defaultVal;
     const int t = se::vm::GetType(index, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(index, inst) != 0;
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(index, inst) != 0.0f;
+    if (t == se::vm::kVarFloat) {
+        const float f = se::vm::GetFloat(index, inst);
+        return std::isfinite(f) ? (f != 0.0f) : defaultVal;
+    }
     return defaultVal;
 }
 
@@ -304,23 +403,24 @@ std::string FormatDvarValueSafe(const dvar_s* d) {
 // =========================================================================
 
 void __cdecl GScr_SE_FileOpen() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    const char* rel = nullptr;
+    const char* mode = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, rel) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, mode)) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* rel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* mode = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    const int h = se::sfs::GlobalFs().Open(rel ? rel : "", mode ? mode : "");
+    const int h = se::sfs::GlobalFs().Open(rel, mode);
     se::vm::AddInt(h, SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_FileClose() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    int h = 0;
+    if (!TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, h)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int h = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
     se::vm::AddBool(se::sfs::GlobalFs().Close(h), SCRIPTINSTANCE_SERVER);
 }
 
@@ -335,7 +435,7 @@ void __cdecl GScr_SE_FileReadAll() {
     const int t0 = se::vm::GetType(0, SCRIPTINSTANCE_SERVER);
     if (t0 == se::vm::kVarInteger) {
         ok = se::sfs::GlobalFs().ReadAllHandle(se::vm::GetInt(0, SCRIPTINSTANCE_SERVER), data);
-    } else if (t0 == se::vm::kVarString || t0 == se::vm::kVarIString) {
+    } else if (IsStringType(t0)) {
         const char* rel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
         ok = se::sfs::GlobalFs().ReadAllPath(rel ? rel : "", data);
     }
@@ -347,13 +447,14 @@ void __cdecl GScr_SE_FileReadAll() {
 }
 
 void __cdecl GScr_SE_FileReadLine() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    int h = 0;
+    if (!TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, h)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
     std::string line;
     bool eof = false;
-    if (!se::sfs::GlobalFs().ReadLine(se::vm::GetInt(0, SCRIPTINSTANCE_SERVER), line, eof)) {
+    if (!se::sfs::GlobalFs().ReadLine(h, line, eof)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -361,76 +462,90 @@ void __cdecl GScr_SE_FileReadLine() {
 }
 
 void __cdecl GScr_SE_FileWrite() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    const char* data = nullptr;
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2 ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, data)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
     const int t0 = se::vm::GetType(0, SCRIPTINSTANCE_SERVER);
-    const char* data = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
     bool ok = false;
     if (t0 == se::vm::kVarInteger) {
-        ok = se::sfs::GlobalFs().Write(se::vm::GetInt(0, SCRIPTINSTANCE_SERVER), data ? data : "");
-    } else if (t0 == se::vm::kVarString || t0 == se::vm::kVarIString) {
+        ok = se::sfs::GlobalFs().Write(se::vm::GetInt(0, SCRIPTINSTANCE_SERVER), data);
+    } else if (IsStringType(t0)) {
         const char* rel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-        ok = se::sfs::GlobalFs().WriteAllPath(rel ? rel : "", data ? data : "");
+        ok = se::sfs::GlobalFs().WriteAllPath(rel ? rel : "", data);
     }
     se::vm::AddBool(ok, SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_FileWriteLine() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    int h = 0;
+    const char* line = nullptr;
+    if (!TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, h) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, line)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int h = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
-    const char* line = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    se::vm::AddBool(se::sfs::GlobalFs().WriteLine(h, line ? line : ""), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::sfs::GlobalFs().WriteLine(h, line), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_FileExists() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    const char* rel = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, rel)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* rel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    se::vm::AddBool(se::sfs::GlobalFs().Exists(rel ? rel : ""), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::sfs::GlobalFs().Exists(rel), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_FileDelete() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    const char* rel = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, rel)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* rel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    se::vm::AddBool(se::sfs::GlobalFs().Delete(rel ? rel : ""), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::sfs::GlobalFs().Delete(rel), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_FileSize() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    const char* rel = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, rel)) {
         se::vm::AddInt(-1, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* rel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     std::int64_t sz = -1;
-    if (!se::sfs::GlobalFs().FileSize(rel ? rel : "", sz)) {
+    if (!se::sfs::GlobalFs().FileSize(rel, sz)) {
         se::vm::AddInt(-1, SCRIPTINSTANCE_SERVER);
         return;
     }
+    if (sz > static_cast<std::int64_t>(INT_MAX)) sz = static_cast<std::int64_t>(INT_MAX);
     se::vm::AddInt(static_cast<int>(sz), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_ListFiles() {
     EnsureSandboxRootConfigured();
-    const char* dir = (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 1)
-        ? se::vm::GetString(0, SCRIPTINSTANCE_SERVER) : "";
-    const char* ext = (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 2)
-        ? se::vm::GetString(1, SCRIPTINSTANCE_SERVER) : "";
+    const unsigned int n = se::vm::GetNumParam(SCRIPTINSTANCE_SERVER);
+    const char* dir = "";
+    const char* ext = "";
+    if (n >= 1 && se::vm::IsDefined(0, SCRIPTINSTANCE_SERVER)) {
+        if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, dir)) {
+            se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
+            return;
+        }
+    }
+    if (n >= 2 && se::vm::IsDefined(1, SCRIPTINSTANCE_SERVER)) {
+        if (!TryGetStringParam(1, SCRIPTINSTANCE_SERVER, ext)) {
+            se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
+            return;
+        }
+    }
     std::vector<std::string> files;
-    if (!se::sfs::GlobalFs().ListFiles(dir ? dir : "", ext ? ext : "", files)) {
+    if (!se::sfs::GlobalFs().ListFiles(dir, ext, files)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -442,13 +557,13 @@ void __cdecl GScr_SE_ListFiles() {
 }
 
 void __cdecl GScr_SE_MakeDir() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    const char* dir = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, dir)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* dir = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    se::vm::AddBool(se::sfs::GlobalFs().MakeDir(dir ? dir : ""), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::sfs::GlobalFs().MakeDir(dir), SCRIPTINSTANCE_SERVER);
 }
 
 // =========================================================================
@@ -457,13 +572,13 @@ void __cdecl GScr_SE_MakeDir() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_JSON_Parse() {
-    if (se::vm::GetNumParam(Inst) < 1) {
+    const char* text = nullptr;
+    if (!TryGetStringParam(0, Inst, text)) {
         se::vm::AddUndefined(Inst);
         return;
     }
-    const char* text = se::vm::GetString(0, Inst);
     se::json::JsonValue val;
-    if (!text || !se::json::Parse(text, val)) {
+    if (!se::json::Parse(text, val)) {
         se::vm::AddUndefined(Inst);
         return;
     }
@@ -483,15 +598,15 @@ void __cdecl Builtin_JSON_Stringify() {
 }
 
 void __cdecl GScr_JSON_LoadFile() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    const char* rel = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, rel)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* rel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     std::string raw;
     se::json::JsonValue val;
-    if (!rel || !se::sfs::GlobalFs().ReadAllPath(rel, raw) || !se::json::Parse(raw, val)) {
+    if (!se::sfs::GlobalFs().ReadAllPath(rel, raw) || !se::json::Parse(raw, val)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -499,16 +614,17 @@ void __cdecl GScr_JSON_LoadFile() {
 }
 
 void __cdecl GScr_JSON_SaveFile() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    const char* rel = nullptr;
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2 ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, rel)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* rel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     const se::json::JsonValue val = ReadParamToJson(1, SCRIPTINSTANCE_SERVER);
     const bool pretty = GetParamBool(2, SCRIPTINSTANCE_SERVER, true);
     const std::string text = se::json::Stringify(val, pretty);
-    const bool ok = rel && se::sfs::GlobalFs().WriteAllPath(rel, text);
+    const bool ok = se::sfs::GlobalFs().WriteAllPath(rel, text);
     se::vm::AddBool(ok, SCRIPTINSTANCE_SERVER);
 }
 
@@ -517,42 +633,43 @@ void __cdecl GScr_SE_DocCreate() {
 }
 
 void __cdecl GScr_SE_DocParse() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    const char* s = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, s)) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* s = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    se::vm::AddInt(s ? se::doc::GlobalDocs().Parse(s) : 0, SCRIPTINSTANCE_SERVER);
+    se::vm::AddInt(se::doc::GlobalDocs().Parse(s), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_DocLoadFile() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    const char* rel = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, rel)) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* rel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    se::vm::AddInt(rel ? se::doc::GlobalDocs().LoadFile(se::sfs::GlobalFs(), rel) : 0, SCRIPTINSTANCE_SERVER);
+    se::vm::AddInt(se::doc::GlobalDocs().LoadFile(se::sfs::GlobalFs(), rel), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_DocSaveFile() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    int id = 0;
+    const char* rel = nullptr;
+    if (!TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, id) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, rel)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const int id = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
-    const char* rel = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
     const bool pretty = GetParamBool(2, SCRIPTINSTANCE_SERVER, true);
-    se::vm::AddBool(rel && se::doc::GlobalDocs().SaveFile(se::sfs::GlobalFs(), id, rel, pretty), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::doc::GlobalDocs().SaveFile(se::sfs::GlobalFs(), id, rel, pretty), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_DocStringify() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    int id = 0;
+    if (!TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, id)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int id = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
     const bool pretty = GetParamBool(1, SCRIPTINSTANCE_SERVER, false);
     std::string out;
     if (!se::doc::GlobalDocs().Stringify(id, pretty, out)) {
@@ -564,14 +681,15 @@ void __cdecl GScr_SE_DocStringify() {
 
 void __cdecl GScr_SE_DocGet() {
     const unsigned int n = se::vm::GetNumParam(SCRIPTINSTANCE_SERVER);
-    if (n < 2) {
+    int id = 0;
+    const char* path = nullptr;
+    if (!TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, id) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, path)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int id = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
-    const char* path = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
     se::json::JsonValue val;
-    if (se::doc::GlobalDocs().Get(id, path ? path : "", val)) {
+    if (se::doc::GlobalDocs().Get(id, path, val)) {
         PushJsonToVm(SCRIPTINSTANCE_SERVER, val);
         return;
     }
@@ -585,46 +703,55 @@ void __cdecl GScr_SE_DocGet() {
 }
 
 void __cdecl GScr_SE_DocSet() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 3) {
+    int id = 0;
+    const char* path = nullptr;
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 3 ||
+        !TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, id) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, path)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int id = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
-    const char* path = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
     se::json::JsonValue val = ReadParamToJson(2, SCRIPTINSTANCE_SERVER);
-    se::vm::AddBool(se::doc::GlobalDocs().Set(id, path ? path : "", std::move(val)), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::doc::GlobalDocs().Set(id, path, std::move(val)), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_DocHas() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    int id = 0;
+    const char* path = nullptr;
+    if (!TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, id) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, path)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int id = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
-    const char* path = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    se::vm::AddBool(se::doc::GlobalDocs().Has(id, path ? path : ""), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::doc::GlobalDocs().Has(id, path), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_DocDelete() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    int id = 0;
+    const char* path = nullptr;
+    if (!TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, id) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, path)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int id = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
-    const char* path = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    se::vm::AddBool(se::doc::GlobalDocs().Delete(id, path ? path : ""), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::doc::GlobalDocs().Delete(id, path), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_DocKeys() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    int id = 0;
+    if (!TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, id)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int id = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
-    const char* path = (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 2)
-        ? se::vm::GetString(1, SCRIPTINSTANCE_SERVER) : "";
+    const char* path = "";
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 2 && se::vm::IsDefined(1, SCRIPTINSTANCE_SERVER)) {
+        if (!TryGetStringParam(1, SCRIPTINSTANCE_SERVER, path)) {
+            se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
+            return;
+        }
+    }
     std::vector<std::string> keys;
-    if (!se::doc::GlobalDocs().Keys(id, path ? path : "", keys)) {
+    if (!se::doc::GlobalDocs().Keys(id, path, keys)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -636,48 +763,57 @@ void __cdecl GScr_SE_DocKeys() {
 }
 
 void __cdecl GScr_SE_DocSize() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    int id = 0;
+    if (!TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, id)) {
         se::vm::AddInt(-1, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int id = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
-    const char* path = (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 2)
-        ? se::vm::GetString(1, SCRIPTINSTANCE_SERVER) : "";
-    se::vm::AddInt(se::doc::GlobalDocs().Size(id, path ? path : ""), SCRIPTINSTANCE_SERVER);
+    const char* path = "";
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 2 && se::vm::IsDefined(1, SCRIPTINSTANCE_SERVER)) {
+        if (!TryGetStringParam(1, SCRIPTINSTANCE_SERVER, path)) {
+            se::vm::AddInt(-1, SCRIPTINSTANCE_SERVER);
+            return;
+        }
+    }
+    se::vm::AddInt(se::doc::GlobalDocs().Size(id, path), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_DocDestroy() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    int id = 0;
+    if (!TryGetStrictIntParam(0, SCRIPTINSTANCE_SERVER, id)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    se::vm::AddBool(se::doc::GlobalDocs().Destroy(se::vm::GetInt(0, SCRIPTINSTANCE_SERVER)), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::doc::GlobalDocs().Destroy(id), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_StorageSet() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 3) {
+    const char* ns = nullptr;
+    const char* key = nullptr;
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 3 ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, ns) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, key)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* ns = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* key = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
     se::json::JsonValue val = ReadParamToJson(2, SCRIPTINSTANCE_SERVER);
-    const bool ok = se::storage::GlobalStorage().Set(se::sfs::GlobalFs(), ns ? ns : "", key ? key : "", std::move(val));
+    const bool ok = se::storage::GlobalStorage().Set(se::sfs::GlobalFs(), ns, key, std::move(val));
     se::vm::AddBool(ok, SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_StorageGet() {
     const unsigned int n = se::vm::GetNumParam(SCRIPTINSTANCE_SERVER);
-    if (n < 2) {
+    const char* ns = nullptr;
+    const char* key = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, ns) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, key)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* ns = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* key = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
     se::json::JsonValue val;
-    if (se::storage::GlobalStorage().Get(se::sfs::GlobalFs(), ns ? ns : "", key ? key : "", val)) {
+    if (se::storage::GlobalStorage().Get(se::sfs::GlobalFs(), ns, key, val)) {
         PushJsonToVm(SCRIPTINSTANCE_SERVER, val);
         return;
     }
@@ -691,36 +827,38 @@ void __cdecl GScr_SE_StorageGet() {
 }
 
 void __cdecl GScr_SE_StorageHas() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    const char* ns = nullptr;
+    const char* key = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, ns) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, key)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* ns = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* key = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    se::vm::AddBool(se::storage::GlobalStorage().Has(se::sfs::GlobalFs(), ns ? ns : "", key ? key : ""), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::storage::GlobalStorage().Has(se::sfs::GlobalFs(), ns, key), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_StorageDelete() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    const char* ns = nullptr;
+    const char* key = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, ns) ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, key)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* ns = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* key = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    se::vm::AddBool(se::storage::GlobalStorage().Delete(se::sfs::GlobalFs(), ns ? ns : "", key ? key : ""), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::storage::GlobalStorage().Delete(se::sfs::GlobalFs(), ns, key), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_StorageKeys() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    const char* ns = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, ns)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* ns = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     std::vector<std::string> keys;
-    if (!se::storage::GlobalStorage().Keys(se::sfs::GlobalFs(), ns ? ns : "", keys)) {
+    if (!se::storage::GlobalStorage().Keys(se::sfs::GlobalFs(), ns, keys)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -732,25 +870,21 @@ void __cdecl GScr_SE_StorageKeys() {
 }
 
 void __cdecl GScr_SE_StorageClear() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    const char* ns = nullptr;
+    if (!TryGetStringParam(0, SCRIPTINSTANCE_SERVER, ns)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     EnsureSandboxRootConfigured();
-    const char* ns = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    se::vm::AddBool(se::storage::GlobalStorage().Clear(se::sfs::GlobalFs(), ns ? ns : ""), SCRIPTINSTANCE_SERVER);
+    se::vm::AddBool(se::storage::GlobalStorage().Clear(se::sfs::GlobalFs(), ns), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_StorageFlush() {
     EnsureSandboxRootConfigured();
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 1 &&
-        (se::vm::GetType(0, SCRIPTINSTANCE_SERVER) == se::vm::kVarString ||
-         se::vm::GetType(0, SCRIPTINSTANCE_SERVER) == se::vm::kVarIString)) {
-        const char* ns = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-        if (ns && *ns) {
-            se::vm::AddBool(se::storage::GlobalStorage().Flush(se::sfs::GlobalFs(), ns), SCRIPTINSTANCE_SERVER);
-            return;
-        }
+    const char* ns = nullptr;
+    if (TryGetStringParam(0, SCRIPTINSTANCE_SERVER, ns) && *ns) {
+        se::vm::AddBool(se::storage::GlobalStorage().Flush(se::sfs::GlobalFs(), ns), SCRIPTINSTANCE_SERVER);
+        return;
     }
     se::vm::AddBool(se::storage::GlobalStorage().FlushAll(se::sfs::GlobalFs()), SCRIPTINSTANCE_SERVER);
 }
@@ -761,11 +895,13 @@ void __cdecl GScr_SE_StorageFlush() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_StrSplit() {
-    const unsigned int n = se::vm::GetNumParam(Inst);
-    if (n < 2) { se::vm::MakeArray(Inst); return; }
-    const char* s = se::vm::GetString(0, Inst);
-    const char* d = se::vm::GetString(1, Inst);
-    const auto parts = se::stdlib::StrSplit(s ? s : "", d ? d : "");
+    const char* s = nullptr;
+    const char* d = nullptr;
+    if (!TryGetStringParam(0, Inst, s) || !TryGetStringParam(1, Inst, d)) {
+        se::vm::MakeArray(Inst);
+        return;
+    }
+    const auto parts = se::stdlib::StrSplit(s, d);
     se::vm::MakeArray(Inst);
     for (const auto& p : parts) {
         se::vm::AddString(p.c_str(), Inst);
@@ -775,8 +911,11 @@ void __cdecl Builtin_StrSplit() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_StrJoin() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddString("", Inst); return; }
-    const char* sep = se::vm::GetString(1, Inst);
+    const char* sep = nullptr;
+    if (se::vm::GetNumParam(Inst) < 2 || !TryGetStringParam(1, Inst, sep)) {
+        se::vm::AddString("", Inst);
+        return;
+    }
     const se::json::JsonValue j = ReadParamToJson(0, Inst);
     std::vector<std::string> parts;
     if (j.type == se::json::Type::Array) {
@@ -789,106 +928,152 @@ void __cdecl Builtin_StrJoin() {
             else parts.emplace_back();
         }
     }
-    const std::string res = se::stdlib::StrJoin(parts, sep ? sep : "");
+    const std::string res = se::stdlib::StrJoin(parts, sep);
     se::vm::AddString(res.c_str(), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_StrTrim() {
-    const char* s = (se::vm::GetNumParam(Inst) >= 1) ? se::vm::GetString(0, Inst) : "";
-    const std::string res = se::stdlib::StrTrim(s ? s : "");
+    const char* s = nullptr;
+    if (!TryGetStringParam(0, Inst, s)) {
+        se::vm::AddString("", Inst);
+        return;
+    }
+    const std::string res = se::stdlib::StrTrim(s);
     se::vm::AddString(res.c_str(), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_StrReplace() {
-    if (se::vm::GetNumParam(Inst) < 3) { se::vm::AddString("", Inst); return; }
-    const char* s = se::vm::GetString(0, Inst);
-    const char* from = se::vm::GetString(1, Inst);
-    const char* to = se::vm::GetString(2, Inst);
-    const std::string res = se::stdlib::StrReplace(s ? s : "", from ? from : "", to ? to : "");
+    const char* s = nullptr;
+    const char* from = nullptr;
+    const char* to = nullptr;
+    if (!TryGetStringParam(0, Inst, s) || !TryGetStringParam(1, Inst, from) || !TryGetStringParam(2, Inst, to)) {
+        se::vm::AddString("", Inst);
+        return;
+    }
+    const std::string res = se::stdlib::StrReplace(s, from, to);
     se::vm::AddString(res.c_str(), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_StrStartsWith() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddBool(false, Inst); return; }
-    const char* s = se::vm::GetString(0, Inst);
-    const char* p = se::vm::GetString(1, Inst);
-    se::vm::AddBool(se::stdlib::StrStartsWith(s ? s : "", p ? p : ""), Inst);
+    const char* s = nullptr;
+    const char* p = nullptr;
+    if (!TryGetStringParam(0, Inst, s) || !TryGetStringParam(1, Inst, p)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    se::vm::AddBool(se::stdlib::StrStartsWith(s, p), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_StrEndsWith() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddBool(false, Inst); return; }
-    const char* s = se::vm::GetString(0, Inst);
-    const char* p = se::vm::GetString(1, Inst);
-    se::vm::AddBool(se::stdlib::StrEndsWith(s ? s : "", p ? p : ""), Inst);
+    const char* s = nullptr;
+    const char* p = nullptr;
+    if (!TryGetStringParam(0, Inst, s) || !TryGetStringParam(1, Inst, p)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    se::vm::AddBool(se::stdlib::StrEndsWith(s, p), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_StrContains() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddBool(false, Inst); return; }
-    const char* s = se::vm::GetString(0, Inst);
-    const char* p = se::vm::GetString(1, Inst);
-    se::vm::AddBool(se::stdlib::StrContains(s ? s : "", p ? p : ""), Inst);
+    const char* s = nullptr;
+    const char* p = nullptr;
+    if (!TryGetStringParam(0, Inst, s) || !TryGetStringParam(1, Inst, p)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    se::vm::AddBool(se::stdlib::StrContains(s, p), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_StrIndexOf() {
     const unsigned int n = se::vm::GetNumParam(Inst);
-    if (n < 2) { se::vm::AddInt(-1, Inst); return; }
-    const char* s = se::vm::GetString(0, Inst);
-    const char* sub = se::vm::GetString(1, Inst);
-    const int startIdx = (n >= 3) ? se::vm::GetInt(2, Inst) : 0;
-    se::vm::AddInt(se::stdlib::StrIndexOf(s ? s : "", sub ? sub : "", startIdx), Inst);
+    const char* s = nullptr;
+    const char* sub = nullptr;
+    if (!TryGetStringParam(0, Inst, s) || !TryGetStringParam(1, Inst, sub)) {
+        se::vm::AddInt(-1, Inst);
+        return;
+    }
+    int startIdx = 0;
+    if (n >= 3 && se::vm::IsDefined(2, Inst)) {
+        if (!TryGetIntParam(2, Inst, startIdx)) {
+            se::vm::AddInt(-1, Inst);
+            return;
+        }
+    }
+    se::vm::AddInt(se::stdlib::StrIndexOf(s, sub, startIdx), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_StrToUpper() {
-    const char* s = (se::vm::GetNumParam(Inst) >= 1) ? se::vm::GetString(0, Inst) : "";
-    const std::string res = se::stdlib::StrToUpper(s ? s : "");
+    const char* s = nullptr;
+    if (!TryGetStringParam(0, Inst, s)) {
+        se::vm::AddString("", Inst);
+        return;
+    }
+    const std::string res = se::stdlib::StrToUpper(s);
     se::vm::AddString(res.c_str(), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_StrToLower() {
-    const char* s = (se::vm::GetNumParam(Inst) >= 1) ? se::vm::GetString(0, Inst) : "";
-    const std::string res = se::stdlib::StrToLower(s ? s : "");
+    const char* s = nullptr;
+    if (!TryGetStringParam(0, Inst, s)) {
+        se::vm::AddString("", Inst);
+        return;
+    }
+    const std::string res = se::stdlib::StrToLower(s);
     se::vm::AddString(res.c_str(), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_RegexMatch() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddBool(false, Inst); return; }
-    const char* s = se::vm::GetString(0, Inst);
-    const char* pat = se::vm::GetString(1, Inst);
-    se::vm::AddBool(se::stdlib::RegexMatch(s ? s : "", pat ? pat : ""), Inst);
+    const char* s = nullptr;
+    const char* pat = nullptr;
+    if (!TryGetStringParam(0, Inst, s) || !TryGetStringParam(1, Inst, pat)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    se::vm::AddBool(se::stdlib::RegexMatch(s, pat), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_RegexReplace() {
-    if (se::vm::GetNumParam(Inst) < 3) { se::vm::AddString("", Inst); return; }
-    const char* s = se::vm::GetString(0, Inst);
-    const char* pat = se::vm::GetString(1, Inst);
-    const char* rep = se::vm::GetString(2, Inst);
-    const std::string res = se::stdlib::RegexReplace(s ? s : "", pat ? pat : "", rep ? rep : "");
+    const char* s = nullptr;
+    const char* pat = nullptr;
+    const char* rep = nullptr;
+    if (!TryGetStringParam(0, Inst, s) || !TryGetStringParam(1, Inst, pat) || !TryGetStringParam(2, Inst, rep)) {
+        se::vm::AddString("", Inst);
+        return;
+    }
+    const std::string res = se::stdlib::RegexReplace(s, pat, rep);
     se::vm::AddString(res.c_str(), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_Base64Encode() {
-    const char* s = (se::vm::GetNumParam(Inst) >= 1) ? se::vm::GetString(0, Inst) : "";
-    const std::string res = se::stdlib::Base64Encode(s ? s : "");
+    const char* s = nullptr;
+    if (!TryGetStringParam(0, Inst, s)) {
+        se::vm::AddString("", Inst);
+        return;
+    }
+    const std::string res = se::stdlib::Base64Encode(s);
     se::vm::AddString(res.c_str(), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_Base64Decode() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddUndefined(Inst); return; }
-    const char* s = se::vm::GetString(0, Inst);
+    const char* s = nullptr;
+    if (!TryGetStringParam(0, Inst, s)) {
+        se::vm::AddUndefined(Inst);
+        return;
+    }
     std::string out;
-    if (!se::stdlib::Base64Decode(s ? s : "", out)) {
+    if (!se::stdlib::Base64Decode(s, out)) {
         se::vm::AddUndefined(Inst);
         return;
     }
@@ -897,123 +1082,209 @@ void __cdecl Builtin_Base64Decode() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_CRC32() {
-    const char* s = (se::vm::GetNumParam(Inst) >= 1) ? se::vm::GetString(0, Inst) : "";
-    const std::uint32_t crc = se::stdlib::Crc32(s ? s : "");
+    const char* s = nullptr;
+    if (!TryGetStringParam(0, Inst, s)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    const std::uint32_t crc = se::stdlib::Crc32(s);
     se::vm::AddInt(static_cast<int>(crc), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SHA256() {
-    const char* s = (se::vm::GetNumParam(Inst) >= 1) ? se::vm::GetString(0, Inst) : "";
-    const std::string hex = se::stdlib::Sha256Hex(s ? s : "");
+    const char* s = nullptr;
+    if (!TryGetStringParam(0, Inst, s)) {
+        se::vm::AddString("", Inst);
+        return;
+    }
+    const std::string hex = se::stdlib::Sha256Hex(s);
     se::vm::AddString(hex.c_str(), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_BitAnd() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddInt(0, Inst); return; }
-    se::vm::AddInt(se::stdlib::BitAnd(se::vm::GetInt(0, Inst), se::vm::GetInt(1, Inst)), Inst);
+    int a = 0, b = 0;
+    if (!TryGetStrictIntParam(0, Inst, a) || !TryGetStrictIntParam(1, Inst, b)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::stdlib::BitAnd(a, b), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_BitOr() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddInt(0, Inst); return; }
-    se::vm::AddInt(se::stdlib::BitOr(se::vm::GetInt(0, Inst), se::vm::GetInt(1, Inst)), Inst);
+    int a = 0, b = 0;
+    if (!TryGetStrictIntParam(0, Inst, a) || !TryGetStrictIntParam(1, Inst, b)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::stdlib::BitOr(a, b), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_BitXor() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddInt(0, Inst); return; }
-    se::vm::AddInt(se::stdlib::BitXor(se::vm::GetInt(0, Inst), se::vm::GetInt(1, Inst)), Inst);
+    int a = 0, b = 0;
+    if (!TryGetStrictIntParam(0, Inst, a) || !TryGetStrictIntParam(1, Inst, b)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::stdlib::BitXor(a, b), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_BitNot() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddInt(0, Inst); return; }
-    se::vm::AddInt(se::stdlib::BitNot(se::vm::GetInt(0, Inst)), Inst);
+    int a = 0;
+    if (!TryGetStrictIntParam(0, Inst, a)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::stdlib::BitNot(a), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_BitShl() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddInt(0, Inst); return; }
-    se::vm::AddInt(se::stdlib::BitShl(se::vm::GetInt(0, Inst), se::vm::GetInt(1, Inst)), Inst);
+    int a = 0, b = 0;
+    if (!TryGetStrictIntParam(0, Inst, a) || !TryGetStrictIntParam(1, Inst, b)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::stdlib::BitShl(a, b), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_BitShr() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddInt(0, Inst); return; }
-    se::vm::AddInt(se::stdlib::BitShr(se::vm::GetInt(0, Inst), se::vm::GetInt(1, Inst)), Inst);
+    int a = 0, b = 0;
+    if (!TryGetStrictIntParam(0, Inst, a) || !TryGetStrictIntParam(1, Inst, b)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::stdlib::BitShr(a, b), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_Clamp() {
-    if (se::vm::GetNumParam(Inst) < 3) { se::vm::AddFloat(0.0f, Inst); return; }
-    se::vm::AddFloat(static_cast<float>(se::stdlib::Clamp(
-        GetParamDouble(0, Inst), GetParamDouble(1, Inst), GetParamDouble(2, Inst))), Inst);
+    double v = 0.0, lo = 0.0, hi = 0.0;
+    if (!TryGetFiniteDoubleParam(0, Inst, v) ||
+        !TryGetFiniteDoubleParam(1, Inst, lo) ||
+        !TryGetFiniteDoubleParam(2, Inst, hi)) {
+        se::vm::AddFloat(0.0f, Inst);
+        return;
+    }
+    const float r = static_cast<float>(se::stdlib::Clamp(v, lo, hi));
+    se::vm::AddFloat(std::isfinite(r) ? r : 0.0f, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_Lerp() {
-    if (se::vm::GetNumParam(Inst) < 3) { se::vm::AddFloat(0.0f, Inst); return; }
-    se::vm::AddFloat(static_cast<float>(se::stdlib::Lerp(
-        GetParamDouble(0, Inst), GetParamDouble(1, Inst), GetParamDouble(2, Inst))), Inst);
+    double a = 0.0, b = 0.0, t = 0.0;
+    if (!TryGetFiniteDoubleParam(0, Inst, a) ||
+        !TryGetFiniteDoubleParam(1, Inst, b) ||
+        !TryGetFiniteDoubleParam(2, Inst, t)) {
+        se::vm::AddFloat(0.0f, Inst);
+        return;
+    }
+    const float r = static_cast<float>(se::stdlib::Lerp(a, b, t));
+    se::vm::AddFloat(std::isfinite(r) ? r : 0.0f, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SmoothStep() {
-    if (se::vm::GetNumParam(Inst) < 3) { se::vm::AddFloat(0.0f, Inst); return; }
-    se::vm::AddFloat(static_cast<float>(se::stdlib::SmoothStep(
-        GetParamDouble(0, Inst), GetParamDouble(1, Inst), GetParamDouble(2, Inst))), Inst);
+    double e0 = 0.0, e1 = 0.0, x = 0.0;
+    if (!TryGetFiniteDoubleParam(0, Inst, e0) ||
+        !TryGetFiniteDoubleParam(1, Inst, e1) ||
+        !TryGetFiniteDoubleParam(2, Inst, x)) {
+        se::vm::AddFloat(0.0f, Inst);
+        return;
+    }
+    const float r = static_cast<float>(se::stdlib::SmoothStep(e0, e1, x));
+    se::vm::AddFloat(std::isfinite(r) ? r : 0.0f, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_Pow() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddFloat(0.0f, Inst); return; }
-    se::vm::AddFloat(static_cast<float>(se::stdlib::Pow(
-        GetParamDouble(0, Inst), GetParamDouble(1, Inst))), Inst);
+    double base = 0.0, exp = 0.0;
+    if (!TryGetFiniteDoubleParam(0, Inst, base) ||
+        !TryGetFiniteDoubleParam(1, Inst, exp)) {
+        se::vm::AddFloat(0.0f, Inst);
+        return;
+    }
+    const float r = static_cast<float>(se::stdlib::Pow(base, exp));
+    se::vm::AddFloat(std::isfinite(r) ? r : 0.0f, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_Log() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddFloat(0.0f, Inst); return; }
-    se::vm::AddFloat(static_cast<float>(se::stdlib::Log(GetParamDouble(0, Inst))), Inst);
+    double x = 0.0;
+    if (!TryGetFiniteDoubleParam(0, Inst, x) || x <= 0.0) {
+        se::vm::AddFloat(0.0f, Inst);
+        return;
+    }
+    const float r = static_cast<float>(se::stdlib::Log(x));
+    se::vm::AddFloat(std::isfinite(r) ? r : 0.0f, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_Log10() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddFloat(0.0f, Inst); return; }
-    se::vm::AddFloat(static_cast<float>(se::stdlib::Log10(GetParamDouble(0, Inst))), Inst);
+    double x = 0.0;
+    if (!TryGetFiniteDoubleParam(0, Inst, x) || x <= 0.0) {
+        se::vm::AddFloat(0.0f, Inst);
+        return;
+    }
+    const float r = static_cast<float>(se::stdlib::Log10(x));
+    se::vm::AddFloat(std::isfinite(r) ? r : 0.0f, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_Atan2() {
-    if (se::vm::GetNumParam(Inst) < 2) { se::vm::AddFloat(0.0f, Inst); return; }
-    se::vm::AddFloat(static_cast<float>(se::stdlib::Atan2(
-        GetParamDouble(0, Inst), GetParamDouble(1, Inst))), Inst);
+    double y = 0.0, x = 0.0;
+    if (!TryGetFiniteDoubleParam(0, Inst, y) ||
+        !TryGetFiniteDoubleParam(1, Inst, x)) {
+        se::vm::AddFloat(0.0f, Inst);
+        return;
+    }
+    const float r = static_cast<float>(se::stdlib::Atan2(y, x));
+    se::vm::AddFloat(std::isfinite(r) ? r : 0.0f, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_IsNaN() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddBool(false, Inst); return; }
-    se::vm::AddBool(se::stdlib::IsNaN(GetParamDouble(0, Inst)), Inst);
+    double v = 0.0;
+    if (!TryGetRawDoubleParam(0, Inst, v)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    se::vm::AddBool(se::stdlib::IsNaN(v), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_IsFinite() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddBool(false, Inst); return; }
-    se::vm::AddBool(se::stdlib::IsFinite(GetParamDouble(0, Inst)), Inst);
+    double v = 0.0;
+    if (!TryGetRawDoubleParam(0, Inst, v)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    se::vm::AddBool(se::stdlib::IsFinite(v), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_FloatToBits() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddInt(0, Inst); return; }
-    se::vm::AddInt(se::stdlib::FloatToBits(static_cast<float>(GetParamDouble(0, Inst))), Inst);
+    double v = 0.0;
+    if (!TryGetRawDoubleParam(0, Inst, v)) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    se::vm::AddInt(se::stdlib::FloatToBits(static_cast<float>(v)), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_BitsToFloat() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddFloat(0.0f, Inst); return; }
-    se::vm::AddFloat(se::stdlib::BitsToFloat(se::vm::GetInt(0, Inst)), Inst);
+    int bits = 0;
+    if (!TryGetStrictIntParam(0, Inst, bits)) {
+        se::vm::AddFloat(0.0f, Inst);
+        return;
+    }
+    se::vm::AddFloat(se::stdlib::BitsToFloat(bits), Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1023,8 +1294,14 @@ void __cdecl Builtin_SE_GetUnixTime() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_GetLocalTimeString() {
-    const char* fmt = (se::vm::GetNumParam(Inst) >= 1) ? se::vm::GetString(0, Inst) : "%Y-%m-%d %H:%M:%S";
-    const std::string out = se::stdlib::GetLocalTimeString(fmt ? fmt : "%Y-%m-%d %H:%M:%S");
+    const char* fmt = "%Y-%m-%d %H:%M:%S";
+    if (se::vm::GetNumParam(Inst) >= 1 && se::vm::IsDefined(0, Inst)) {
+        if (!TryGetStringParam(0, Inst, fmt)) {
+            se::vm::AddString("", Inst);
+            return;
+        }
+    }
+    const std::string out = se::stdlib::GetLocalTimeString(fmt);
     se::vm::AddString(out.c_str(), Inst);
 }
 
@@ -1035,17 +1312,29 @@ void __cdecl Builtin_SE_GetHighResTimeMs() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_RngCreate() {
-    const std::uint64_t seed = (se::vm::GetNumParam(Inst) >= 1)
-        ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(se::vm::GetInt(0, Inst)))
-        : static_cast<std::uint64_t>(se::stdlib::GetUnixTime());
+    std::uint64_t seed = static_cast<std::uint64_t>(se::stdlib::GetUnixTime());
+    if (se::vm::GetNumParam(Inst) >= 1 && se::vm::IsDefined(0, Inst)) {
+        int seedInt = 0;
+        if (!TryGetIntParam(0, Inst, seedInt)) {
+            se::vm::AddInt(0, Inst);
+            return;
+        }
+        seed = static_cast<std::uint64_t>(static_cast<std::uint32_t>(seedInt));
+    }
     se::vm::AddInt(se::stdlib::GlobalRng().Create(seed), Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_RngInt() {
-    if (se::vm::GetNumParam(Inst) < 3) { se::vm::AddInt(0, Inst); return; }
+    int id = 0, minVal = 0, maxVal = 0;
+    if (!TryGetStrictIntParam(0, Inst, id) ||
+        !TryGetStrictIntParam(1, Inst, minVal) ||
+        !TryGetStrictIntParam(2, Inst, maxVal)) {
+        se::vm::AddUndefined(Inst);
+        return;
+    }
     int outVal = 0;
-    if (!se::stdlib::GlobalRng().NextInt(se::vm::GetInt(0, Inst), se::vm::GetInt(1, Inst), se::vm::GetInt(2, Inst), outVal)) {
+    if (!se::stdlib::GlobalRng().NextInt(id, minVal, maxVal, outVal)) {
         se::vm::AddUndefined(Inst);
         return;
     }
@@ -1054,9 +1343,13 @@ void __cdecl Builtin_SE_RngInt() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_RngFloat() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddFloat(0.0f, Inst); return; }
+    int id = 0;
+    if (!TryGetStrictIntParam(0, Inst, id)) {
+        se::vm::AddUndefined(Inst);
+        return;
+    }
     float outVal = 0.0f;
-    if (!se::stdlib::GlobalRng().NextFloat(se::vm::GetInt(0, Inst), outVal)) {
+    if (!se::stdlib::GlobalRng().NextFloat(id, outVal)) {
         se::vm::AddUndefined(Inst);
         return;
     }
@@ -1065,8 +1358,12 @@ void __cdecl Builtin_SE_RngFloat() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_RngDestroy() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddBool(false, Inst); return; }
-    se::vm::AddBool(se::stdlib::GlobalRng().Destroy(se::vm::GetInt(0, Inst)), Inst);
+    int id = 0;
+    if (!TryGetStrictIntParam(0, Inst, id)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    se::vm::AddBool(se::stdlib::GlobalRng().Destroy(id), Inst);
 }
 
 // =========================================================================
@@ -1084,7 +1381,7 @@ unsigned short ParseDvarFlagsParam(unsigned int idx, scriptInstance_t inst) {
         flags |= static_cast<unsigned short>(raw & (DVAR_ARCHIVE | DVAR_USERINFO | DVAR_SERVERINFO | DVAR_CHEAT | DVAR_SAVED | DVAR_NORESTART));
         return flags;
     }
-    if (t == se::vm::kVarString || t == se::vm::kVarIString) {
+    if (IsStringType(t)) {
         const char* s = se::vm::GetString(idx, inst);
         if (!s) return flags;
         const std::string lower = se::stdlib::StrToLower(s);
@@ -1110,15 +1407,34 @@ bool ValidateDvarOrCmdName(const char* name) {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_RegisterDvarBool() {
     const unsigned int n = se::vm::GetNumParam(Inst);
-    if (n < 2) { se::vm::AddBool(false, Inst); return; }
-    const char* name = se::vm::GetString(0, Inst);
-    if (!ValidateDvarOrCmdName(name)) { se::vm::AddBool(false, Inst); return; }
-    const bool defVal = GetParamBool(1, Inst, false);
+    const char* name = nullptr;
+    if (n < 2 || !TryGetStringParam(0, Inst, name) || !ValidateDvarOrCmdName(name)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    const int t1 = se::vm::GetType(1, Inst);
+    bool defVal = false;
+    if (t1 == se::vm::kVarInteger) {
+        defVal = (se::vm::GetInt(1, Inst) != 0);
+    } else if (t1 == se::vm::kVarFloat) {
+        const float f = se::vm::GetFloat(1, Inst);
+        if (!std::isfinite(f)) {
+            se::vm::AddBool(false, Inst);
+            return;
+        }
+        defVal = (f != 0.0f);
+    } else {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
     const unsigned short flags = ParseDvarFlagsParam(2, Inst);
-    const char* desc = (n >= 4 && se::vm::GetType(3, Inst) == se::vm::kVarString)
-        ? se::vm::GetString(3, Inst) : "";
+    const char* desc = "";
+    const char* parsedDesc = nullptr;
+    if (n >= 4 && TryGetStringParam(3, Inst, parsedDesc)) {
+        desc = parsedDesc;
+    }
     const char* ownedName = InternOwnedString(name);
-    const char* ownedDesc = InternOwnedString(desc ? desc : "");
+    const char* ownedDesc = InternOwnedString(desc);
     dvar_s* d = Dvar_RegisterBool(ownedName, defVal, flags, ownedDesc);
     se::vm::AddBool(d != nullptr, Inst);
 }
@@ -1126,17 +1442,26 @@ void __cdecl Builtin_SE_RegisterDvarBool() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_RegisterDvarInt() {
     const unsigned int n = se::vm::GetNumParam(Inst);
-    if (n < 4) { se::vm::AddBool(false, Inst); return; }
-    const char* name = se::vm::GetString(0, Inst);
-    if (!ValidateDvarOrCmdName(name)) { se::vm::AddBool(false, Inst); return; }
-    const int defVal = se::vm::GetInt(1, Inst);
-    const int minVal = se::vm::GetInt(2, Inst);
-    const int maxVal = se::vm::GetInt(3, Inst);
+    const char* name = nullptr;
+    int defVal = 0, minVal = 0, maxVal = 0;
+    if (n < 4 || !TryGetStringParam(0, Inst, name) || !ValidateDvarOrCmdName(name) ||
+        !TryGetStrictIntParam(1, Inst, defVal) ||
+        !TryGetStrictIntParam(2, Inst, minVal) ||
+        !TryGetStrictIntParam(3, Inst, maxVal) ||
+        minVal > maxVal) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    if (defVal < minVal) defVal = minVal;
+    if (defVal > maxVal) defVal = maxVal;
     const unsigned short flags = ParseDvarFlagsParam(4, Inst);
-    const char* desc = (n >= 6 && se::vm::GetType(5, Inst) == se::vm::kVarString)
-        ? se::vm::GetString(5, Inst) : "";
+    const char* desc = "";
+    const char* parsedDesc = nullptr;
+    if (n >= 6 && TryGetStringParam(5, Inst, parsedDesc)) {
+        desc = parsedDesc;
+    }
     const char* ownedName = InternOwnedString(name);
-    const char* ownedDesc = InternOwnedString(desc ? desc : "");
+    const char* ownedDesc = InternOwnedString(desc);
     dvar_s* d = Dvar_RegisterInt(ownedName, defVal, minVal, maxVal, flags, ownedDesc);
     se::vm::AddBool(d != nullptr, Inst);
 }
@@ -1144,17 +1469,26 @@ void __cdecl Builtin_SE_RegisterDvarInt() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_RegisterDvarFloat() {
     const unsigned int n = se::vm::GetNumParam(Inst);
-    if (n < 4) { se::vm::AddBool(false, Inst); return; }
-    const char* name = se::vm::GetString(0, Inst);
-    if (!ValidateDvarOrCmdName(name)) { se::vm::AddBool(false, Inst); return; }
-    const float defVal = static_cast<float>(GetParamDouble(1, Inst));
-    const float minVal = static_cast<float>(GetParamDouble(2, Inst));
-    const float maxVal = static_cast<float>(GetParamDouble(3, Inst));
+    const char* name = nullptr;
+    float defVal = 0.0f, minVal = 0.0f, maxVal = 0.0f;
+    if (n < 4 || !TryGetStringParam(0, Inst, name) || !ValidateDvarOrCmdName(name) ||
+        !TryGetFiniteFloatParam(1, Inst, defVal) ||
+        !TryGetFiniteFloatParam(2, Inst, minVal) ||
+        !TryGetFiniteFloatParam(3, Inst, maxVal) ||
+        minVal > maxVal) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    if (defVal < minVal) defVal = minVal;
+    if (defVal > maxVal) defVal = maxVal;
     const unsigned short flags = ParseDvarFlagsParam(4, Inst);
-    const char* desc = (n >= 6 && se::vm::GetType(5, Inst) == se::vm::kVarString)
-        ? se::vm::GetString(5, Inst) : "";
+    const char* desc = "";
+    const char* parsedDesc = nullptr;
+    if (n >= 6 && TryGetStringParam(5, Inst, parsedDesc)) {
+        desc = parsedDesc;
+    }
     const char* ownedName = InternOwnedString(name);
-    const char* ownedDesc = InternOwnedString(desc ? desc : "");
+    const char* ownedDesc = InternOwnedString(desc);
     dvar_s* d = Dvar_RegisterFloat(ownedName, defVal, minVal, maxVal, flags, ownedDesc);
     se::vm::AddBool(d != nullptr, Inst);
 }
@@ -1162,32 +1496,44 @@ void __cdecl Builtin_SE_RegisterDvarFloat() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_RegisterDvarString() {
     const unsigned int n = se::vm::GetNumParam(Inst);
-    if (n < 2) { se::vm::AddBool(false, Inst); return; }
-    const char* name = se::vm::GetString(0, Inst);
-    if (!ValidateDvarOrCmdName(name)) { se::vm::AddBool(false, Inst); return; }
-    const char* defVal = se::vm::GetString(1, Inst);
+    const char* name = nullptr;
+    const char* defVal = nullptr;
+    if (n < 2 || !TryGetStringParam(0, Inst, name) || !ValidateDvarOrCmdName(name) ||
+        !TryGetStringParam(1, Inst, defVal)) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
     const unsigned short flags = ParseDvarFlagsParam(2, Inst);
-    const char* desc = (n >= 4 && se::vm::GetType(3, Inst) == se::vm::kVarString)
-        ? se::vm::GetString(3, Inst) : "";
+    const char* desc = "";
+    const char* parsedDesc = nullptr;
+    if (n >= 4 && TryGetStringParam(3, Inst, parsedDesc)) {
+        desc = parsedDesc;
+    }
     const char* ownedName = InternOwnedString(name);
-    const char* ownedDef = InternOwnedString(defVal ? defVal : "");
-    const char* ownedDesc = InternOwnedString(desc ? desc : "");
+    const char* ownedDef = InternOwnedString(defVal);
+    const char* ownedDesc = InternOwnedString(desc);
     dvar_s* d = Dvar_RegisterString(ownedName, ownedDef, flags, ownedDesc);
     se::vm::AddBool(d != nullptr, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_DvarExists() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddBool(false, Inst); return; }
-    const char* name = se::vm::GetString(0, Inst);
-    se::vm::AddBool(name && *name && Dvar_FindVar(name) != nullptr, Inst);
+    const char* name = nullptr;
+    if (!TryGetStringParam(0, Inst, name) || !*name) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    se::vm::AddBool(Dvar_FindVar(name) != nullptr, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_DvarReset() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddBool(false, Inst); return; }
-    const char* name = se::vm::GetString(0, Inst);
-    dvar_s* d = (name && *name) ? Dvar_FindVar(name) : nullptr;
+    const char* name = nullptr;
+    if (!TryGetStringParam(0, Inst, name) || !*name) {
+        se::vm::AddBool(false, Inst);
+        return;
+    }
+    dvar_s* d = Dvar_FindVar(name);
     if (!d) { se::vm::AddBool(false, Inst); return; }
     kDvar_Reset(d, DVAR_SOURCE_INTERNAL);
     se::vm::AddBool(true, Inst);
@@ -1195,9 +1541,12 @@ void __cdecl Builtin_DvarReset() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_DvarGetType() {
-    if (se::vm::GetNumParam(Inst) < 1) { se::vm::AddString("", Inst); return; }
-    const char* name = se::vm::GetString(0, Inst);
-    dvar_s* d = (name && *name) ? Dvar_FindVar(name) : nullptr;
+    const char* name = nullptr;
+    if (!TryGetStringParam(0, Inst, name) || !*name) {
+        se::vm::AddString("", Inst);
+        return;
+    }
+    dvar_s* d = Dvar_FindVar(name);
     if (!d) { se::vm::AddString("", Inst); return; }
     const char* typeName = "";
     switch (d->type) {
@@ -1218,7 +1567,9 @@ void __cdecl Builtin_DvarGetType() {
 
 std::string LookupClientDvarValue(int clientNum, const char* dvarName) {
     if (!dvarName || !*dvarName || clientNum < 0) return {};
-    const int maxClients = (com_maxclients != nullptr) ? com_maxclients->current.integer : 1;
+    int maxClients = (com_maxclients != nullptr) ? com_maxclients->current.integer : 1;
+    if (maxClients < 1) maxClients = 1;
+    if (maxClients > 4) maxClients = 4;
     if (clientNum < maxClients) {
         const auto* clientsBase = *reinterpret_cast<const std::uint8_t* const*>(kSvsClientsPtrAddr);
         if (clientsBase) {
@@ -1242,17 +1593,22 @@ std::string LookupClientDvarValue(int clientNum, const char* dvarName) {
 }
 
 void __cdecl Method_GetClientDvar(scr_entref_t entref) {
-    if (entref.classnum != 0 || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
+    const char* name = nullptr;
+    if (entref.classnum != 0 || entref.entnum >= MAX_GENTITIES ||
+        !IsEntityInUse(static_cast<int>(entref.entnum)) ||
+        g_entities[entref.entnum].client == nullptr ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, name)) {
         se::vm::AddString("", SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* name = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     const std::string val = LookupClientDvarValue(static_cast<int>(entref.entnum), name);
     se::vm::AddString(val.c_str(), SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_GetClientDvar() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    const char* name = nullptr;
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2 ||
+        !TryGetStringParam(1, SCRIPTINSTANCE_SERVER, name)) {
         se::vm::AddString("", SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -1261,10 +1617,14 @@ void __cdecl GScr_GetClientDvar() {
     if (t0 == se::vm::kVarInteger) {
         clientNum = se::vm::GetInt(0, SCRIPTINSTANCE_SERVER);
     } else if (t0 == se::vm::kVarPointer) {
-        const scr_entref_t ref = se::vm::GetEntityRef(0, SCRIPTINSTANCE_SERVER);
-        if (ref.classnum == 0) clientNum = static_cast<int>(ref.entnum);
+        scr_entref_t ref{};
+        if (TryGetEntityRefParam(0, SCRIPTINSTANCE_SERVER, ref) &&
+            ref.classnum == 0 && ref.entnum < MAX_GENTITIES &&
+            IsEntityInUse(static_cast<int>(ref.entnum)) &&
+            g_entities[ref.entnum].client != nullptr) {
+            clientNum = static_cast<int>(ref.entnum);
+        }
     }
-    const char* name = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
     const std::string val = LookupClientDvarValue(clientNum, name);
     se::vm::AddString(val.c_str(), SCRIPTINSTANCE_SERVER);
 }
@@ -1340,12 +1700,13 @@ constexpr std::array<ThunkFn_t, sizeof...(Is)> MakeThunkTable(std::index_sequenc
 constexpr auto kScriptCmdThunks = MakeThunkTable(std::make_index_sequence<kMaxScriptCmds>{});
 
 void __cdecl GScr_SE_RegisterCommand() {
+    const char* rawName = nullptr;
     if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2 ||
+        !TryGetStringParam(0, SCRIPTINSTANCE_SERVER, rawName) ||
         se::vm::GetType(1, SCRIPTINSTANCE_SERVER) != se::vm::kVarFunction) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* rawName = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
     if (!ValidateDvarOrCmdName(rawName)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,9 @@ constexpr std::uintptr_t kServerBgTimeDupAddr     = 0x01BF1410u;
 constexpr std::uintptr_t kServerBgFrameTimeAddr   = 0x01BF1414u;
 constexpr std::uintptr_t kSvsTimeAddr             = 0x0286D014u;
 constexpr std::uintptr_t kSvTimeResidualAddr      = 0x027F768Cu;
+constexpr std::uintptr_t kSvStateAddr             = 0x027F7688u;
+constexpr std::uintptr_t kSvMapRestartPendingAddr = 0x027F7064u;
+constexpr std::uintptr_t kComErrorEnteredAddr     = 0x024817B0u;
 constexpr std::uintptr_t kSvFpsDvarPtrAddr        = 0x02899D88u;
 constexpr std::uintptr_t kGHoldrandAddr           = 0x00B775D4u;
 constexpr std::uintptr_t kSrvVmFunctionCountAddr  = 0x032C8740u;
@@ -61,6 +65,7 @@ const auto kSetClientViewAngle = reinterpret_cast<SetClientViewAngle_t>(kSetClie
 const auto kG_GetRand          = reinterpret_cast<G_GetRand_t>(kGGetRandAddr);
 const auto kG_srand            = reinterpret_cast<G_srand_t>(kGSrandAddr);
 
+se::PatchGuard g_snapshotPatchGuard;
 SV_CheckPaused_t SV_CheckPaused_o = nullptr;
 
 bool g_snapshotHooksInstalled  = false;
@@ -123,7 +128,19 @@ se::snapshot::ClockMemoryPointers GetRetailClockPointers() {
 int __cdecl hk_SV_CheckPaused() {
     // Lock-free atomic fast-path skip when inactive (zero overhead on vanilla/legacy mods).
     if (!se::snapshot::IsServerPaused()) {
-        return SV_CheckPaused_o();
+        return SV_CheckPaused_o ? SV_CheckPaused_o() : 0;
+    }
+
+    // Never wedge map_restart, server shutdown, or Com_Error recovery while paused.
+    const int restartPending = *reinterpret_cast<const int*>(kSvMapRestartPendingAddr);
+    const int svState = *reinterpret_cast<const int*>(kSvStateAddr);
+    const int comErrorEntered = *reinterpret_cast<const int*>(kComErrorEnteredAddr);
+    if (restartPending != 0 || svState != 2 || comErrorEntered != 0) {
+        se::snapshot::SetServerPaused(false);
+        se::log::Warn("snapshot",
+            "auto-cleared server pause to prevent wedge (restart=%d sv_state=%d com_error=%d)",
+            restartPending, svState, comErrorEntered);
+        return SV_CheckPaused_o ? SV_CheckPaused_o() : 0;
     }
 
     if (g_waitServerVerified) {
@@ -257,6 +274,10 @@ int LMSE_CALL Api_CaptureActorSnapshot(int entNum, LmseActorSnapshot* out) {
 
     const auto* entPtr = reinterpret_cast<const std::uint8_t*>(
         kGEntitiesBaseAddr + static_cast<std::size_t>(entNum) * se::snapshot::offsets::kEntStride);
+    if (entPtr[se::snapshot::offsets::kEntInUse] == 0u) {
+        return 0;
+    }
+
     const auto* actorPtr = *reinterpret_cast<const std::uint8_t* const*>(
         entPtr + se::snapshot::offsets::kEntActorPtr);
     const auto* sentientPtr = *reinterpret_cast<const std::uint8_t* const*>(
@@ -364,23 +385,64 @@ void AddArrayKeyVec3(const char* key, const float v[3], scriptInstance_t inst) {
     se::vm::SL_RemoveRefToString(inst, sl);
 }
 
+int SafeFloatToInt(float v, int fallback) noexcept {
+    if (!std::isfinite(v)) return fallback;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
+bool TryReadIntParam(unsigned int paramIdx, int& outVal) {
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) <= paramIdx) {
+        return false;
+    }
+    const int t = se::vm::GetType(paramIdx, SCRIPTINSTANCE_SERVER);
+    if (t == se::vm::kVarInteger) {
+        outVal = se::vm::GetInt(paramIdx, SCRIPTINSTANCE_SERVER);
+        return true;
+    }
+    if (t == se::vm::kVarFloat) {
+        const float f = se::vm::GetFloat(paramIdx, SCRIPTINSTANCE_SERVER);
+        if (!std::isfinite(f)) return false;
+        outVal = SafeFloatToInt(f, 0);
+        return true;
+    }
+    return false;
+}
+
+bool TryReadOptionalIntParam(unsigned int paramIdx, int defaultVal, int& outVal) {
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) <= paramIdx ||
+        se::vm::GetType(paramIdx, SCRIPTINSTANCE_SERVER) == se::vm::kVarUndefined) {
+        outVal = defaultVal;
+        return true;
+    }
+    return TryReadIntParam(paramIdx, outVal);
+}
+
 std::string ReadOptionalSlotParam(unsigned int paramIdx) {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) > paramIdx &&
-        se::vm::GetType(paramIdx, SCRIPTINSTANCE_SERVER) == se::vm::kVarString) {
-        const char* s = se::vm::GetString(paramIdx, SCRIPTINSTANCE_SERVER);
-        if (s && s[0] != '\0') {
-            return std::string(s);
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) > paramIdx) {
+        const int t = se::vm::GetType(paramIdx, SCRIPTINSTANCE_SERVER);
+        if (t == se::vm::kVarString || t == se::vm::kVarIString) {
+            const char* s = se::vm::GetString(paramIdx, SCRIPTINSTANCE_SERVER);
+            if (s && s[0] != '\0') {
+                return std::string(s);
+            }
         }
     }
     return std::string("default");
 }
 
 void __cdecl GScr_SE_PauseServerFrame() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
+    int paused = 0;
+    if (!TryReadIntParam(0u, paused)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int paused = se::vm::GetInt(0u, SCRIPTINSTANCE_SERVER);
     se::vm::AddBool(Api_PauseServerFrame(paused) != 0, SCRIPTINSTANCE_SERVER);
 }
 
@@ -393,9 +455,11 @@ void __cdecl GScr_SE_StepServerFrame() {
 }
 
 void __cdecl GScr_SE_CapturePlayerSnapshot() {
-    const int clientNum = (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 1u)
-        ? se::vm::GetInt(0u, SCRIPTINSTANCE_SERVER)
-        : 0;
+    int clientNum = 0;
+    if (!TryReadOptionalIntParam(0u, 0, clientNum)) {
+        se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
+        return;
+    }
     const std::string slot = ReadOptionalSlotParam(1u);
 
     LmsePlayerSnapshot snap{};
@@ -426,9 +490,11 @@ void __cdecl GScr_SE_CapturePlayerSnapshot() {
 }
 
 void __cdecl GScr_SE_RestorePlayerSnapshot() {
-    const int clientNum = (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 1u)
-        ? se::vm::GetInt(0u, SCRIPTINSTANCE_SERVER)
-        : 0;
+    int clientNum = 0;
+    if (!TryReadOptionalIntParam(0u, 0, clientNum)) {
+        se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
+        return;
+    }
     const std::string slot = ReadOptionalSlotParam(1u);
 
     LmsePlayerSnapshot snap{};
@@ -440,11 +506,11 @@ void __cdecl GScr_SE_RestorePlayerSnapshot() {
 }
 
 void __cdecl GScr_SE_CaptureActorSnapshot() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
+    int entNum = -1;
+    if (!TryReadIntParam(0u, entNum)) {
         se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int entNum = se::vm::GetInt(0u, SCRIPTINSTANCE_SERVER);
     const std::string slot = ReadOptionalSlotParam(1u);
 
     LmseActorSnapshot snap{};
@@ -473,11 +539,11 @@ void __cdecl GScr_SE_CaptureActorSnapshot() {
 }
 
 void __cdecl GScr_SE_RestoreActorSnapshot() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1u) {
+    int entNum = -1;
+    if (!TryReadIntParam(0u, entNum)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const int entNum = se::vm::GetInt(0u, SCRIPTINSTANCE_SERVER);
     const std::string slot = ReadOptionalSlotParam(1u);
 
     LmseActorSnapshot snap{};
@@ -518,13 +584,13 @@ void __cdecl GScr_SE_RestoreClockSnapshot() {
 }
 
 void __cdecl GScr_SE_SnapshotTestRoundTrip() {
-    const int clientNum = (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 1u)
-        ? se::vm::GetInt(0u, SCRIPTINSTANCE_SERVER)
-        : 0;
+    int clientNum = 0;
+    const bool validClientArg = TryReadOptionalIntParam(0u, 0, clientNum);
 
     LmsePlayerSnapshot origPlayer{};
     LmseClockSnapshot origClock{};
-    const bool capOk = (Api_CapturePlayerSnapshot(clientNum, &origPlayer) != 0) &&
+    const bool capOk = validClientArg &&
+                       (Api_CapturePlayerSnapshot(clientNum, &origPlayer) != 0) &&
                        (Api_CaptureClockSnapshot(&origClock) != 0);
 
     bool bytesParity = false;
@@ -614,8 +680,6 @@ void SE_InstallSnapshotHooks() {
     if (g_snapshotHooksInstalled) return;
     g_snapshotHooksInstalled = true;
 
-    auto& guard = se::GlobalPatchGuard();
-
     static constexpr std::uint8_t kExpSvCheckPaused[16] = {
         0xA1u, 0x0Cu, 0xFDu, 0x43u, 0x02u, 0x83u, 0x78u, 0x18u,
         0x00u, 0x74u, 0x51u, 0x8Bu, 0x15u, 0x20u, 0x17u, 0x48u
@@ -643,7 +707,7 @@ void SE_InstallSnapshotHooks() {
         0x8Bu, 0x44u, 0x24u, 0x04u, 0xA3u, 0xD4u, 0x75u, 0xB7u, 0x00u, 0xC3u
     };
 
-    g_svFrameDetourInstalled = guard.VerifyAndDetour(
+    g_svFrameDetourInstalled = g_snapshotPatchGuard.VerifyAndDetour(
         "SV_CheckPaused", kSvCheckPausedAddr, kExpSvCheckPaused, sizeof(kExpSvCheckPaused),
         reinterpret_cast<void*>(&hk_SV_CheckPaused), reinterpret_cast<void**>(&SV_CheckPaused_o));
 
@@ -672,6 +736,16 @@ void SE_InstallSnapshotHooks() {
         g_frameInternalVerified ? 1 : 0,
         g_poseHelpersVerified ? 1 : 0,
         g_rngHelpersVerified ? 1 : 0);
+}
+
+void SE_UninstallSnapshotHooks() {
+    se::snapshot::ResetAll();
+    if (!g_snapshotHooksInstalled) return;
+    g_snapshotPatchGuard.RevertAll();
+    SV_CheckPaused_o = nullptr;
+    g_svFrameDetourInstalled = false;
+    g_snapshotHooksInstalled = false;
+    se::log::Info("snapshot", "hooks uninstalled and snapshot state reset");
 }
 
 void SE_RegisterSnapshotBuiltins() {

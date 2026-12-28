@@ -17,6 +17,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -554,10 +556,38 @@ void DispatchReassembledServerToClient(const se::net::ReassembledMessage& msg) {
 // VM Parameter Reading Helpers
 // =========================================================================
 
+int SafeFloatToInt(float v, int fallback = 0, int minVal = INT_MIN, int maxVal = INT_MAX) {
+    if (!std::isfinite(v)) return fallback;
+    const double d = static_cast<double>(v);
+    if (d <= static_cast<double>(minVal)) return minVal;
+    if (d >= static_cast<double>(maxVal)) return maxVal;
+    return static_cast<int>(d);
+}
+
+bool IsStringType(int t) {
+    return t == se::vm::kVarString || t == se::vm::kVarIString;
+}
+
+bool TryGetStringParam(scriptInstance_t inst, unsigned int idx, const char*& outStr) {
+    outStr = nullptr;
+    if (se::vm::GetNumParam(inst) <= idx) return false;
+    if (!IsStringType(se::vm::GetType(idx, inst))) return false;
+    outStr = se::vm::GetString(idx, inst);
+    return outStr != nullptr;
+}
+
+bool IsEntityInUse(int entnum) {
+    if (entnum < 0 || entnum >= MAX_GENTITIES) return false;
+    return reinterpret_cast<const std::uint8_t*>(&g_entities[entnum])[0xDDu] != 0u;
+}
+
 float ReadNumArg(scriptInstance_t inst, unsigned int idx, float defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
+    if (t == se::vm::kVarFloat) {
+        const float f = se::vm::GetFloat(idx, inst);
+        return std::isfinite(f) ? f : defVal;
+    }
     if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
     return defVal;
 }
@@ -566,7 +596,7 @@ int ReadIntArg(scriptInstance_t inst, unsigned int idx, int defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), defVal);
     return defVal;
 }
 
@@ -574,7 +604,13 @@ void ReadColorVecAndAlpha(scriptInstance_t inst, unsigned int vecIdx, unsigned i
     outRgba[0] = outRgba[1] = outRgba[2] = 1.0f;
     outRgba[3] = 1.0f;
     if (se::vm::GetNumParam(inst) > vecIdx && se::vm::GetType(vecIdx, inst) == se::vm::kVarVector) {
-        se::vm::GetVector(vecIdx, outRgba, inst);
+        float tmp[3]{};
+        se::vm::GetVector(vecIdx, tmp, inst);
+        if (std::isfinite(tmp[0]) && std::isfinite(tmp[1]) && std::isfinite(tmp[2])) {
+            outRgba[0] = tmp[0];
+            outRgba[1] = tmp[1];
+            outRgba[2] = tmp[2];
+        }
     }
     outRgba[3] = ReadNumArg(inst, alphaIdx, 1.0f);
 }
@@ -588,9 +624,14 @@ int ReadClientNumArg(scriptInstance_t inst, unsigned int idx, bool allowDefaultZ
         return se::vm::GetInt(idx, inst);
     }
     if (t == se::vm::kVarPointer && inst == SCRIPTINSTANCE_SERVER) {
-        const scr_entref_t ref = se::vm::GetEntityRef(idx, inst);
-        if (ref.classnum == 0u && ref.entnum < MAX_GENTITIES) {
-            return static_cast<int>(ref.entnum);
+        const unsigned int objId = se::vm::GetObject(idx, inst);
+        if (objId != 0u && se::vm::GetObjectType(inst, objId) == se::vm::kObjTypeEntity) {
+            const scr_entref_t ref = se::vm::GetEntityRef(idx, inst);
+            if (ref.classnum == 0u && ref.entnum < MAX_GENTITIES &&
+                IsEntityInUse(static_cast<int>(ref.entnum)) &&
+                g_entities[ref.entnum].client != nullptr) {
+                return static_cast<int>(ref.entnum);
+            }
         }
     }
     return -1;
@@ -600,6 +641,7 @@ bool ValidatePlayerEntRef(scr_entref_t entref, int& outClientNum) {
     if (entref.classnum != 0u) return false;
     const int cnum = static_cast<int>(entref.entnum);
     if (cnum < 0 || cnum >= QueryMaxClients()) return false;
+    if (!IsEntityInUse(cnum) || g_entities[cnum].client == nullptr) return false;
     outClientNum = cnum;
     return true;
 }
@@ -609,48 +651,54 @@ bool ValidatePlayerEntRef(scr_entref_t entref, int& outClientNum) {
 // =========================================================================
 
 void __cdecl GScr_SE_SendToClientLarge() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 3) {
+    const char* channel = nullptr;
+    const char* payload = nullptr;
+    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 3 ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 1, channel) ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 2, payload)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
     const int clientNum = ReadClientNumArg(SCRIPTINSTANCE_SERVER, 0);
-    const char* channel = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    const char* payload = se::vm::GetString(2, SCRIPTINSTANCE_SERVER);
-    const bool ok = (clientNum >= 0) && SendLargeToClientInternal(clientNum, channel ? channel : "", payload ? payload : "");
+    const bool ok = (clientNum >= 0) && SendLargeToClientInternal(clientNum, channel, payload);
     se::vm::AddBool(ok, SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl Method_SE_SendToClientLarge(scr_entref_t entref) {
     int clientNum = -1;
-    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    const char* channel = nullptr;
+    const char* payload = nullptr;
+    if (!ValidatePlayerEntRef(entref, clientNum) ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, channel) ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 1, payload)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* channel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* payload = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    const bool ok = SendLargeToClientInternal(clientNum, channel ? channel : "", payload ? payload : "");
+    const bool ok = SendLargeToClientInternal(clientNum, channel, payload);
     se::vm::AddBool(ok, SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl GScr_SE_BroadcastToClientsLarge() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
+    const char* channel = nullptr;
+    const char* payload = nullptr;
+    if (!TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, channel) ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 1, payload)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* channel = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* payload = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    const bool ok = SendLargeToClientInternal(-1, channel ? channel : "", payload ? payload : "");
+    const bool ok = SendLargeToClientInternal(-1, channel, payload);
     se::vm::AddBool(ok, SCRIPTINSTANCE_SERVER);
 }
 
 void __cdecl CScr_SE_SendToServerLarge() {
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_CLIENT) < 2) {
+    const char* channel = nullptr;
+    const char* payload = nullptr;
+    if (!TryGetStringParam(SCRIPTINSTANCE_CLIENT, 0, channel) ||
+        !TryGetStringParam(SCRIPTINSTANCE_CLIENT, 1, payload)) {
         se::vm::AddBool(false, SCRIPTINSTANCE_CLIENT);
         return;
     }
-    const char* channel = se::vm::GetString(0, SCRIPTINSTANCE_CLIENT);
-    const char* payload = se::vm::GetString(1, SCRIPTINSTANCE_CLIENT);
-    const bool ok = SendLargeToServerInternal(channel ? channel : "", payload ? payload : "");
+    const bool ok = SendLargeToServerInternal(channel, payload);
     se::vm::AddBool(ok, SCRIPTINSTANCE_CLIENT);
 }
 
@@ -695,12 +743,9 @@ void __cdecl CScr_SE_IsHost() {
 
 void __cdecl Method_Player_SE_OverlayRect(scr_entref_t entref) {
     int clientNum = -1;
-    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 7) {
-        se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const char* id = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    if (!id || !*id) {
+    const char* id = nullptr;
+    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 7 ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, id) || !*id) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -718,13 +763,11 @@ void __cdecl Method_Player_SE_OverlayRect(scr_entref_t entref) {
 
 void __cdecl Method_Player_SE_OverlayText(scr_entref_t entref) {
     int clientNum = -1;
-    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 7) {
-        se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const char* id = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* text = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    if (!id || !*id || !text) {
+    const char* id = nullptr;
+    const char* text = nullptr;
+    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 7 ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, id) || !*id ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 1, text)) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -737,13 +780,10 @@ void __cdecl Method_Player_SE_OverlayText(scr_entref_t entref) {
     cmd.fontScale = ReadNumArg(SCRIPTINSTANCE_SERVER, 4, 1.0f);
     ReadColorVecAndAlpha(SCRIPTINSTANCE_SERVER, 5, 6, cmd.color);
     cmd.align = 0;
-    if (se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) >= 8 &&
-        se::vm::GetType(7, SCRIPTINSTANCE_SERVER) == se::vm::kVarString) {
-        const char* a = se::vm::GetString(7, SCRIPTINSTANCE_SERVER);
-        if (a) {
-            if (_stricmp(a, "center") == 0) cmd.align = 1;
-            else if (_stricmp(a, "right") == 0) cmd.align = 2;
-        }
+    const char* a = nullptr;
+    if (TryGetStringParam(SCRIPTINSTANCE_SERVER, 7, a)) {
+        if (_stricmp(a, "center") == 0) cmd.align = 1;
+        else if (_stricmp(a, "right") == 0) cmd.align = 2;
     }
     cmd.zOrder = ReadIntArg(SCRIPTINSTANCE_SERVER, 8, 0);
     se::vm::AddInt(DispatchOrApplyGfxForClient(clientNum, cmd) ? 1 : 0, SCRIPTINSTANCE_SERVER);
@@ -751,12 +791,9 @@ void __cdecl Method_Player_SE_OverlayText(scr_entref_t entref) {
 
 void __cdecl Method_Player_SE_OverlayBar(scr_entref_t entref) {
     int clientNum = -1;
-    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 9) {
-        se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const char* id = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    if (!id || !*id) {
+    const char* id = nullptr;
+    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 9 ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, id) || !*id) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -776,13 +813,11 @@ void __cdecl Method_Player_SE_OverlayBar(scr_entref_t entref) {
 
 void __cdecl Method_Player_SE_OverlayImage(scr_entref_t entref) {
     int clientNum = -1;
-    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 7) {
-        se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const char* id = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* relPath = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    if (!id || !*id || !relPath || !*relPath) {
+    const char* id = nullptr;
+    const char* relPath = nullptr;
+    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 7 ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, id) || !*id ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 1, relPath) || !*relPath) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -801,12 +836,9 @@ void __cdecl Method_Player_SE_OverlayImage(scr_entref_t entref) {
 
 void __cdecl Method_Player_SE_OverlayRemove(scr_entref_t entref) {
     int clientNum = -1;
-    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 1) {
-        se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const char* id = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    if (!id || !*id) {
+    const char* id = nullptr;
+    if (!ValidatePlayerEntRef(entref, clientNum) ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, id) || !*id) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -829,13 +861,11 @@ void __cdecl Method_Player_SE_OverlayClear(scr_entref_t entref) {
 
 void __cdecl Method_Player_SE_UI_CreateWindow(scr_entref_t entref) {
     int clientNum = -1;
-    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 6) {
-        se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const char* id = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    const char* title = se::vm::GetString(1, SCRIPTINSTANCE_SERVER);
-    if (!id || !*id || !title) {
+    const char* id = nullptr;
+    const char* title = nullptr;
+    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 6 ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, id) || !*id ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 1, title)) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -853,12 +883,9 @@ void __cdecl Method_Player_SE_UI_CreateWindow(scr_entref_t entref) {
 
 void __cdecl Method_Player_SE_UI_SetVisible(scr_entref_t entref) {
     int clientNum = -1;
-    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
-        se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const char* id = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    if (!id || !*id) {
+    const char* id = nullptr;
+    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2 ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, id) || !*id) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -871,12 +898,9 @@ void __cdecl Method_Player_SE_UI_SetVisible(scr_entref_t entref) {
 
 void __cdecl Method_Player_SE_SetShaderEnabled(scr_entref_t entref) {
     int clientNum = -1;
-    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
-        se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const char* id = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    if (!id || !*id) {
+    const char* id = nullptr;
+    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2 ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, id) || !*id) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -889,12 +913,9 @@ void __cdecl Method_Player_SE_SetShaderEnabled(scr_entref_t entref) {
 
 void __cdecl Method_Player_SE_SetShaderParam(scr_entref_t entref) {
     int clientNum = -1;
-    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 6) {
-        se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const char* id = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    if (!id || !*id) {
+    const char* id = nullptr;
+    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 6 ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, id) || !*id) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
@@ -911,12 +932,9 @@ void __cdecl Method_Player_SE_SetShaderParam(scr_entref_t entref) {
 
 void __cdecl Method_Player_SE_SetStockHudHidden(scr_entref_t entref) {
     int clientNum = -1;
-    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2) {
-        se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
-        return;
-    }
-    const char* comp = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
-    if (!comp || !*comp) {
+    const char* comp = nullptr;
+    if (!ValidatePlayerEntRef(entref, clientNum) || se::vm::GetNumParam(SCRIPTINSTANCE_SERVER) < 2 ||
+        !TryGetStringParam(SCRIPTINSTANCE_SERVER, 0, comp) || !*comp) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }

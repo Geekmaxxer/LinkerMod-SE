@@ -35,6 +35,8 @@
 #include "../se_core/se_script_detours.hpp"
 
 #include <array>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -87,6 +89,14 @@ struct ScopedDepth {
 
 bool IsCancelReturn(const se::vm::SavedValue& ret) {
     return ret.valid && ret.type == se::vm::kVarInteger && ret.u.intValue == 0;
+}
+
+int SafeFloatToInt(float v, int fallback = 0, int minVal = INT_MIN, int maxVal = INT_MAX) {
+    if (!std::isfinite(v)) return fallback;
+    const double d = static_cast<double>(v);
+    if (d <= static_cast<double>(minVal)) return minVal;
+    if (d >= static_cast<double>(maxVal)) return maxVal;
+    return static_cast<int>(d);
 }
 
 std::string FormatDvarCurrentValue(const dvar_s* d) {
@@ -157,16 +167,16 @@ void __cdecl hk_Scr_ShutdownSystem(scriptInstance_t inst, unsigned int sys, int 
         SE_ShutdownStdlib(inst);
         SE_ShutdownRender(inst);
         SE_ShutdownInput(inst);
-        SE_ShutdownAudio(inst);
-        SE_ShutdownAudioV3();
         SE_ShutdownGamepad();
         SE_ShutdownGameplay(inst);
         SE_ShutdownWorld(inst);
-        SE_ShutdownCoop(inst);
         SE_ShutdownAssetsV3(inst);
     }
 
     if (inst == SCRIPTINSTANCE_SERVER || inst == SCRIPTINSTANCE_CLIENT) {
+        SE_ShutdownCoop(inst);
+        SE_ShutdownAudio(inst);
+        SE_ShutdownAudioV3();
         SE_ShutdownClientEnts(inst);
         SE_ShutdownVmUtils(inst);
         SE_ShutdownRenderV3(inst);
@@ -240,7 +250,7 @@ void __cdecl hk_G_Damage(gentity_s* targ, gentity_s* inflictor, gentity_s* attac
         (mod == 4 || mod == 5 || mod == 6 || mod == 7 || mod == 14)) {
         const auto mods = se::gameplay::GetCombinedCustomPerkModifiers(static_cast<unsigned char>(targ->client->ps.clientNum));
         if (mods.explosiveDamageScale != 1.0f) {
-            damage = static_cast<int>(static_cast<float>(damage) * mods.explosiveDamageScale);
+            damage = SafeFloatToInt(static_cast<float>(damage) * mods.explosiveDamageScale, damage, 0, INT_MAX);
             if (damage <= 0) {
                 return;
             }
@@ -300,7 +310,7 @@ void __cdecl hk_G_Damage(gentity_s* targ, gentity_s* inflictor, gentity_s* attac
                             return; // Cancelled by callback
                         }
                     } else if (ret.type == se::vm::kVarFloat) {
-                        damage = static_cast<int>(ret.u.floatValue);
+                        damage = SafeFloatToInt(ret.u.floatValue, damage, 0, INT_MAX);
                         se::vm::ReleaseSavedValue(ret, SCRIPTINSTANCE_SERVER);
                         if (damage <= 0) {
                             return; // Cancelled by callback
@@ -573,6 +583,16 @@ void SE_NotifyMantleEvent(gentity_s* player, bool started, const float* startPos
 
 bool SE_SendNetMessageToClient(int clientNum, const char* channel, const char* payload) {
     if (!channel || !se::events::ValidateChannelName(channel)) return false;
+    if (clientNum != -1) {
+        int maxClients = 4;
+        if (com_maxclients != nullptr && com_maxclients->current.integer >= 1) {
+            maxClients = com_maxclients->current.integer;
+            if (maxClients > 4) maxClients = 4;
+        }
+        if (clientNum < 0 || clientNum >= maxClients) {
+            return false;
+        }
+    }
     std::string escaped;
     if (!se::events::EscapeNetPayload(payload ? payload : "", escaped, 440u)) {
         return false;

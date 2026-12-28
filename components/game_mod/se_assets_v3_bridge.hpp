@@ -23,4 +23,5 @@ void SE_AssetsV3OnDeviceReset();
 // Renders queued SE_DrawFontText screen-space overlays using rasterized stb_truetype atlases.
 // Lock-free atomic fast-path returns immediately with zero overhead when no text is active.
 bool SE_AssetsV3HasFontOverlays() noexcept;
+bool SE_AssetsV3HasPendingCleanup();
 void SE_AssetsV3RenderFontOverlays(IDirect3DDevice9* dev);

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -42,6 +43,11 @@ namespace {
 constexpr int kNavMeshSetMagic = ('M' << 24) | ('S' << 16) | ('E' << 8) | 'T';
 constexpr int kNavMeshSetVersion = 1;
 constexpr int kMaxLoadedTiles = 4096;
+constexpr int kMaxLoadedPolys = 65536;
+constexpr int kMaxTileVerts = 65536;
+constexpr unsigned int kMaxDetourTilePolyBits = 22u;
+constexpr float kMaxGridSpanPerAxis = 1.0e6f;
+constexpr float kMaxGridWorldCoord = 1.0e6f;
 constexpr std::size_t kMaxObstacleIdLen = 128u;
 constexpr float kDefaultHalfExtentsDt[3] = { 128.0f, 128.0f, 128.0f };
 constexpr float kDefaultWalkableHeight = 72.0f;
@@ -125,6 +131,53 @@ bool IsFiniteVec3(const float v[3]) noexcept {
            std::isfinite(v[2]);
 }
 
+bool IsReasonableWorldVec3(const float v[3]) noexcept {
+    return IsFiniteVec3(v) &&
+           std::fabs(v[0]) <= kMaxGridWorldCoord &&
+           std::fabs(v[1]) <= kMaxGridWorldCoord &&
+           std::fabs(v[2]) <= kMaxGridWorldCoord;
+}
+
+bool IsQueryBoxSafeForMesh(const dtNavMesh* mesh, const float center[3], const float ext[3]) noexcept {
+    if (!mesh || !IsFiniteVec3(center) || !IsFiniteVec3(ext)) {
+        return false;
+    }
+    const dtNavMeshParams* params = mesh->getParams();
+    if (!params ||
+        !std::isfinite(params->tileWidth) || params->tileWidth <= 0.0f ||
+        !std::isfinite(params->tileHeight) || params->tileHeight <= 0.0f ||
+        !IsFiniteVec3(params->orig)) {
+        return false;
+    }
+    constexpr double kMaxTileIndexAbs = 1048576.0;
+    constexpr double kMaxTileScanSpan = 1024.0;
+    const double minX = static_cast<double>(center[0]) - static_cast<double>(ext[0]);
+    const double maxX = static_cast<double>(center[0]) + static_cast<double>(ext[0]);
+    const double minZ = static_cast<double>(center[2]) - static_cast<double>(ext[2]);
+    const double maxZ = static_cast<double>(center[2]) + static_cast<double>(ext[2]);
+    const double origX = static_cast<double>(params->orig[0]);
+    const double origZ = static_cast<double>(params->orig[2]);
+    const double tw = static_cast<double>(params->tileWidth);
+    const double th = static_cast<double>(params->tileHeight);
+
+    const double tx0 = (minX - origX) / tw;
+    const double tx1 = (maxX - origX) / tw;
+    const double ty0 = (minZ - origZ) / th;
+    const double ty1 = (maxZ - origZ) / th;
+    if (!std::isfinite(tx0) || !std::isfinite(tx1) ||
+        !std::isfinite(ty0) || !std::isfinite(ty1)) {
+        return false;
+    }
+    if (std::fabs(tx0) > kMaxTileIndexAbs || std::fabs(tx1) > kMaxTileIndexAbs ||
+        std::fabs(ty0) > kMaxTileIndexAbs || std::fabs(ty1) > kMaxTileIndexAbs) {
+        return false;
+    }
+    if ((tx1 - tx0) > kMaxTileScanSpan || (ty1 - ty0) > kMaxTileScanSpan) {
+        return false;
+    }
+    return true;
+}
+
 bool HasAllowedNavExt(std::string_view relPath) {
     const auto dot = relPath.rfind('.');
     if (dot == std::string_view::npos) return false;
@@ -145,21 +198,31 @@ bool ValidateTileBuffer(const unsigned char* data, int dataSize) {
     if (hdr.magic != DT_NAVMESH_MAGIC || hdr.version != DT_NAVMESH_VERSION) {
         return false;
     }
-    if (hdr.polyCount <= 0 || hdr.polyCount > 1048576 ||
-        hdr.vertCount < 3 || hdr.vertCount > 1048576 ||
-        hdr.maxLinkCount < 0 || hdr.maxLinkCount > 4194304) {
+    if (hdr.polyCount <= 0 || hdr.polyCount > kMaxLoadedPolys ||
+        hdr.vertCount < 3 || hdr.vertCount > kMaxTileVerts ||
+        hdr.maxLinkCount <= 0 || hdr.maxLinkCount > 4194304) {
         return false;
     }
-    if (hdr.detailMeshCount < 0 || hdr.detailMeshCount > 1048576 ||
+    if (hdr.detailMeshCount < 0 || hdr.detailMeshCount > hdr.polyCount ||
         hdr.detailVertCount < 0 || hdr.detailVertCount > 1048576 ||
         hdr.detailTriCount < 0 || hdr.detailTriCount > 4194304) {
         return false;
     }
     if (hdr.bvNodeCount < 0 || hdr.bvNodeCount > 2097152 ||
-        hdr.offMeshConCount < 0 || hdr.offMeshConCount > 65536) {
+        hdr.offMeshConCount < 0 || hdr.offMeshConCount > 65536 ||
+        hdr.offMeshBase < 0 || hdr.offMeshBase > hdr.polyCount) {
         return false;
     }
-    if (!IsFiniteVec3(hdr.bmin) || !IsFiniteVec3(hdr.bmax)) {
+    if (!IsFiniteVec3(hdr.bmin) || !IsFiniteVec3(hdr.bmax) ||
+        !std::isfinite(hdr.walkableHeight) || !std::isfinite(hdr.walkableRadius) ||
+        !std::isfinite(hdr.walkableClimb) || !std::isfinite(hdr.bvQuantFactor)) {
+        return false;
+    }
+    const float spanX = hdr.bmax[0] - hdr.bmin[0];
+    const float spanY = hdr.bmax[1] - hdr.bmin[1];
+    const float spanZ = hdr.bmax[2] - hdr.bmin[2];
+    if (!std::isfinite(spanX) || !std::isfinite(spanY) || !std::isfinite(spanZ) ||
+        spanX <= 0.0f || spanY < 0.0f || spanZ <= 0.0f) {
         return false;
     }
 
@@ -178,10 +241,127 @@ bool ValidateTileBuffer(const unsigned char* data, int dataSize) {
     const std::uint64_t bvTreeSize = align4(sizeof(dtBVNode) * static_cast<std::uint64_t>(hdr.bvNodeCount));
     const std::uint64_t offMeshSize = align4(sizeof(dtOffMeshConnection) * static_cast<std::uint64_t>(hdr.offMeshConCount));
 
-    const std::uint64_t minRequired = headerSize + vertsSize + polysSize + linksSize +
-                                      detailMeshesSize + detailVertsSize + detailTrisSize +
-                                      bvTreeSize + offMeshSize;
-    return minRequired <= static_cast<std::uint64_t>(dataSize);
+    const std::uint64_t vertsOff = headerSize;
+    const std::uint64_t polysOff = vertsOff + vertsSize;
+    const std::uint64_t linksOff = polysOff + polysSize;
+    const std::uint64_t detailMeshesOff = linksOff + linksSize;
+    const std::uint64_t detailVertsOff = detailMeshesOff + detailMeshesSize;
+    const std::uint64_t detailTrisOff = detailVertsOff + detailVertsSize;
+    const std::uint64_t bvTreeOff = detailTrisOff + detailTrisSize;
+    const std::uint64_t offMeshOff = bvTreeOff + bvTreeSize;
+    const std::uint64_t minRequired = offMeshOff + offMeshSize;
+    if (minRequired > static_cast<std::uint64_t>(dataSize)) {
+        return false;
+    }
+
+    // 1. Verify all tile vertices are finite.
+    const std::size_t totalVertFloats = static_cast<std::size_t>(hdr.vertCount) * 3u;
+    for (std::size_t i = 0u; i < totalVertFloats; ++i) {
+        float coord = 0.0f;
+        std::memcpy(&coord, data + static_cast<std::size_t>(vertsOff) + i * sizeof(float), sizeof(float));
+        if (!std::isfinite(coord)) {
+            return false;
+        }
+    }
+
+    // 2. Verify all detail vertices are finite.
+    const std::size_t totalDetailVertFloats = static_cast<std::size_t>(hdr.detailVertCount) * 3u;
+    for (std::size_t i = 0u; i < totalDetailVertFloats; ++i) {
+        float coord = 0.0f;
+        std::memcpy(&coord, data + static_cast<std::size_t>(detailVertsOff) + i * sizeof(float), sizeof(float));
+        if (!std::isfinite(coord)) {
+            return false;
+        }
+    }
+
+    // 3. Verify every polygon's vertCount, vertex indices, internal neighbor indices,
+    //    and ground polygon detail-mesh coverage.
+    for (int pi = 0; pi < hdr.polyCount; ++pi) {
+        dtPoly poly{};
+        std::memcpy(&poly, data + static_cast<std::size_t>(polysOff) + static_cast<std::size_t>(pi) * sizeof(dtPoly), sizeof(dtPoly));
+        const unsigned char ptype = poly.getType();
+        if (poly.vertCount < 2 || poly.vertCount > DT_VERTS_PER_POLYGON) {
+            return false;
+        }
+        if (ptype == DT_POLYTYPE_GROUND) {
+            if (poly.vertCount < 3 || pi >= hdr.detailMeshCount) {
+                return false;
+            }
+        }
+        for (int k = 0; k < static_cast<int>(poly.vertCount); ++k) {
+            if (static_cast<int>(poly.verts[k]) >= hdr.vertCount) {
+                return false;
+            }
+            const unsigned short nei = poly.neis[k];
+            if (nei != 0u && (nei & DT_EXT_LINK) == 0u) {
+                if (static_cast<int>(nei - 1u) >= hdr.polyCount) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 4. Verify detailMeshes ranges and detail triangle vertex indices.
+    for (int di = 0; di < hdr.detailMeshCount; ++di) {
+        dtPolyDetail pd{};
+        std::memcpy(&pd, data + static_cast<std::size_t>(detailMeshesOff) + static_cast<std::size_t>(di) * sizeof(dtPolyDetail), sizeof(dtPolyDetail));
+        const std::uint64_t vertEnd = static_cast<std::uint64_t>(pd.vertBase) + static_cast<std::uint64_t>(pd.vertCount);
+        const std::uint64_t triEnd = static_cast<std::uint64_t>(pd.triBase) + static_cast<std::uint64_t>(pd.triCount);
+        if (vertEnd > static_cast<std::uint64_t>(hdr.detailVertCount) ||
+            triEnd > static_cast<std::uint64_t>(hdr.detailTriCount)) {
+            return false;
+        }
+
+        dtPoly poly{};
+        std::memcpy(&poly, data + static_cast<std::size_t>(polysOff) + static_cast<std::size_t>(di) * sizeof(dtPoly), sizeof(dtPoly));
+        for (unsigned int ti = 0u; ti < static_cast<unsigned int>(pd.triCount); ++ti) {
+            const std::size_t triOff = static_cast<std::size_t>(detailTrisOff) +
+                                       (static_cast<std::size_t>(pd.triBase) + static_cast<std::size_t>(ti)) * 4u;
+            for (int c = 0; c < 3; ++c) {
+                const unsigned char vIdx = data[triOff + static_cast<std::size_t>(c)];
+                if (vIdx >= poly.vertCount) {
+                    const unsigned int detailLocal = static_cast<unsigned int>(vIdx - poly.vertCount);
+                    if (detailLocal >= static_cast<unsigned int>(pd.vertCount)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Verify BVH tree leaf indices and negative escape jumps.
+    for (int bi = 0; bi < hdr.bvNodeCount; ++bi) {
+        dtBVNode node{};
+        std::memcpy(&node, data + static_cast<std::size_t>(bvTreeOff) + static_cast<std::size_t>(bi) * sizeof(dtBVNode), sizeof(dtBVNode));
+        if (node.i >= 0) {
+            if (node.i >= hdr.polyCount) {
+                return false;
+            }
+        } else {
+            if (node.i == std::numeric_limits<int>::min()) {
+                return false;
+            }
+            const std::int64_t escape = -static_cast<std::int64_t>(node.i);
+            if (escape <= 0 || static_cast<std::int64_t>(bi) + escape > static_cast<std::int64_t>(hdr.bvNodeCount)) {
+                return false;
+            }
+        }
+    }
+
+    // 6. Verify off-mesh connections reference valid polygons and finite positions/radii.
+    for (int oi = 0; oi < hdr.offMeshConCount; ++oi) {
+        dtOffMeshConnection con{};
+        std::memcpy(&con, data + static_cast<std::size_t>(offMeshOff) + static_cast<std::size_t>(oi) * sizeof(dtOffMeshConnection), sizeof(dtOffMeshConnection));
+        if (static_cast<int>(con.poly) >= hdr.polyCount) {
+            return false;
+        }
+        if (!IsFiniteVec3(&con.pos[0]) || !IsFiniteVec3(&con.pos[3]) ||
+            !std::isfinite(con.rad) || con.rad < 0.0f) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void BuildObstacleQuad(ObstacleEntry& obs) {
@@ -244,6 +424,16 @@ void RebuildPolyCacheLocked(NavState& st) {
         for (int pi = 0; pi < polyCount; ++pi) {
             const dtPoly& poly = tile->polys[pi];
             if (poly.vertCount < 2 || poly.vertCount > DT_VERTS_PER_POLYGON) {
+                continue;
+            }
+            bool vertsValid = true;
+            for (int k = 0; k < static_cast<int>(poly.vertCount); ++k) {
+                if (static_cast<int>(poly.verts[k]) >= tile->header->vertCount) {
+                    vertsValid = false;
+                    break;
+                }
+            }
+            if (!vertsValid) {
                 continue;
             }
 
@@ -372,6 +562,12 @@ bool BuildBoxGrid(const float mins[3], const float maxs[3], float cellSize) {
         return false;
     }
 
+    for (int i = 0; i < 3; ++i) {
+        if (std::fabs(mins[i]) > kMaxGridWorldCoord || std::fabs(maxs[i]) > kMaxGridWorldCoord) {
+            return false;
+        }
+    }
+
     const float minX = std::min(mins[0], maxs[0]);
     const float maxX = std::max(mins[0], maxs[0]);
     const float minY = std::min(mins[1], maxs[1]);
@@ -381,7 +577,10 @@ bool BuildBoxGrid(const float mins[3], const float maxs[3], float cellSize) {
 
     const float spanX = maxX - minX;
     const float spanY = maxY - minY;
-    if (spanX <= 0.0f || spanY <= 0.0f) {
+    const float spanZ = maxZ - minZ;
+    if (!std::isfinite(spanX) || !std::isfinite(spanY) || !std::isfinite(spanZ) ||
+        spanX <= 0.0f || spanY <= 0.0f || spanZ < 0.0f ||
+        spanX > kMaxGridSpanPerAxis || spanY > kMaxGridSpanPerAxis || spanZ > kMaxGridSpanPerAxis) {
         return false;
     }
 
@@ -390,11 +589,17 @@ bool BuildBoxGrid(const float mins[3], const float maxs[3], float cellSize) {
     if (maxSpan / cs > static_cast<float>(kMaxGridDim)) {
         cs = maxSpan / static_cast<float>(kMaxGridDim);
     }
+    if (!std::isfinite(cs) || cs <= 0.0f) {
+        return false;
+    }
 
-    int nx = static_cast<int>(std::ceil((spanX / cs) - 1e-4f));
-    int nz = static_cast<int>(std::ceil((spanY / cs) - 1e-4f));
-    nx = std::clamp(nx, 1, kMaxGridDim);
-    nz = std::clamp(nz, 1, kMaxGridDim);
+    const float colsF = std::ceil((spanX / cs) - 1e-4f);
+    const float rowsF = std::ceil((spanY / cs) - 1e-4f);
+    if (!std::isfinite(colsF) || !std::isfinite(rowsF)) {
+        return false;
+    }
+    const int nx = static_cast<int>(std::clamp(colsF, 1.0f, static_cast<float>(kMaxGridDim)));
+    const int nz = static_cast<int>(std::clamp(rowsF, 1.0f, static_cast<float>(kMaxGridDim)));
 
     constexpr int kNvp = 4;
     constexpr unsigned short kNullIdx = 0xFFFFu;
@@ -556,12 +761,22 @@ bool LoadMeshFile(const std::filesystem::path& sandboxRoot,
         std::memcpy(&setHdr, bytes.data(), sizeof(NavMeshSetHeader));
         if (setHdr.version != kNavMeshSetVersion ||
             setHdr.numTiles <= 0 || setHdr.numTiles > kMaxLoadedTiles ||
-            setHdr.params.maxTiles <= 0 || setHdr.params.maxPolys <= 0 ||
+            setHdr.params.maxTiles <= 0 || setHdr.params.maxTiles > kMaxLoadedTiles ||
+            setHdr.numTiles > setHdr.params.maxTiles ||
+            setHdr.params.maxPolys <= 0 || setHdr.params.maxPolys > kMaxLoadedPolys ||
             !IsFiniteVec3(setHdr.params.orig) ||
-            !std::isfinite(setHdr.params.tileWidth) ||
-            !std::isfinite(setHdr.params.tileHeight)) {
+            !std::isfinite(setHdr.params.tileWidth) || setHdr.params.tileWidth <= 0.0f ||
+            !std::isfinite(setHdr.params.tileHeight) || setHdr.params.tileHeight <= 0.0f) {
             dtFreeNavMesh(mesh);
             if (outError) *outError = "invalid MSET header parameters";
+            return false;
+        }
+
+        const unsigned int tileBits = dtIlog2(dtNextPow2(static_cast<unsigned int>(setHdr.params.maxTiles)));
+        const unsigned int polyBits = dtIlog2(dtNextPow2(static_cast<unsigned int>(setHdr.params.maxPolys)));
+        if (tileBits + polyBits > kMaxDetourTilePolyBits) {
+            dtFreeNavMesh(mesh);
+            if (outError) *outError = "MSET tileBits + polyBits exceeds Detour 22-bit budget";
             return false;
         }
 
@@ -787,7 +1002,7 @@ bool AddObstacle(std::string_view id, const float mins[3], const float maxs[3]) 
     if (id.empty() || id.size() > kMaxObstacleIdLen) {
         return false;
     }
-    if (!IsFiniteVec3(mins) || !IsFiniteVec3(maxs)) {
+    if (!IsReasonableWorldVec3(mins) || !IsReasonableWorldVec3(maxs)) {
         return false;
     }
 
@@ -859,7 +1074,7 @@ bool FindPath(const float start[3],
               std::uint16_t includeFlags) {
     outWaypoints.clear();
     if (!IsLoaded()) return false;
-    if (!IsFiniteVec3(start) || !IsFiniteVec3(end)) return false;
+    if (!IsReasonableWorldVec3(start) || !IsReasonableWorldVec3(end)) return false;
 
     const std::uint16_t effectiveInclude = static_cast<std::uint16_t>(includeFlags & ~SE_NAV_FLAG_BLOCKED);
     if (effectiveInclude == 0u) return false;
@@ -872,6 +1087,10 @@ bool FindPath(const float start[3],
     auto& st = State();
     std::lock_guard<std::mutex> lock(st.mutex);
     if (!st.navMesh || !st.navQuery) return false;
+    if (!IsQueryBoxSafeForMesh(st.navMesh, dtStart, kDefaultHalfExtentsDt) ||
+        !IsQueryBoxSafeForMesh(st.navMesh, dtEnd, kDefaultHalfExtentsDt)) {
+        return false;
+    }
 
     dtQueryFilter filter;
     filter.setIncludeFlags(effectiveInclude);
@@ -978,7 +1197,7 @@ bool Raycast(const float start[3],
         outResult.hitPos = NavVec3{ end[0], end[1], end[2] };
     }
     if (!IsLoaded()) return false;
-    if (!IsFiniteVec3(start) || !IsFiniteVec3(end)) return false;
+    if (!IsReasonableWorldVec3(start) || !IsReasonableWorldVec3(end)) return false;
 
     const std::uint16_t effectiveInclude = static_cast<std::uint16_t>(includeFlags & ~SE_NAV_FLAG_BLOCKED);
     if (effectiveInclude == 0u) return false;
@@ -991,6 +1210,9 @@ bool Raycast(const float start[3],
     auto& st = State();
     std::lock_guard<std::mutex> lock(st.mutex);
     if (!st.navMesh || !st.navQuery) return false;
+    if (!IsQueryBoxSafeForMesh(st.navMesh, dtStart, kDefaultHalfExtentsDt)) {
+        return false;
+    }
 
     dtQueryFilter filter;
     filter.setIncludeFlags(effectiveInclude);
@@ -1044,7 +1266,7 @@ bool FindNearestPoint(const float pos[3],
                       std::uint16_t includeFlags) {
     outPoint = NavVec3{};
     if (!IsLoaded()) return false;
-    if (!IsFiniteVec3(pos)) return false;
+    if (!IsReasonableWorldVec3(pos)) return false;
 
     const std::uint16_t effectiveInclude = static_cast<std::uint16_t>(includeFlags & ~SE_NAV_FLAG_BLOCKED);
     if (effectiveInclude == 0u) return false;
@@ -1057,9 +1279,10 @@ bool FindNearestPoint(const float pos[3],
         if (!IsFiniteVec3(extents)) return false;
         float rawExt[3]{};
         Bo1ToDetour(extents, rawExt);
-        dtExt[0] = std::fabs(rawExt[0]);
-        dtExt[1] = std::fabs(rawExt[1]);
-        dtExt[2] = std::fabs(rawExt[2]);
+        constexpr float kMaxQueryExtent = 65536.0f;
+        dtExt[0] = std::min(std::fabs(rawExt[0]), kMaxQueryExtent);
+        dtExt[1] = std::min(std::fabs(rawExt[1]), kMaxQueryExtent);
+        dtExt[2] = std::min(std::fabs(rawExt[2]), kMaxQueryExtent);
         if (dtExt[0] <= 0.0f && dtExt[1] <= 0.0f && dtExt[2] <= 0.0f) {
             dtExt[0] = kDefaultHalfExtentsDt[0];
             dtExt[1] = kDefaultHalfExtentsDt[1];
@@ -1070,6 +1293,9 @@ bool FindNearestPoint(const float pos[3],
     auto& st = State();
     std::lock_guard<std::mutex> lock(st.mutex);
     if (!st.navMesh || !st.navQuery) return false;
+    if (!IsQueryBoxSafeForMesh(st.navMesh, dtPos, dtExt)) {
+        return false;
+    }
 
     dtQueryFilter filter;
     filter.setIncludeFlags(effectiveInclude);

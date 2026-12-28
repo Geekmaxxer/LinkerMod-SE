@@ -297,7 +297,9 @@ void AddDeviceResetCallback(DeviceEventCallback fn) {
 void OnDeviceCreated(IDirect3DDevice9* device) {
     if (!device) return;
     IDirect3DDevice9* prev = g_current_device.exchange(device, std::memory_order_acq_rel);
-    const bool recreated = (prev != nullptr && prev != device);
+    // Always treat subsequent device creation as a recreation even if the heap allocator
+    // reused the same IDirect3DDevice9* address (L5-01).
+    const bool recreated = (prev != nullptr);
 
     void** table = *reinterpret_cast<void***>(device);
     if (!table) return;
@@ -309,7 +311,8 @@ void OnDeviceCreated(IDirect3DDevice9* device) {
         }
     }
     if (recreated) {
-        log::Info("render", "D3D9 device recreated prev=%p next=%p", prev, device);
+        log::Info("render", "D3D9 device recreated prev=%p next=%p same_ptr=%d",
+                  prev, device, prev == device ? 1 : 0);
         NotifyDeviceLost(prev);
         NotifyDeviceReset(device);
     }

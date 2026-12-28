@@ -504,7 +504,23 @@ bool MatchesKeyFilter(std::string_view filter, std::string_view key) noexcept {
 std::size_t NetVarStore::VarKeyHash::operator()(const VarKey& k) const noexcept {
     const std::size_t h1 = std::hash<int>{}(k.entNum);
     const std::size_t h2 = std::hash<std::string>{}(k.key);
-    return h1 ^ (h2 + 0x9E3779B97F4A7C15ULL + (h1 << 6u) + (h1 >> 2u));
+    std::size_t golden = 0u;
+    if constexpr (sizeof(std::size_t) >= 8u) {
+        golden = static_cast<std::size_t>(0x9E3779B97F4A7C15ULL);
+    } else {
+        golden = static_cast<std::size_t>(0x9E3779B9u);
+    }
+    return h1 ^ (h2 + golden + (h1 << 6u) + (h1 >> 2u));
+}
+
+void NetVarStore::ResetSnapshotTrackingLocked() noexcept {
+    snapshotInProgress_ = false;
+    snapshotBaseRev_ = 0u;
+    snapshotExpectedPages_ = 0u;
+    snapshotReceivedPages_.clear();
+    snapshotReceivedCount_ = 0u;
+    snapshotInterleavedDeltas_ = 0u;
+    snapshotPendingDeletes_.clear();
 }
 
 void NetVarStore::PruneTombstonesLocked() {
@@ -709,27 +725,68 @@ bool NetVarStore::BuildDeltaPayload(std::uint64_t sinceRevision, std::string& ou
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (stateRevision_ <= sinceRevision) {
+        tombstoneFallbackPages_.clear();
+        tombstoneFallbackSnapRev_ = 0u;
+        tombstoneFallbackExpectedSinceRev_ = 0u;
+        tombstoneFallbackMaxBytes_ = 0u;
+        tombstoneFallbackNextPage_ = 0u;
         return false;
     }
-    if (sinceRevision > 0u && oldestRetainedTombstoneRev_ > sinceRevision) {
-        // Tombstone history wrapped; emit full snapshot instead so client cannot miss deletions.
-        std::uint64_t snapRev = 0u;
-        // Build snapshot directly while holding lock
-        using se::json::JsonValue;
-        JsonValue root = JsonValue::MakeObject();
-        root.SetKey("v", JsonValue::MakeInt(1));
-        root.SetKey("k", JsonValue::MakeString("f"));
-        root.SetKey("r", JsonValue::MakeInt(static_cast<std::int64_t>(stateRevision_)));
-        JsonValue sets = JsonValue::MakeArray();
-        for (const auto& kv : vars_) {
-            sets.arrayVal.push_back(EncodeNetVarTuple(kv.first.entNum, kv.first.key, kv.second.value));
+
+    // Continue emitting paginated snapshot pages if tombstone wrap triggered multi-page fallback.
+    if (!tombstoneFallbackPages_.empty() &&
+        tombstoneFallbackNextPage_ < tombstoneFallbackPages_.size() &&
+        sinceRevision == tombstoneFallbackExpectedSinceRev_ &&
+        maxPayloadBytes == tombstoneFallbackMaxBytes_) {
+        const std::size_t pageIdx = tombstoneFallbackNextPage_++;
+        outPayload = tombstoneFallbackPages_[pageIdx];
+        if (tombstoneFallbackNextPage_ >= tombstoneFallbackPages_.size()) {
+            outNewRevision = tombstoneFallbackSnapRev_;
+            tombstoneFallbackPages_.clear();
+            tombstoneFallbackSnapRev_ = 0u;
+            tombstoneFallbackExpectedSinceRev_ = 0u;
+            tombstoneFallbackMaxBytes_ = 0u;
+            tombstoneFallbackNextPage_ = 0u;
+        } else {
+            const std::uint64_t nextStep =
+                (sinceRevision + 1u < tombstoneFallbackSnapRev_)
+                    ? (sinceRevision + 1u)
+                    : sinceRevision;
+            outNewRevision = nextStep;
+            tombstoneFallbackExpectedSinceRev_ = nextStep;
         }
-        root.SetKey("s", std::move(sets));
-        std::string encoded = se::json::Stringify(root, false);
-        if (encoded.size() > maxPayloadBytes) return false;
-        outPayload = std::move(encoded);
-        snapRev = stateRevision_;
-        outNewRevision = snapRev;
+        return true;
+    }
+
+    // Any other delta request invalidates stale cached fallback pages.
+    tombstoneFallbackPages_.clear();
+    tombstoneFallbackSnapRev_ = 0u;
+    tombstoneFallbackExpectedSinceRev_ = 0u;
+    tombstoneFallbackMaxBytes_ = 0u;
+    tombstoneFallbackNextPage_ = 0u;
+
+    if (sinceRevision > 0u && oldestRetainedTombstoneRev_ > sinceRevision) {
+        // Tombstone history wrapped; emit full snapshot (paginated if > maxPayloadBytes)
+        // so clients cannot miss deletions and BuildDeltaPayload never wedges.
+        std::vector<std::string> pages;
+        std::uint64_t snapRev = 0u;
+        if (!BuildFullSnapshotPagesLocked(pages, snapRev, maxPayloadBytes) || pages.empty()) {
+            return false;
+        }
+        if (pages.size() == 1u) {
+            outPayload = std::move(pages[0]);
+            outNewRevision = snapRev;
+            return true;
+        }
+        outPayload = pages[0];
+        tombstoneFallbackPages_ = std::move(pages);
+        tombstoneFallbackSnapRev_ = snapRev;
+        tombstoneFallbackMaxBytes_ = maxPayloadBytes;
+        tombstoneFallbackNextPage_ = 1u;
+        const std::uint64_t nextStep =
+            (sinceRevision + 1u < snapRev) ? (sinceRevision + 1u) : sinceRevision;
+        tombstoneFallbackExpectedSinceRev_ = nextStep;
+        outNewRevision = nextStep;
         return true;
     }
 
@@ -875,14 +932,13 @@ bool NetVarStore::BuildFullSnapshotPayload(std::string& outPayload,
     return true;
 }
 
-bool NetVarStore::BuildFullSnapshotPages(std::vector<std::string>& outPayloads,
-                                         std::uint64_t& outRevision,
-                                         std::size_t maxPayloadBytes) const {
+bool NetVarStore::BuildFullSnapshotPagesLocked(std::vector<std::string>& outPayloads,
+                                               std::uint64_t& outRevision,
+                                               std::size_t maxPayloadBytes) const {
     outPayloads.clear();
     outRevision = 0u;
     if (maxPayloadBytes < 256u) return false;
 
-    std::lock_guard<std::mutex> lock(mutex_);
     using se::json::JsonValue;
 
     std::vector<const std::pair<const VarKey, VarEntry>*> sorted;
@@ -901,14 +957,19 @@ bool NetVarStore::BuildFullSnapshotPages(std::vector<std::string>& outPayloads,
         root.SetKey("v", JsonValue::MakeInt(1));
         root.SetKey("k", JsonValue::MakeString("f"));
         root.SetKey("r", JsonValue::MakeInt(static_cast<std::int64_t>(stateRevision_)));
+        root.SetKey("p", JsonValue::MakeInt(0));
+        root.SetKey("n", JsonValue::MakeInt(1));
         root.SetKey("s", JsonValue::MakeArray());
-        outPayloads.push_back(se::json::Stringify(root, false));
+        std::string page = se::json::Stringify(root, false);
+        if (page.size() > maxPayloadBytes) return false;
+        outPayloads.push_back(std::move(page));
         return true;
     }
 
-    constexpr std::size_t kEnvelopeOverhead = 80u;
+    // Account for {"v":1,"k":"f","r":...,"p":...,"n":...,"s":[...]}
+    constexpr std::size_t kEnvelopeOverhead = 112u;
+    std::vector<JsonValue> pageSets;
     std::size_t idx = 0u;
-    bool firstPage = true;
     while (idx < sorted.size()) {
         JsonValue sets = JsonValue::MakeArray();
         std::size_t approxBytes = kEnvelopeOverhead;
@@ -928,21 +989,34 @@ bool NetVarStore::BuildFullSnapshotPages(std::vector<std::string>& outPayloads,
             approxBytes += cost;
             ++idx;
         }
+        pageSets.push_back(std::move(sets));
+    }
 
+    const std::size_t totalPages = pageSets.size();
+    outPayloads.reserve(totalPages);
+    for (std::size_t pi = 0u; pi < totalPages; ++pi) {
         JsonValue root = JsonValue::MakeObject();
         root.SetKey("v", JsonValue::MakeInt(1));
-        root.SetKey("k", JsonValue::MakeString(firstPage ? "f" : "c"));
+        root.SetKey("k", JsonValue::MakeString(pi == 0u ? "f" : "c"));
         root.SetKey("r", JsonValue::MakeInt(static_cast<std::int64_t>(stateRevision_)));
-        root.SetKey("s", std::move(sets));
+        root.SetKey("p", JsonValue::MakeInt(static_cast<std::int64_t>(pi)));
+        root.SetKey("n", JsonValue::MakeInt(static_cast<std::int64_t>(totalPages)));
+        root.SetKey("s", std::move(pageSets[pi]));
         std::string page = se::json::Stringify(root, false);
         if (page.size() > maxPayloadBytes) {
             outPayloads.clear();
             return false;
         }
         outPayloads.push_back(std::move(page));
-        firstPage = false;
     }
     return true;
+}
+
+bool NetVarStore::BuildFullSnapshotPages(std::vector<std::string>& outPayloads,
+                                         std::uint64_t& outRevision,
+                                         std::size_t maxPayloadBytes) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return BuildFullSnapshotPagesLocked(outPayloads, outRevision, maxPayloadBytes);
 }
 
 bool NetVarStore::ApplyIncomingPayload(std::string_view payload,
@@ -1016,9 +1090,32 @@ ApplyStatus NetVarStore::ApplyIncomingPayloadEx(std::string_view payload,
         }
     }
 
+    bool hasPageMeta = false;
+    std::uint32_t pageIdx = 0u;
+    std::uint32_t totalPages = 1u;
+    const bool hasP = (root.FindKey("p") != nullptr);
+    const bool hasN = (root.FindKey("n") != nullptr);
+    if (hasP || hasN) {
+        if (!hasP || !hasN) return ApplyStatus::Malformed;
+        int pInt = -1;
+        int nInt = 0;
+        if (!ReadJsonInt(root, "p", pInt, -1) || !ReadJsonInt(root, "n", nInt, 0)) {
+            return ApplyStatus::Malformed;
+        }
+        if (nInt < 1 || nInt > 4096 || pInt < 0 || pInt >= nInt) {
+            return ApplyStatus::Malformed;
+        }
+        hasPageMeta = true;
+        pageIdx = static_cast<std::uint32_t>(pInt);
+        totalPages = static_cast<std::uint32_t>(nInt);
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (kind == "f") {
+        if (hasPageMeta && pageIdx != 0u) {
+            return ApplyStatus::Malformed;
+        }
         // Full snapshot: ignore stale older snapshot
         if (incomingRev < appliedRevision_) {
             return ApplyStatus::DuplicateIgnored;
@@ -1077,16 +1174,75 @@ ApplyStatus NetVarStore::ApplyIncomingPayloadEx(std::string_view payload,
         appliedRevision_ = incomingRev;
         stateRevision_ = incomingRev;
         lastFlushedRevision_ = incomingRev;
+
+        ResetSnapshotTrackingLocked();
+        if (hasPageMeta && totalPages > 1u) {
+            snapshotInProgress_ = true;
+            snapshotBaseRev_ = incomingRev;
+            snapshotExpectedPages_ = totalPages;
+            snapshotReceivedPages_.assign(totalPages, 0u);
+            snapshotReceivedPages_[0] = 1u;
+            snapshotReceivedCount_ = 1u;
+        }
         RefreshAtomicFlagsLocked();
         return ApplyStatus::Applied;
     }
 
     if (kind == "c") {
-        // Snapshot continuation page
-        if (incomingRev < appliedRevision_) {
-            return ApplyStatus::DuplicateIgnored;
+        if (hasPageMeta && (pageIdx == 0u || totalPages < 2u)) {
+            return ApplyStatus::Malformed;
         }
+
+        if (snapshotInProgress_) {
+            if (incomingRev < snapshotBaseRev_) {
+                return ApplyStatus::DuplicateIgnored;
+            }
+            if (incomingRev > snapshotBaseRev_) {
+                // Missed the opening "f" page of a newer snapshot.
+                ResetSnapshotTrackingLocked();
+                return ApplyStatus::NeedsFullResync;
+            }
+            if (hasPageMeta) {
+                if (totalPages != snapshotExpectedPages_) {
+                    ResetSnapshotTrackingLocked();
+                    return ApplyStatus::NeedsFullResync;
+                }
+                if (snapshotReceivedPages_[pageIdx] != 0u) {
+                    return ApplyStatus::DuplicateIgnored;
+                }
+                // If this is the final page but earlier continuation pages never arrived, trigger resync.
+                if (pageIdx + 1u == snapshotExpectedPages_ &&
+                    snapshotReceivedCount_ + 1u < snapshotExpectedPages_) {
+                    ResetSnapshotTrackingLocked();
+                    return ApplyStatus::NeedsFullResync;
+                }
+            }
+        } else {
+            if (hasPageMeta) {
+                if (incomingRev < appliedRevision_) {
+                    return ApplyStatus::DuplicateIgnored;
+                }
+                // Continuation page arrived without an opening "f" page.
+                return ApplyStatus::NeedsFullResync;
+            }
+            if (incomingRev < appliedRevision_) {
+                return ApplyStatus::DuplicateIgnored;
+            }
+        }
+
+        auto isDeletedByInterleavedDelta = [this, incomingRev](int entNum, std::string_view key) -> bool {
+            for (const auto& ts : snapshotPendingDeletes_) {
+                if (ts.entNum == entNum && ts.key == key && ts.revision > incomingRev) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         for (auto& ps : parsedSets) {
+            if (snapshotInProgress_ && isDeletedByInterleavedDelta(ps.entNum, ps.key)) {
+                continue;
+            }
             VarKey vk{ps.entNum, ps.key};
             auto it = vars_.find(vk);
             if (it == vars_.end()) {
@@ -1103,6 +1259,9 @@ ApplyStatus NetVarStore::ApplyIncomingPayloadEx(std::string_view payload,
                 ev.revision = incomingRev;
                 ev.deleted = false;
                 outChanges.push_back(std::move(ev));
+            } else if (it->second.revision > incomingRev) {
+                // Interleaved newer delta already updated this key; preserve newer value.
+                continue;
             } else if (it->second.value != ps.val) {
                 NetVarChangeEvent ev{};
                 ev.entNum = ps.entNum;
@@ -1116,9 +1275,20 @@ ApplyStatus NetVarStore::ApplyIncomingPayloadEx(std::string_view payload,
                 outChanges.push_back(std::move(ev));
             }
         }
-        appliedRevision_ = incomingRev;
-        stateRevision_ = incomingRev;
-        lastFlushedRevision_ = incomingRev;
+
+        if (snapshotInProgress_ && hasPageMeta) {
+            snapshotReceivedPages_[pageIdx] = 1u;
+            ++snapshotReceivedCount_;
+            if (snapshotReceivedCount_ >= snapshotExpectedPages_) {
+                ResetSnapshotTrackingLocked();
+            }
+        }
+
+        if (incomingRev > appliedRevision_) {
+            appliedRevision_ = incomingRev;
+            stateRevision_ = incomingRev;
+            lastFlushedRevision_ = incomingRev;
+        }
         RefreshAtomicFlagsLocked();
         return ApplyStatus::Applied;
     }
@@ -1136,8 +1306,20 @@ ApplyStatus NetVarStore::ApplyIncomingPayloadEx(std::string_view payload,
             return ApplyStatus::NeedsFullResync;
         }
 
+        if (snapshotInProgress_) {
+            ++snapshotInterleavedDeltas_;
+            // If many deltas arrive while tail continuation pages are still missing, request resync.
+            if (snapshotInterleavedDeltas_ > 8u) {
+                ResetSnapshotTrackingLocked();
+                return ApplyStatus::NeedsFullResync;
+            }
+        }
+
         // Apply deletions first, then sets (in case a key was deleted and recreated in same batch)
         for (const auto& pd : parsedDels) {
+            if (snapshotInProgress_) {
+                snapshotPendingDeletes_.push_back(Tombstone{pd.entNum, pd.key, incomingRev});
+            }
             const VarKey vk{pd.entNum, pd.key};
             const auto it = vars_.find(vk);
             if (it != vars_.end()) {
@@ -1154,6 +1336,14 @@ ApplyStatus NetVarStore::ApplyIncomingPayloadEx(std::string_view payload,
         }
 
         for (auto& ps : parsedSets) {
+            if (snapshotInProgress_ && !snapshotPendingDeletes_.empty()) {
+                snapshotPendingDeletes_.erase(
+                    std::remove_if(snapshotPendingDeletes_.begin(), snapshotPendingDeletes_.end(),
+                                   [&ps](const Tombstone& ts) {
+                                       return ts.entNum == ps.entNum && ts.key == ps.key;
+                                   }),
+                    snapshotPendingDeletes_.end());
+            }
             VarKey vk{ps.entNum, ps.key};
             auto it = vars_.find(vk);
             if (it == vars_.end()) {
@@ -1181,6 +1371,8 @@ ApplyStatus NetVarStore::ApplyIncomingPayloadEx(std::string_view payload,
                 it->second.value = ps.val;
                 it->second.revision = incomingRev;
                 outChanges.push_back(std::move(ev));
+            } else {
+                it->second.revision = incomingRev;
             }
         }
 
@@ -1232,6 +1424,12 @@ void NetVarStore::Reset() {
     appliedRevision_ = 0u;
     lastFlushedRevision_ = 0u;
     oldestRetainedTombstoneRev_ = 0u;
+    ResetSnapshotTrackingLocked();
+    tombstoneFallbackSnapRev_ = 0u;
+    tombstoneFallbackExpectedSinceRev_ = 0u;
+    tombstoneFallbackMaxBytes_ = 0u;
+    tombstoneFallbackNextPage_ = 0u;
+    tombstoneFallbackPages_.clear();
     active_.store(false, std::memory_order_release);
     dirty_.store(false, std::memory_order_release);
 }
@@ -1880,6 +2078,24 @@ void ResetInstance(int inst) {
     } else if (inst == kClientInstance) {
         g.clientStore.Reset();
         ClearChangeListeners(kClientInstance);
+        {
+            std::lock_guard<std::mutex> lock(g.handshakeMutex);
+            g.clientHandshakes[0] = HandshakeResult{};
+            bool anyVerified = false;
+            for (const auto& slot : g.clientHandshakes) {
+                if (slot.verified) {
+                    anyVerified = true;
+                    break;
+                }
+            }
+            g.handshakeActive.store(anyVerified, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lock(g.abilityMutex);
+            g.abilityState = AbilitySyncState{};
+            g.abilityActive.store(false, std::memory_order_release);
+            g.abilityDirty.store(false, std::memory_order_release);
+        }
     }
 }
 

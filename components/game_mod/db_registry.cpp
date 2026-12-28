@@ -361,10 +361,13 @@ void DB_ExternalInitAssets()
 
 unsigned int DB_GetImageIndex(GfxImage *image)
 {
-	//ASSERT(&entry->entry == image);
-	//ASSERT(false, "index doesn't index ARRAY_COUNT(g_GfxImagePool.entries)");
-
-	return ((char *)image - ((char *)DB_XAssetPool[ASSET_TYPE_IMAGE] + 4)) / sizeof(GfxImage);
+	const uintptr_t base = reinterpret_cast<uintptr_t>(DB_XAssetPool[ASSET_TYPE_IMAGE]) + 4u;
+	const uintptr_t addr = reinterpret_cast<uintptr_t>(image);
+	const unsigned int poolSize = *reinterpret_cast<const unsigned int*>(0x00B73EF8u + ASSET_TYPE_IMAGE * 4u);
+	if (!image || addr < base) return 0u;
+	const uintptr_t idx = (addr - base) / sizeof(GfxImage);
+	if (poolSize > 0u && idx >= poolSize) return 0u;
+	return static_cast<unsigned int>(idx);
 }
 
 GfxImage *DB_GetImageAtIndex(unsigned int index)
@@ -377,10 +380,13 @@ GfxImage *DB_GetImageAtIndex(unsigned int index)
 
 unsigned int DB_GetMaterialIndex(Material *material)
 {
-	//ASSERT(&entry->entry == material);
-	//ASSERT(false, "index doesn't index ARRAY_COUNT(g_MaterialPool.entries)");
-
-	return ((char *)material - ((char *)DB_XAssetPool[ASSET_TYPE_MATERIAL] + 8)) / sizeof(Material);
+	const uintptr_t base = reinterpret_cast<uintptr_t>(DB_XAssetPool[ASSET_TYPE_MATERIAL]) + 8u;
+	const uintptr_t addr = reinterpret_cast<uintptr_t>(material);
+	const unsigned int poolSize = *reinterpret_cast<const unsigned int*>(0x00B73EF8u + ASSET_TYPE_MATERIAL * 4u);
+	if (!material || addr < base) return 0u;
+	const uintptr_t idx = (addr - base) / sizeof(Material);
+	if (poolSize > 0u && idx >= poolSize) return 0u;
+	return static_cast<unsigned int>(idx);
 }
 
 Material *DB_GetMaterialAtIndex(unsigned int index)
@@ -393,10 +399,13 @@ Material *DB_GetMaterialAtIndex(unsigned int index)
 
 unsigned int DB_GetXModelIndex(XModel *model)
 {
-	//ASSERT(&entry->entry == model);
-	//ASSERT(false, "index doesn't index ARRAY_COUNT(g_XModelPool.entries)");
-
-	return ((char *)model - ((char *)DB_XAssetPool[ASSET_TYPE_XMODEL] + 4)) / sizeof(XModel);
+	const uintptr_t base = reinterpret_cast<uintptr_t>(DB_XAssetPool[ASSET_TYPE_XMODEL]) + 4u;
+	const uintptr_t addr = reinterpret_cast<uintptr_t>(model);
+	const unsigned int poolSize = *reinterpret_cast<const unsigned int*>(0x00B73EF8u + ASSET_TYPE_XMODEL * 4u);
+	if (!model || addr < base) return 0u;
+	const uintptr_t idx = (addr - base) / sizeof(XModel);
+	if (poolSize > 0u && idx >= poolSize) return 0u;
+	return static_cast<unsigned int>(idx);
 }
 
 XModel *DB_GetXModelAtIndex(unsigned int index)

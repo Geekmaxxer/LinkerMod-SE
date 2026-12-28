@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -122,30 +123,54 @@ bool IsCancelReturn(const se::vm::SavedValue& ret) {
     return ret.valid && ret.type == se::vm::kVarInteger && ret.u.intValue == 0;
 }
 
+int SafeFloatToInt(float v, int fallback) noexcept {
+    if (!std::isfinite(v)) return fallback;
+    const double d = static_cast<double>(v);
+    if (d >= static_cast<double>((std::numeric_limits<int>::max)())) {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (d <= static_cast<double>((std::numeric_limits<int>::min)())) {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(d);
+}
+
 float GetParamNumber(unsigned int idx, scriptInstance_t inst, float fallback = 0.0f) {
     if (se::vm::GetNumParam(inst) <= idx) return fallback;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        return std::isfinite(v) ? v : fallback;
+    }
     if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
     return fallback;
 }
 
 gentity_s* ResolveEntityRef(scr_entref_t entref) {
     if (entref.classnum != 0u || entref.entnum >= MAX_GENTITIES) return nullptr;
-    return &g_entities[entref.entnum];
+    gentity_s* ent = &g_entities[entref.entnum];
+    if (reinterpret_cast<const std::uint8_t*>(ent)[0xDDu] == 0u) return nullptr;
+    return ent;
 }
 
 gentity_s* ResolveEntityParam(unsigned int paramIdx, scriptInstance_t inst) {
     if (se::vm::GetNumParam(inst) <= paramIdx) return nullptr;
     const int t = se::vm::GetType(paramIdx, inst);
     if (t == se::vm::kVarPointer) {
+        const unsigned int objId = se::vm::GetObject(paramIdx, inst);
+        if (se::vm::GetObjectType(inst, objId) != se::vm::kObjTypeEntity) {
+            return nullptr;
+        }
         const auto ref = se::vm::GetEntityRef(paramIdx, inst);
         return ResolveEntityRef(ref);
     }
     if (t == se::vm::kVarInteger) {
         const int n = se::vm::GetInt(paramIdx, inst);
         if (n >= 0 && n < MAX_GENTITIES) {
-            return &g_entities[n];
+            gentity_s* ent = &g_entities[n];
+            if (reinterpret_cast<const std::uint8_t*>(ent)[0xDDu] != 0u) {
+                return ent;
+            }
         }
     }
     return nullptr;
@@ -338,10 +363,10 @@ static int FindNearestBoneIndexSeh(int entNum, const float hitOrigin[3]) {
         for (int i = 0; i < numBones; ++i) {
             const float* t = mats[i].trans;
             if (!std::isfinite(t[0]) || !std::isfinite(t[1]) || !std::isfinite(t[2])) continue;
-            const float dx = t[0] - hitOrigin[0];
-            const float dy = t[1] - hitOrigin[1];
-            const float dz = t[2] - hitOrigin[2];
-            const float d2 = dx * dx + dy * dy + dz * dz;
+            const float deltaX = t[0] - hitOrigin[0];
+            const float deltaY = t[1] - hitOrigin[1];
+            const float deltaZ = t[2] - hitOrigin[2];
+            const float d2 = deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ;
             if (d2 < bestDistSq) {
                 bestDistSq = d2;
                 bestIdx = i;
@@ -742,6 +767,7 @@ bool ParseProjectilePropsStruct(unsigned int objId, se::proj_v2::ProjectileBehav
 
     auto asFloat = [](const se::vm::ChildVarEntry& ch, float& dst) -> bool {
         if (ch.valueType == se::vm::kVarFloat) {
+            if (!std::isfinite(ch.u.floatValue)) return false;
             dst = ch.u.floatValue;
             return true;
         }
@@ -758,7 +784,8 @@ bool ParseProjectilePropsStruct(unsigned int objId, se::proj_v2::ProjectileBehav
             return true;
         }
         if (ch.valueType == se::vm::kVarFloat) {
-            dst = static_cast<int>(ch.u.floatValue);
+            if (!std::isfinite(ch.u.floatValue)) return false;
+            dst = SafeFloatToInt(ch.u.floatValue, dst);
             return true;
         }
         return false;
@@ -802,7 +829,7 @@ bool ParseProjectilePropsStruct(unsigned int objId, se::proj_v2::ProjectileBehav
                 if (s) outSpec.trailFx = s;
             }
         } else if (key == "lightrgb" || key == "light_rgb") {
-            if (ch.valueType == se::vm::kVarVector && ch.u.vectorValue != nullptr) {
+            if (ch.valueType == se::vm::kVarVector && IsFiniteVec3(ch.u.vectorValue)) {
                 outSpec.lightRgb[0] = ch.u.vectorValue[0];
                 outSpec.lightRgb[1] = ch.u.vectorValue[1];
                 outSpec.lightRgb[2] = ch.u.vectorValue[2];
@@ -825,6 +852,11 @@ bool ApplySetProjectileBehavior(gentity_s* projEnt, unsigned int propsParamIdx) 
     }
 
     const unsigned int objId = se::vm::GetObject(propsParamIdx, inst);
+    const unsigned int objType = se::vm::GetObjectType(inst, objId);
+    if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct) {
+        return false;
+    }
+
     se::proj_v2::ProjectileBehaviorSpec spec{};
     if (!ParseProjectilePropsStruct(objId, spec)) {
         return false;
@@ -959,9 +991,12 @@ bool ExecuteStartRagdollEx(gentity_s* ent, unsigned int impulseIdx) {
     }
 
     int boneIndex = 0;
-    if (argc > impulseIdx + 1u && se::vm::GetType(impulseIdx + 1u, inst) == se::vm::kVarString) {
-        const char* boneName = se::vm::GetString(impulseIdx + 1u, inst);
-        boneIndex = FindBoneIndexByNameSeh(ent->s.number, boneName);
+    if (argc > impulseIdx + 1u) {
+        const int optType = se::vm::GetType(impulseIdx + 1u, inst);
+        if (optType == se::vm::kVarString || optType == se::vm::kVarIString) {
+            const char* boneName = se::vm::GetString(impulseIdx + 1u, inst);
+            boneIndex = FindBoneIndexByNameSeh(ent->s.number, boneName);
+        }
     }
 
     if (EnsureRagdollTrajectorySeh(ent) == 0) {
@@ -992,7 +1027,7 @@ bool ExecuteApplyRagdollImpulse(gentity_s* ent, unsigned int impulseIdx) {
             if (IsFiniteVec3(hitOrigin)) {
                 boneIndex = FindNearestBoneIndexSeh(ent->s.number, hitOrigin);
             }
-        } else if (optType == se::vm::kVarString) {
+        } else if (optType == se::vm::kVarString || optType == se::vm::kVarIString) {
             const char* boneName = se::vm::GetString(impulseIdx + 1u, inst);
             boneIndex = FindBoneIndexByNameSeh(ent->s.number, boneName);
         }

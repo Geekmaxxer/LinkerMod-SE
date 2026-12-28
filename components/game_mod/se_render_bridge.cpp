@@ -11,9 +11,11 @@
 #include "se_render_v3_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
+#include "se_ui_bridge.hpp"
 
 #include "../se_core/se_audio_engine.hpp"
 #include "../se_core/se_geom3d.hpp"
+#include "../se_core/se_hotwatch.hpp"
 #include "../se_core/se_input_state.hpp"
 #include "../se_core/se_log.hpp"
 #include "../se_core/se_overlay_state.hpp"
@@ -34,6 +36,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -54,6 +57,8 @@ using CL_AddDebugBox_t = void(__cdecl*)(const float* origin, const float* mins, 
 using CL_AddDebugString_t = void(__cdecl*)(const float* origin, const float* color, float scale, const char* text, int duration);
 using R_AddOmniLightToScene_t = void(__cdecl*)(float* origin, int defUnused, float radius, float r, float g, float b);
 using R_RenderScene_fn_t = void(__cdecl*)(refdef_s* refdef, int frameTime);
+using R_EmitSpotLightWorldSurfs_fn_t = void(__cdecl*)(const void* lights, int lightCount);
+using R_EmitSpotLightDObjSurfs_fn_t = void(__cdecl*)(const void* lights, int lightCount);
 using R_AddDObjToScene_fn_t = char(__cdecl*)(DObj* obj, void* cpose, int entnum, int renderFxFlags,
                                              float* lightingOrigin, float a6, float a7, float a8,
                                              float radius, char a10, int customMat, void* a12,
@@ -121,6 +126,9 @@ HECmd_t HECmd_Destroy_o = nullptr;
 HECmd_t HECmd_Reset_o = nullptr;
 HECmd_t HECmd_SetText_o = nullptr;
 R_RenderScene_fn_t R_RenderScene_o = nullptr;
+void* R_EmitSpotLightBModelSurfs_o = nullptr;
+R_EmitSpotLightWorldSurfs_fn_t R_EmitSpotLightWorldSurfs_o = nullptr;
+R_EmitSpotLightDObjSurfs_fn_t R_EmitSpotLightDObjSurfs_o = nullptr;
 R_AddDObjToScene_fn_t R_AddDObjToScene_o = nullptr;
 
 bool g_renderHooksInstalled = false;
@@ -176,6 +184,10 @@ D3DFORMAT g_postRtFmt = D3DFMT_UNKNOWN;
 std::unordered_map<std::string, CompiledPostShader> g_compiledShaders;
 std::unordered_map<std::string, CachedOverlayTex> g_overlayTextures;
 std::unordered_map<int, ID3DXFont*> g_scaledFonts;
+std::atomic<bool> g_pendingOverlayTexPurge{false};
+
+void OnDeviceLost(IDirect3DDevice9* device);
+void OnDeviceReset(IDirect3DDevice9* device);
 
 // GPU 3D Silhouette Entity Outline Resources & Per-Frame Instance Tracking
 struct HighlightInstance {
@@ -535,6 +547,10 @@ void ProcessPendingImageSwaps(IDirect3DDevice9* device) {
             continue;
         }
 
+        // L5-02: Evict any competing RTT camera bind or animated image before capturing orig_tex.
+        SE_RttRestoreBoundImageIfOwned(img);
+        SE_Geom3dRestoreAnimatedImageIfOwned(img);
+
         {
             std::lock_guard<std::mutex> lock(g_swapMapMutex);
             auto& rec = g_swappedImages[req.asset_name_lower];
@@ -628,9 +644,8 @@ void ProcessPendingScreenshot(IDirect3DDevice9* device, bool postShaderStage) {
 
 void RenderPostShaders(IDirect3DDevice9* device, float vpW, float vpH, float timeSec, float dtSec) {
     const auto shaders = se::overlay::SnapshotPostShaders();
-    if (shaders.empty()) return;
 
-    // Prune compiled shaders that were unloaded
+    // L5-07: Prune compiled shaders that were unloaded BEFORE early-returning on empty.
     for (auto it = g_compiledShaders.begin(); it != g_compiledShaders.end(); ) {
         const bool stillExists = std::any_of(shaders.begin(), shaders.end(),
             [&](const se::overlay::PostShaderSpec& s) { return s.name == it->first; });
@@ -640,6 +655,15 @@ void RenderPostShaders(IDirect3DDevice9* device, float vpW, float vpH, float tim
         } else {
             ++it;
         }
+    }
+
+    if (shaders.empty()) {
+        if (g_postRtTex) { g_postRtTex->Release(); g_postRtTex = nullptr; }
+        if (g_postRtTexB) { g_postRtTexB->Release(); g_postRtTexB = nullptr; }
+        g_postRtW = 0u;
+        g_postRtH = 0u;
+        g_postRtFmt = D3DFMT_UNKNOWN;
+        return;
     }
 
     std::vector<std::pair<const se::overlay::PostShaderSpec*, IDirect3DPixelShader9*>> activePasses;
@@ -1087,18 +1111,8 @@ ID3DXFont* GetOrCreateScaledFont(IDirect3DDevice9* device, float vpH, float font
     return g_font;
 }
 
-bool IsActiveGameplayForOverlays() {
-    const int connState = *reinterpret_cast<const int*>(kClientConnStateAddr);
-    if (connState != 10) return false; // Require CA_ACTIVE
-    const std::uint32_t keyCatchers = *reinterpret_cast<const std::uint32_t*>(kClientKeyCatchersAddr);
-    if ((keyCatchers & kKeyCatchUiMask) != 0u) return false; // Hide during pause/menu UI
-    dvar_s* clPaused = Dvar_FindVar("cl_paused");
-    if (clPaused && clPaused->current.integer != 0) return false;
-    return true;
-}
-
 void RenderOverlaysAndUnlimitedHud(IDirect3DDevice9* device, float vpW, float vpH) {
-    if (!IsActiveGameplayForOverlays()) {
+    if (!SE_IsActiveGameplayForOverlays()) {
         return;
     }
     const auto items = se::overlay::SnapshotOverlaysSorted();
@@ -1178,6 +1192,7 @@ void RenderOverlaysAndUnlimitedHud(IDirect3DDevice9* device, float vpW, float vp
         for (const auto& entry : hudTexts) {
             if (entry.elem_index < 0 || entry.elem_index >= static_cast<int>(se::overlay::kMaxHudElems)) continue;
             const std::uint8_t* elem = base + static_cast<std::size_t>(entry.elem_index) * kHudElemStride;
+            if (elem[0x6Eu] == 0u) continue; // HE_TYPE_FREE
             float hx = 0.0f, hy = 0.0f;
             std::memcpy(&hx, elem + 0x00u, sizeof(hx));
             std::memcpy(&hy, elem + 0x04u, sizeof(hy));
@@ -1260,14 +1275,10 @@ void OnPrePresent(IDirect3DDevice9* device) {
     const float timeSec = std::chrono::duration<float>(nowTp - g_startTime).count();
 
     if (g_boundDevice != nullptr && g_boundDevice != device) {
-        ReleaseAllDeviceResources();
-        se::overlay::MarkAllPostShadersDirty();
-        std::lock_guard<std::mutex> lock(g_swapMapMutex);
-        for (const auto& kv : g_swappedImages) {
-            if (!kv.second.cached_bytes.empty()) {
-                se::overlay::RequestImageSwap(kv.first, kv.second.cached_bytes, "");
-            }
-        }
+        // L5-01: Dispatch full device-lost / device-reset cleanup across all subsystems.
+        IDirect3DDevice9* prevDevice = g_boundDevice;
+        OnDeviceLost(prevDevice);
+        OnDeviceReset(device);
     }
     g_boundDevice = device;
 
@@ -1291,21 +1302,61 @@ void OnPrePresent(IDirect3DDevice9* device) {
     SE_DebugRecordFrameDelta(dtSec);
     SE_PluginDispatchFrameTick(dtSec);
 
-    // 4. Zero-cost fast-path exit when no render work, active UI, plugin draw callbacks, dev overlay, or post-shader screenshot is active
+    // 4. Zero-cost fast-path exit when no render work and no pending GPU cleanups remain.
     EnsureDevOverlayDvar();
     const bool devOverlayOn = (g_seDevOverlayDvar && g_seDevOverlayDvar->current.enabled);
     const bool pluginDrawOn = SE_PluginHasDrawCallbacks();
     const bool pendingPostShot = se::overlay::HasPendingPostShaderScreenshot();
     const bool hasOutlineComposite = g_outlineMaskDirty;
     const SeUiRenderFn uiRenderCb = g_uiRenderCb.load(std::memory_order_acquire);
+    const bool uiPendingCleanup = SE_UiHasPendingCleanup();
     const bool uiActive = (uiRenderCb != nullptr && (devOverlayOn || se::ui::HasAnyActiveUi()));
+    const bool assetsV3PendingCleanup = SE_AssetsV3HasPendingCleanup();
     const bool fontOverlaysOn = SE_AssetsV3HasFontOverlays();
     const bool rttActive = se::rtt::HasActiveCameras();
+    const bool rttNeedsWork = SE_RttNeedsPresentWork();
     const bool geom3dActive = se::geom3d::HasAnyActiveItems();
-    if (!se::overlay::HasAnyRenderWork() && !devOverlayOn && !pluginDrawOn &&
-        !pendingPostShot && !hasOutlineComposite && !uiActive && !fontOverlaysOn &&
-        !rttActive && !geom3dActive) {
+    const bool geom3dPendingCleanup = SE_Geom3dHasPendingCleanup();
+    const bool pendingPostCleanup = !g_compiledShaders.empty() || g_postRtTex != nullptr || g_postRtTexB != nullptr;
+    const bool pendingOverlayTexPurge = g_pendingOverlayTexPurge.load(std::memory_order_acquire);
+
+    const bool hasActiveDrawWork =
+        se::overlay::HasAnyRenderWork() || devOverlayOn || pluginDrawOn ||
+        pendingPostShot || hasOutlineComposite || uiActive || fontOverlaysOn ||
+        rttActive || geom3dActive;
+    const bool hasPendingCleanup =
+        uiPendingCleanup || assetsV3PendingCleanup || (rttNeedsWork && !rttActive) ||
+        geom3dPendingCleanup || pendingPostCleanup || pendingOverlayTexPurge;
+
+    if (!hasActiveDrawWork && !hasPendingCleanup) {
         g_fastpathSkipFrames.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+
+    if (pendingOverlayTexPurge && g_pendingOverlayTexPurge.exchange(false, std::memory_order_acq_rel)) {
+        for (auto& kv : g_overlayTextures) {
+            if (kv.second.tex) kv.second.tex->Release();
+        }
+        g_overlayTextures.clear();
+    }
+
+    if (!hasActiveDrawWork) {
+        // Drain all pending GPU cleanups on the render thread without allocating draw objects.
+        if (pendingPostCleanup) {
+            RenderPostShaders(device, 0.0f, 0.0f, timeSec, dtSec);
+        }
+        if (rttNeedsWork) {
+            SE_RttCaptureAndDrawOnPresent(device);
+        }
+        if (geom3dPendingCleanup) {
+            SE_Geom3dRenderOnPresent(device, nullptr, 0.0f);
+        }
+        if (assetsV3PendingCleanup) {
+            SE_AssetsV3RenderFontOverlays(device);
+        }
+        if (uiPendingCleanup && uiRenderCb != nullptr) {
+            uiRenderCb(device);
+        }
         return;
     }
 
@@ -1330,7 +1381,7 @@ void OnPrePresent(IDirect3DDevice9* device) {
         if (pluginDrawOn) {
             SE_PluginDispatchD3D9Draw(device, vp.Width, vp.Height, timeSec, dtSec);
         }
-        if (uiActive) {
+        if (uiActive || (uiPendingCleanup && uiRenderCb != nullptr)) {
             uiRenderCb(device);
         } else if (devOverlayOn) {
             RenderDevOverlay(device);
@@ -1413,13 +1464,21 @@ void __cdecl hk_Image_Release(GfxImage* image) {
     if (image) {
         SE_RttOnImageRelease(image);
         SE_Geom3dOnImageRelease(image);
-        std::lock_guard<std::mutex> lock(g_swapMapMutex);
-        for (auto it = g_swappedImages.begin(); it != g_swappedImages.end(); ++it) {
-            if (it->second.gfx_image == image) {
-                RestoreSwappedImageRecordLocked(it->second);
-                it->second.gfx_image = nullptr;
-                break;
+        std::string erasedKey;
+        {
+            std::lock_guard<std::mutex> lock(g_swapMapMutex);
+            for (auto it = g_swappedImages.begin(); it != g_swappedImages.end(); ++it) {
+                if (it->second.gfx_image == image) {
+                    RestoreSwappedImageRecordLocked(it->second);
+                    erasedKey = it->first;
+                    // L5-15: Erase entry so stale cached_bytes are never re-queued on next vid_restart.
+                    g_swappedImages.erase(it);
+                    break;
+                }
             }
+        }
+        if (!erasedKey.empty()) {
+            se::overlay::MarkImageSwapProcessed(erasedKey, true);
         }
     }
     Image_Release_o(image);
@@ -1545,9 +1604,45 @@ char __cdecl hk_R_AddDObjToScene(DObj* obj, void* cpose, int entnum, int renderF
                               a6, a7, a8, radius, a10, customMat, a12, a13, a14, a15);
 }
 
+// Retail 0x03ACDF18 (spotLightSurfs[2], stride 0x2008) has exact capacity 2 (0x03ACDF18..0x03AD1F28),
+// immediately followed by scene.sceneDObjVisData (0x03AD1F28), scene.sceneDObjCount (0x03AD1F2C),
+// and scene.sceneDObj[] (0x03AD1F30). All three retail writers (0x0071CAC0 BModel, 0x0071CBB0 World,
+// 0x0071D050 DObj) iterate 0..lightCount-1 without clamping to 2, causing slot >= 2 to zero
+// scene.sceneDObjVisData (NULL memset crash at 0x0043EBC0) or corrupt scene.sceneDObj[] (0x006653C4).
+// Clamp lightCount <= 2 at all three entry points.
+void __declspec(naked) hk_R_EmitSpotLightBModelSurfs() {
+    __asm {
+        cmp dword ptr [esp + 4], 2
+        jle short bmodel_ok
+        mov dword ptr [esp + 4], 2
+    bmodel_ok:
+        jmp dword ptr [R_EmitSpotLightBModelSurfs_o]
+    }
+}
+
+void __cdecl hk_R_EmitSpotLightWorldSurfs(const void* lights, int lightCount) {
+    if (lightCount > 2) {
+        lightCount = 2;
+    }
+    R_EmitSpotLightWorldSurfs_o(lights, lightCount);
+}
+
+void __cdecl hk_R_EmitSpotLightDObjSurfs(const void* lights, int lightCount) {
+    if (lightCount > 2) {
+        lightCount = 2;
+    }
+    R_EmitSpotLightDObjSurfs_o(lights, lightCount);
+}
+
 void __cdecl hk_R_RenderScene(refdef_s* refdef, int frameTime) {
-    const bool isMainScene = (refdef && refdef->width >= 320u && refdef->height >= 240u);
+    static thread_local bool t_inExtraCamSubmit = false;
+    const bool isExtraCam = (refdef != nullptr &&
+        reinterpret_cast<const std::uint8_t*>(refdef)[0x184E1u] != 0u);
+    const bool isMainScene = (refdef && !isExtraCam && !t_inExtraCamSubmit &&
+                              refdef->width >= 320u && refdef->height >= 240u);
     if (isMainScene) {
+        // Submit spotlights before omni lights so spotlights occupy the lowest light slots [0..1].
+        SE_Geom3dSubmitSpotLights();
         if (se::overlay::HasDynamicLights()) {
             const auto lights = se::overlay::PruneAndSnapshotDynamicLights(NowMs());
             for (const auto& l : lights) {
@@ -1562,7 +1657,6 @@ void __cdecl hk_R_RenderScene(refdef_s* refdef, int frameTime) {
         if (const SeWorldLightsFn worldLightsCb = g_worldLightsCb.load(std::memory_order_acquire)) {
             worldLightsCb();
         }
-        SE_Geom3dSubmitSpotLights();
         SE_ClientEntsSubmitToScene(refdef->vieworg, 0.016f);
 
         const bool hasHl = se::overlay::HasEntityHighlights();
@@ -1581,7 +1675,9 @@ void __cdecl hk_R_RenderScene(refdef_s* refdef, int frameTime) {
     }
     R_RenderScene_o(refdef, frameTime);
     if (isMainScene) {
+        t_inExtraCamSubmit = true;
         SE_RttSubmitExtraCamOnMainFrame(refdef, NowMs());
+        t_inExtraCamSubmit = false;
     }
 }
 
@@ -1599,10 +1695,27 @@ void __cdecl hk_HECmd_SetText(unsigned int entref) {
 const std::vector<std::string> kImageExts = {".png", ".jpg", ".jpeg", ".dds", ".bmp", ".tga"};
 const std::vector<std::string> kShaderExts = {".hlsl", ".fx", ".psh"};
 
+bool IsFiniteVec3(const float v[3]) {
+    return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+int SafeFloatToInt(float v, int defVal) {
+    if (!std::isfinite(v)) return defVal;
+    const double d = static_cast<double>(v);
+    constexpr double kMaxI = static_cast<double>((std::numeric_limits<int>::max)());
+    constexpr double kMinI = static_cast<double>((std::numeric_limits<int>::min)());
+    if (d >= kMaxI) return (std::numeric_limits<int>::max)();
+    if (d <= kMinI) return (std::numeric_limits<int>::min)();
+    return static_cast<int>(d);
+}
+
 float ReadNumArg(scriptInstance_t inst, unsigned int idx, float defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
-    if (t == se::vm::kVarFloat) return se::vm::GetFloat(idx, inst);
+    if (t == se::vm::kVarFloat) {
+        const float v = se::vm::GetFloat(idx, inst);
+        return std::isfinite(v) ? v : defVal;
+    }
     if (t == se::vm::kVarInteger) return static_cast<float>(se::vm::GetInt(idx, inst));
     return defVal;
 }
@@ -1611,16 +1724,66 @@ int ReadIntArg(scriptInstance_t inst, unsigned int idx, int defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), defVal);
     return defVal;
+}
+
+const char* ReadStringArgSafe(scriptInstance_t inst, unsigned int idx) {
+    if (se::vm::GetNumParam(inst) <= idx) return nullptr;
+    const int t = se::vm::GetType(idx, inst);
+    if (t != se::vm::kVarString && t != se::vm::kVarIString) return nullptr;
+    return se::vm::GetString(idx, inst);
+}
+
+bool ReadVec3ArgSafe(scriptInstance_t inst, unsigned int idx, float outVec[3]) {
+    if (se::vm::GetNumParam(inst) <= idx ||
+        se::vm::GetType(idx, inst) != se::vm::kVarVector) {
+        return false;
+    }
+    float tmp[3]{};
+    se::vm::GetVector(idx, tmp, inst);
+    if (!IsFiniteVec3(tmp)) return false;
+    outVec[0] = tmp[0];
+    outVec[1] = tmp[1];
+    outVec[2] = tmp[2];
+    return true;
+}
+
+bool IsLiveServerEntity(int entNum) {
+    if (entNum < 0 || entNum >= MAX_GENTITIES) return false;
+    const auto* gent = reinterpret_cast<const std::uint8_t*>(&g_entities[entNum]);
+    return gent[0xDDu] != 0u;
+}
+
+int ReadEntNumArgSafe(scriptInstance_t inst, unsigned int idx, bool requireLive) {
+    if (se::vm::GetNumParam(inst) <= idx) return -1;
+    const int t = se::vm::GetType(idx, inst);
+    if (t == se::vm::kVarInteger) {
+        const int entNum = se::vm::GetInt(idx, inst);
+        if (entNum < 0 || entNum >= MAX_GENTITIES) return -1;
+        if (requireLive && inst == SCRIPTINSTANCE_SERVER && !IsLiveServerEntity(entNum)) return -1;
+        return entNum;
+    }
+    if (t == se::vm::kVarPointer) {
+        const unsigned int objId = se::vm::GetObject(idx, inst);
+        if (objId == 0u || se::vm::GetObjectType(inst, objId) != se::vm::kObjTypeEntity) {
+            return -1;
+        }
+        const auto ref = se::vm::GetEntityRef(idx, inst);
+        if (ref.classnum != 0u || ref.entnum >= MAX_GENTITIES) {
+            return -1;
+        }
+        const int entNum = static_cast<int>(ref.entnum);
+        if (requireLive && inst == SCRIPTINSTANCE_SERVER && !IsLiveServerEntity(entNum)) return -1;
+        return entNum;
+    }
+    return -1;
 }
 
 void ReadColorVecAndAlpha(scriptInstance_t inst, unsigned int vecIdx, unsigned int alphaIdx, float outRgba[4]) {
     outRgba[0] = outRgba[1] = outRgba[2] = 1.0f;
     outRgba[3] = 1.0f;
-    if (se::vm::GetNumParam(inst) > vecIdx && se::vm::GetType(vecIdx, inst) == se::vm::kVarVector) {
-        se::vm::GetVector(vecIdx, outRgba, inst);
-    }
+    ReadVec3ArgSafe(inst, vecIdx, outRgba);
     outRgba[3] = ReadNumArg(inst, alphaIdx, 1.0f);
 }
 
@@ -1635,8 +1798,8 @@ void __cdecl Builtin_SE_LoadImage() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* assetName = se::vm::GetString(0, Inst);
-    const char* relPath = se::vm::GetString(1, Inst);
+    const char* assetName = ReadStringArgSafe(Inst, 0u);
+    const char* relPath = ReadStringArgSafe(Inst, 1u);
     if (!assetName || !*assetName || !relPath || !*relPath) {
         se::vm::AddInt(0, Inst);
         return;
@@ -1664,12 +1827,8 @@ void __cdecl Builtin_SE_LoadImage() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_UnloadImage() {
-    if (se::vm::GetNumParam(Inst) < 1) {
-        se::vm::AddInt(0, Inst);
-        return;
-    }
-    const char* assetName = se::vm::GetString(0, Inst);
-    se::vm::AddInt((assetName && se::overlay::RequestImageUnload(assetName)) ? 1 : 0, Inst);
+    const char* assetName = ReadStringArgSafe(Inst, 0u);
+    se::vm::AddInt((assetName && *assetName && se::overlay::RequestImageUnload(assetName)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1680,12 +1839,8 @@ void __cdecl Builtin_SE_UnloadAllImages() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_IsImageSwapped() {
-    if (se::vm::GetNumParam(Inst) < 1) {
-        se::vm::AddInt(0, Inst);
-        return;
-    }
-    const char* assetName = se::vm::GetString(0, Inst);
-    se::vm::AddInt((assetName && se::overlay::IsImageSwapped(assetName)) ? 1 : 0, Inst);
+    const char* assetName = ReadStringArgSafe(Inst, 0u);
+    se::vm::AddInt((assetName && *assetName && se::overlay::IsImageSwapped(assetName)) ? 1 : 0, Inst);
 }
 
 struct ImagePrefixSearch {
@@ -1709,13 +1864,11 @@ void __cdecl EnumImagePrefixCallback(XAssetHeader hdr, void* userData) {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_FindLoadedImage() {
     ImagePrefixSearch ctx{};
-    if (se::vm::GetNumParam(Inst) >= 1 && se::vm::GetType(0, Inst) == se::vm::kVarString) {
-        const char* p = se::vm::GetString(0, Inst);
-        if (p) {
-            ctx.prefix_lower = p;
-            std::transform(ctx.prefix_lower.begin(), ctx.prefix_lower.end(), ctx.prefix_lower.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        }
+    const char* p = ReadStringArgSafe(Inst, 0u);
+    if (p) {
+        ctx.prefix_lower = p;
+        std::transform(ctx.prefix_lower.begin(), ctx.prefix_lower.end(), ctx.prefix_lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     }
     DB_EnumXAssets(ASSET_TYPE_IMAGE, &EnumImagePrefixCallback, &ctx, false);
     se::vm::AddString(ctx.found.c_str(), Inst);
@@ -1727,20 +1880,20 @@ void __cdecl Builtin_SE_LoadPostShader() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* name = se::vm::GetString(0, Inst);
-    const char* relPath = se::vm::GetString(1, Inst);
-    const int passOrder = ReadIntArg(Inst, 2, 0);
+    const char* name = ReadStringArgSafe(Inst, 0u);
+    const char* relPath = ReadStringArgSafe(Inst, 1u);
+    const int passOrder = ReadIntArg(Inst, 2u, 0);
     se::vm::AddInt(SE_RenderLoadPostShaderOrdered(name, relPath, passOrder) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_UnloadPostShader() {
-    if (se::vm::GetNumParam(Inst) < 1) {
-        se::vm::AddInt(0, Inst);
-        return;
+    const char* name = ReadStringArgSafe(Inst, 0u);
+    const bool ok = (name && *name && se::overlay::UnloadPostShader(name));
+    if (ok) {
+        se::hotwatch::ClearAllShaderTextures(name);
     }
-    const char* name = se::vm::GetString(0, Inst);
-    se::vm::AddInt((name && se::overlay::UnloadPostShader(name)) ? 1 : 0, Inst);
+    se::vm::AddInt(ok ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1749,9 +1902,9 @@ void __cdecl Builtin_SE_SetShaderEnabled() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* name = se::vm::GetString(0, Inst);
-    const bool en = ReadIntArg(Inst, 1, 0) != 0;
-    se::vm::AddInt((name && se::overlay::SetPostShaderEnabled(name, en)) ? 1 : 0, Inst);
+    const char* name = ReadStringArgSafe(Inst, 0u);
+    const bool en = ReadIntArg(Inst, 1u, 0) != 0;
+    se::vm::AddInt((name && *name && se::overlay::SetPostShaderEnabled(name, en)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1760,13 +1913,13 @@ void __cdecl Builtin_SE_SetShaderParam() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* name = se::vm::GetString(0, Inst);
-    const int slot = ReadIntArg(Inst, 1, 1);
-    const float x = ReadNumArg(Inst, 2, 0.0f);
-    const float y = ReadNumArg(Inst, 3, 0.0f);
-    const float z = ReadNumArg(Inst, 4, 0.0f);
-    const float w = ReadNumArg(Inst, 5, 0.0f);
-    se::vm::AddInt((name && se::overlay::SetPostShaderParam(name, slot, x, y, z, w)) ? 1 : 0, Inst);
+    const char* name = ReadStringArgSafe(Inst, 0u);
+    const int slot = ReadIntArg(Inst, 1u, 1);
+    const float x = ReadNumArg(Inst, 2u, 0.0f);
+    const float y = ReadNumArg(Inst, 3u, 0.0f);
+    const float z = ReadNumArg(Inst, 4u, 0.0f);
+    const float w = ReadNumArg(Inst, 5u, 0.0f);
+    se::vm::AddInt((name && *name && se::overlay::SetPostShaderParam(name, slot, x, y, z, w)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1775,8 +1928,8 @@ void __cdecl Builtin_SE_GetPostShaderError() {
         se::vm::AddString("missing_arg", Inst);
         return;
     }
-    const char* name = se::vm::GetString(0, Inst);
-    const std::string err = name ? se::overlay::GetPostShaderError(name) : "invalid_name";
+    const char* name = ReadStringArgSafe(Inst, 0u);
+    const std::string err = (name && *name) ? se::overlay::GetPostShaderError(name) : "invalid_name";
     se::vm::AddString(err.c_str(), Inst);
 }
 
@@ -1798,11 +1951,7 @@ void __cdecl Builtin_SE_GetRenderStats() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_CaptureScreenshot() {
     SE_EnsureSandboxRootConfigured();
-    if (se::vm::GetNumParam(Inst) < 1) {
-        se::vm::AddInt(0, Inst);
-        return;
-    }
-    const char* relPath = se::vm::GetString(0, Inst);
+    const char* relPath = ReadStringArgSafe(Inst, 0u);
     if (!relPath || !*relPath) {
         se::vm::AddInt(0, Inst);
         return;
@@ -1820,7 +1969,7 @@ void __cdecl Builtin_SE_CaptureScreenshot() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const bool includePostShaders = (se::vm::GetNumParam(Inst) >= 2 && ReadIntArg(Inst, 1, 0) != 0);
+    const bool includePostShaders = (se::vm::GetNumParam(Inst) >= 2 && ReadIntArg(Inst, 1u, 0) != 0);
     se::vm::AddInt(se::overlay::RequestScreenshot(absPath, includePostShaders) ? 1 : 0, Inst);
 }
 
@@ -1836,15 +1985,15 @@ void __cdecl Builtin_SE_OverlayRect() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const float x = ReadNumArg(Inst, 1, 0.0f);
-    const float y = ReadNumArg(Inst, 2, 0.0f);
-    const float w = ReadNumArg(Inst, 3, 0.0f);
-    const float h = ReadNumArg(Inst, 4, 0.0f);
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    const float x = ReadNumArg(Inst, 1u, 0.0f);
+    const float y = ReadNumArg(Inst, 2u, 0.0f);
+    const float w = ReadNumArg(Inst, 3u, 0.0f);
+    const float h = ReadNumArg(Inst, 4u, 0.0f);
     float rgba[4]{};
-    ReadColorVecAndAlpha(Inst, 5, 6, rgba);
-    const int z = ReadIntArg(Inst, 7, 0);
-    se::vm::AddInt((id && se::overlay::UpsertRect(id, x, y, w, h, rgba, z)) ? 1 : 0, Inst);
+    ReadColorVecAndAlpha(Inst, 5u, 6u, rgba);
+    const int z = ReadIntArg(Inst, 7u, 0);
+    se::vm::AddInt((id && *id && se::overlay::UpsertRect(id, x, y, w, h, rgba, z)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1853,23 +2002,21 @@ void __cdecl Builtin_SE_OverlayText() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const char* text = se::vm::GetString(1, Inst);
-    const float x = ReadNumArg(Inst, 2, 0.0f);
-    const float y = ReadNumArg(Inst, 3, 0.0f);
-    const float scale = ReadNumArg(Inst, 4, 1.0f);
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    const char* text = ReadStringArgSafe(Inst, 1u);
+    const float x = ReadNumArg(Inst, 2u, 0.0f);
+    const float y = ReadNumArg(Inst, 3u, 0.0f);
+    const float scale = ReadNumArg(Inst, 4u, 1.0f);
     float rgba[4]{};
-    ReadColorVecAndAlpha(Inst, 5, 6, rgba);
+    ReadColorVecAndAlpha(Inst, 5u, 6u, rgba);
     se::overlay::TextAlign align = se::overlay::TextAlign::Left;
-    if (se::vm::GetNumParam(Inst) >= 8 && se::vm::GetType(7, Inst) == se::vm::kVarString) {
-        const char* a = se::vm::GetString(7, Inst);
-        if (a) {
-            if (_stricmp(a, "center") == 0) align = se::overlay::TextAlign::Center;
-            else if (_stricmp(a, "right") == 0) align = se::overlay::TextAlign::Right;
-        }
+    const char* a = ReadStringArgSafe(Inst, 7u);
+    if (a) {
+        if (_stricmp(a, "center") == 0) align = se::overlay::TextAlign::Center;
+        else if (_stricmp(a, "right") == 0) align = se::overlay::TextAlign::Right;
     }
-    const int z = ReadIntArg(Inst, 8, 0);
-    se::vm::AddInt((id && text && se::overlay::UpsertText(id, text, x, y, scale, rgba, align, z)) ? 1 : 0, Inst);
+    const int z = ReadIntArg(Inst, 8u, 0);
+    se::vm::AddInt((id && *id && text && se::overlay::UpsertText(id, text, x, y, scale, rgba, align, z)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1878,17 +2025,17 @@ void __cdecl Builtin_SE_OverlayBar() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const float x = ReadNumArg(Inst, 1, 0.0f);
-    const float y = ReadNumArg(Inst, 2, 0.0f);
-    const float w = ReadNumArg(Inst, 3, 0.0f);
-    const float h = ReadNumArg(Inst, 4, 0.0f);
-    const float prog = ReadNumArg(Inst, 5, 0.0f);
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    const float x = ReadNumArg(Inst, 1u, 0.0f);
+    const float y = ReadNumArg(Inst, 2u, 0.0f);
+    const float w = ReadNumArg(Inst, 3u, 0.0f);
+    const float h = ReadNumArg(Inst, 4u, 0.0f);
+    const float prog = ReadNumArg(Inst, 5u, 0.0f);
     float fg[4]{1, 1, 1, 1}, bg[4]{0, 0, 0, 0.5f};
-    ReadColorVecAndAlpha(Inst, 6, 8, fg);
-    ReadColorVecAndAlpha(Inst, 7, 8, bg);
-    const int z = ReadIntArg(Inst, 9, 0);
-    se::vm::AddInt((id && se::overlay::UpsertBar(id, x, y, w, h, prog, fg, bg, z)) ? 1 : 0, Inst);
+    ReadColorVecAndAlpha(Inst, 6u, 8u, fg);
+    ReadColorVecAndAlpha(Inst, 7u, 8u, bg);
+    const int z = ReadIntArg(Inst, 9u, 0);
+    se::vm::AddInt((id && *id && se::overlay::UpsertBar(id, x, y, w, h, prog, fg, bg, z)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1898,15 +2045,15 @@ void __cdecl Builtin_SE_OverlayImage() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const char* relPath = se::vm::GetString(1, Inst);
-    const float x = ReadNumArg(Inst, 2, 0.0f);
-    const float y = ReadNumArg(Inst, 3, 0.0f);
-    const float w = ReadNumArg(Inst, 4, 0.0f);
-    const float h = ReadNumArg(Inst, 5, 0.0f);
-    const float alpha = ReadNumArg(Inst, 6, 1.0f);
-    const int z = ReadIntArg(Inst, 7, 0);
-    if (!id || !relPath) {
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    const char* relPath = ReadStringArgSafe(Inst, 1u);
+    const float x = ReadNumArg(Inst, 2u, 0.0f);
+    const float y = ReadNumArg(Inst, 3u, 0.0f);
+    const float w = ReadNumArg(Inst, 4u, 0.0f);
+    const float h = ReadNumArg(Inst, 5u, 0.0f);
+    const float alpha = ReadNumArg(Inst, 6u, 1.0f);
+    const int z = ReadIntArg(Inst, 7u, 0);
+    if (!id || !*id || !relPath || !*relPath) {
         se::vm::AddInt(0, Inst);
         return;
     }
@@ -1925,19 +2072,19 @@ void __cdecl Builtin_SE_OverlaySprite() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const char* relPath = se::vm::GetString(1, Inst);
-    const float x = ReadNumArg(Inst, 2, 0.0f);
-    const float y = ReadNumArg(Inst, 3, 0.0f);
-    const float w = ReadNumArg(Inst, 4, 0.0f);
-    const float h = ReadNumArg(Inst, 5, 0.0f);
-    const int cols = ReadIntArg(Inst, 6, 1);
-    const int rows = ReadIntArg(Inst, 7, 1);
-    const float fps = ReadNumArg(Inst, 8, 12.0f);
-    const bool loop = ReadIntArg(Inst, 9, 1) != 0;
-    const float alpha = ReadNumArg(Inst, 10, 1.0f);
-    const int z = ReadIntArg(Inst, 11, 0);
-    if (!id || !relPath) {
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    const char* relPath = ReadStringArgSafe(Inst, 1u);
+    const float x = ReadNumArg(Inst, 2u, 0.0f);
+    const float y = ReadNumArg(Inst, 3u, 0.0f);
+    const float w = ReadNumArg(Inst, 4u, 0.0f);
+    const float h = ReadNumArg(Inst, 5u, 0.0f);
+    const int cols = ReadIntArg(Inst, 6u, 1);
+    const int rows = ReadIntArg(Inst, 7u, 1);
+    const float fps = ReadNumArg(Inst, 8u, 12.0f);
+    const bool loop = ReadIntArg(Inst, 9u, 1) != 0;
+    const float alpha = ReadNumArg(Inst, 10u, 1.0f);
+    const int z = ReadIntArg(Inst, 11u, 0);
+    if (!id || !*id || !relPath || !*relPath) {
         se::vm::AddInt(0, Inst);
         return;
     }
@@ -1956,12 +2103,12 @@ void __cdecl Builtin_SE_OverlaySetUV() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const float u0 = ReadNumArg(Inst, 1, 0.0f);
-    const float v0 = ReadNumArg(Inst, 2, 0.0f);
-    const float u1 = ReadNumArg(Inst, 3, 1.0f);
-    const float v1 = ReadNumArg(Inst, 4, 1.0f);
-    se::vm::AddInt((id && se::overlay::SetOverlayUV(id, u0, v0, u1, v1)) ? 1 : 0, Inst);
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    const float u0 = ReadNumArg(Inst, 1u, 0.0f);
+    const float v0 = ReadNumArg(Inst, 2u, 0.0f);
+    const float u1 = ReadNumArg(Inst, 3u, 1.0f);
+    const float v1 = ReadNumArg(Inst, 4u, 1.0f);
+    se::vm::AddInt((id && *id && se::overlay::SetOverlayUV(id, u0, v0, u1, v1)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1970,19 +2117,15 @@ void __cdecl Builtin_SE_OverlaySetVisible() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* id = se::vm::GetString(0, Inst);
-    const bool vis = ReadIntArg(Inst, 1, 1) != 0;
-    se::vm::AddInt((id && se::overlay::SetOverlayVisible(id, vis)) ? 1 : 0, Inst);
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    const bool vis = ReadIntArg(Inst, 1u, 1) != 0;
+    se::vm::AddInt((id && *id && se::overlay::SetOverlayVisible(id, vis)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_OverlayRemove() {
-    if (se::vm::GetNumParam(Inst) < 1) {
-        se::vm::AddInt(0, Inst);
-        return;
-    }
-    const char* id = se::vm::GetString(0, Inst);
-    se::vm::AddInt((id && se::overlay::RemoveOverlay(id)) ? 1 : 0, Inst);
+    const char* id = ReadStringArgSafe(Inst, 0u);
+    se::vm::AddInt((id && *id && se::overlay::RemoveOverlay(id)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -1993,12 +2136,11 @@ void __cdecl Builtin_SE_OverlayClear() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_WorldToScreen() {
-    if (se::vm::GetNumParam(Inst) < 1 || se::vm::GetType(0, Inst) != se::vm::kVarVector) {
+    float worldPos[3]{};
+    if (!ReadVec3ArgSafe(Inst, 0u, worldPos)) {
         se::vm::AddUndefined(Inst);
         return;
     }
-    float worldPos[3]{};
-    se::vm::GetVector(0, worldPos, Inst);
     // Refresh live camera snapshot if called before first Present after move
     const auto cam = se::overlay::GetCamera();
     float sx = 0.0f, sy = 0.0f, dist = 0.0f;
@@ -2016,17 +2158,17 @@ void __cdecl Builtin_SE_WorldToScreen() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_WorldDrawBeam() {
-    if (se::vm::GetNumParam(Inst) < 6) {
+    float start[3]{}, end[3]{};
+    if (se::vm::GetNumParam(Inst) < 6 ||
+        !ReadVec3ArgSafe(Inst, 0u, start) ||
+        !ReadVec3ArgSafe(Inst, 1u, end)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    float start[3]{}, end[3]{};
-    se::vm::GetVector(0, start, Inst);
-    se::vm::GetVector(1, end, Inst);
-    const float width = ReadNumArg(Inst, 2, 2.0f);
+    const float width = ReadNumArg(Inst, 2u, 2.0f);
     float rgba[4]{};
-    ReadColorVecAndAlpha(Inst, 3, 4, rgba);
-    const int durMs = ReadIntArg(Inst, 5, 100);
+    ReadColorVecAndAlpha(Inst, 3u, 4u, rgba);
+    const int durMs = ReadIntArg(Inst, 5u, 100);
     se::vm::AddInt(se::overlay::AddBeam(start, end, width, rgba, NowMs(),
         static_cast<std::uint32_t>((std::max)(16, durMs))) ? 1 : 0, Inst);
 }
@@ -2034,25 +2176,22 @@ void __cdecl Builtin_SE_WorldDrawBeam() {
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_WorldDrawBillboard() {
     SE_EnsureSandboxRootConfigured();
-    if (se::vm::GetNumParam(Inst) < 6) {
+    float pos[3]{};
+    if (se::vm::GetNumParam(Inst) < 6 || !ReadVec3ArgSafe(Inst, 0u, pos)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    float pos[3]{};
-    se::vm::GetVector(0, pos, Inst);
-    const float w = ReadNumArg(Inst, 1, 32.0f);
-    const float h = ReadNumArg(Inst, 2, 32.0f);
+    const float w = ReadNumArg(Inst, 1u, 32.0f);
+    const float h = ReadNumArg(Inst, 2u, 32.0f);
     float rgba[4]{};
-    ReadColorVecAndAlpha(Inst, 3, 4, rgba);
-    const int durMs = ReadIntArg(Inst, 5, 100);
+    ReadColorVecAndAlpha(Inst, 3u, 4u, rgba);
+    const int durMs = ReadIntArg(Inst, 5u, 100);
     std::string label;
     std::filesystem::path imgPath;
-    if (se::vm::GetNumParam(Inst) >= 7 && se::vm::GetType(6, Inst) == se::vm::kVarString) {
-        const char* s = se::vm::GetString(6, Inst);
-        if (s && *s) {
-            if (!se::sfs::GlobalFs().ResolveReadableAsset(s, kImageExts, imgPath)) {
-                label = s;
-            }
+    const char* s = ReadStringArgSafe(Inst, 6u);
+    if (s && *s) {
+        if (!se::sfs::GlobalFs().ResolveReadableAsset(s, kImageExts, imgPath)) {
+            label = s;
         }
     }
     se::vm::AddInt(se::overlay::AddBillboard(pos, w, h, rgba, label, imgPath, NowMs(),
@@ -2061,17 +2200,17 @@ void __cdecl Builtin_SE_WorldDrawBillboard() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_WorldDrawBox3D() {
-    if (se::vm::GetNumParam(Inst) < 6) {
+    float center[3]{}, mins[3]{}, maxs[3]{};
+    if (se::vm::GetNumParam(Inst) < 6 ||
+        !ReadVec3ArgSafe(Inst, 0u, center) ||
+        !ReadVec3ArgSafe(Inst, 1u, mins) ||
+        !ReadVec3ArgSafe(Inst, 2u, maxs)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    float center[3]{}, mins[3]{}, maxs[3]{};
-    se::vm::GetVector(0, center, Inst);
-    se::vm::GetVector(1, mins, Inst);
-    se::vm::GetVector(2, maxs, Inst);
     float rgba[4]{};
-    ReadColorVecAndAlpha(Inst, 3, 4, rgba);
-    const int durMs = ReadIntArg(Inst, 5, 100);
+    ReadColorVecAndAlpha(Inst, 3u, 4u, rgba);
+    const int durMs = ReadIntArg(Inst, 5u, 100);
     se::vm::AddInt(se::overlay::AddBox3D(center, mins, maxs, rgba, NowMs(),
         static_cast<std::uint32_t>((std::max)(16, durMs))) ? 1 : 0, Inst);
 }
@@ -2082,50 +2221,46 @@ void __cdecl Builtin_SE_SetEntityHighlight() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    int entNum = -1;
-    if (se::vm::GetType(0, Inst) == se::vm::kVarInteger) {
-        entNum = se::vm::GetInt(0, Inst);
-    } else if (se::vm::GetType(0, Inst) == se::vm::kVarPointer) {
-        const auto ref = se::vm::GetEntityRef(0, Inst);
-        if (ref.classnum == 0u) entNum = ref.entnum;
+    const int entNum = ReadEntNumArgSafe(Inst, 0u, true);
+    if (entNum < 0) {
+        se::vm::AddInt(0, Inst);
+        return;
     }
     float rgba[4]{};
-    ReadColorVecAndAlpha(Inst, 1, 2, rgba);
-    const bool throughWalls = ReadIntArg(Inst, 3, 1) != 0;
+    ReadColorVecAndAlpha(Inst, 1u, 2u, rgba);
+    const bool throughWalls = ReadIntArg(Inst, 3u, 1) != 0;
     se::vm::AddInt(se::overlay::SetEntityHighlight(entNum, rgba, throughWalls) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Method_SetEntityHighlight(scr_entref_t entref) {
-    if (entref.classnum != 0u || se::vm::GetNumParam(Inst) < 3) {
+    if (entref.classnum != 0u || entref.entnum >= MAX_GENTITIES || se::vm::GetNumParam(Inst) < 3) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    if (Inst == SCRIPTINSTANCE_SERVER && !IsLiveServerEntity(static_cast<int>(entref.entnum))) {
         se::vm::AddInt(0, Inst);
         return;
     }
     float rgba[4]{};
-    ReadColorVecAndAlpha(Inst, 0, 1, rgba);
-    const bool throughWalls = ReadIntArg(Inst, 2, 1) != 0;
+    ReadColorVecAndAlpha(Inst, 0u, 1u, rgba);
+    const bool throughWalls = ReadIntArg(Inst, 2u, 1) != 0;
     se::vm::AddInt(se::overlay::SetEntityHighlight(entref.entnum, rgba, throughWalls) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ClearEntityHighlight() {
-    if (se::vm::GetNumParam(Inst) < 1) {
+    const int entNum = ReadEntNumArgSafe(Inst, 0u, false);
+    if (entNum < 0) {
         se::vm::AddInt(0, Inst);
         return;
-    }
-    int entNum = -1;
-    if (se::vm::GetType(0, Inst) == se::vm::kVarInteger) {
-        entNum = se::vm::GetInt(0, Inst);
-    } else if (se::vm::GetType(0, Inst) == se::vm::kVarPointer) {
-        const auto ref = se::vm::GetEntityRef(0, Inst);
-        if (ref.classnum == 0u) entNum = ref.entnum;
     }
     se::vm::AddInt(se::overlay::ClearEntityHighlight(entNum) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Method_ClearEntityHighlight(scr_entref_t entref) {
-    if (entref.classnum != 0u) {
+    if (entref.classnum != 0u || entref.entnum >= MAX_GENTITIES) {
         se::vm::AddInt(0, Inst);
         return;
     }
@@ -2144,45 +2279,41 @@ void __cdecl Builtin_SE_SetEntityOutline() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    int entNum = -1;
-    if (se::vm::GetType(0, Inst) == se::vm::kVarInteger) {
-        entNum = se::vm::GetInt(0, Inst);
-    } else if (se::vm::GetType(0, Inst) == se::vm::kVarPointer) {
-        const auto ref = se::vm::GetEntityRef(0, Inst);
-        if (ref.classnum == 0u) entNum = ref.entnum;
+    const int entNum = ReadEntNumArgSafe(Inst, 0u, true);
+    if (entNum < 0) {
+        se::vm::AddInt(0, Inst);
+        return;
     }
     float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
-    ReadColorVecAndAlpha(Inst, 1, 2, rgba);
-    const float width = ReadNumArg(Inst, 3, 1.0f);
-    const bool throughWalls = ReadIntArg(Inst, 4, 1) != 0;
+    ReadColorVecAndAlpha(Inst, 1u, 2u, rgba);
+    const float width = ReadNumArg(Inst, 3u, 1.0f);
+    const bool throughWalls = ReadIntArg(Inst, 4u, 1) != 0;
     se::vm::AddInt(SE_RenderSetEntityOutline(entNum, rgba[0], rgba[1], rgba[2], rgba[3], width, throughWalls) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Method_SE_SetEntityOutline(scr_entref_t entref) {
-    if (entref.classnum != 0u || se::vm::GetNumParam(Inst) < 1) {
+    if (entref.classnum != 0u || entref.entnum >= MAX_GENTITIES || se::vm::GetNumParam(Inst) < 1) {
+        se::vm::AddInt(0, Inst);
+        return;
+    }
+    if (Inst == SCRIPTINSTANCE_SERVER && !IsLiveServerEntity(static_cast<int>(entref.entnum))) {
         se::vm::AddInt(0, Inst);
         return;
     }
     float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
-    ReadColorVecAndAlpha(Inst, 0, 1, rgba);
-    const float width = ReadNumArg(Inst, 2, 1.0f);
-    const bool throughWalls = ReadIntArg(Inst, 3, 1) != 0;
+    ReadColorVecAndAlpha(Inst, 0u, 1u, rgba);
+    const float width = ReadNumArg(Inst, 2u, 1.0f);
+    const bool throughWalls = ReadIntArg(Inst, 3u, 1) != 0;
     se::vm::AddInt(SE_RenderSetEntityOutline(entref.entnum, rgba[0], rgba[1], rgba[2], rgba[3], width, throughWalls) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_ClearEntityOutline() {
-    if (se::vm::GetNumParam(Inst) < 1) {
+    const int entNum = ReadEntNumArgSafe(Inst, 0u, false);
+    if (entNum < 0) {
         se::vm::AddInt(0, Inst);
         return;
-    }
-    int entNum = -1;
-    if (se::vm::GetType(0, Inst) == se::vm::kVarInteger) {
-        entNum = se::vm::GetInt(0, Inst);
-    } else if (se::vm::GetType(0, Inst) == se::vm::kVarPointer) {
-        const auto ref = se::vm::GetEntityRef(0, Inst);
-        if (ref.classnum == 0u) entNum = ref.entnum;
     }
     SE_RenderClearEntityOutline(entNum);
     se::vm::AddInt(1, Inst);
@@ -2190,7 +2321,7 @@ void __cdecl Builtin_SE_ClearEntityOutline() {
 
 template <scriptInstance_t Inst>
 void __cdecl Method_SE_ClearEntityOutline(scr_entref_t entref) {
-    if (entref.classnum != 0u) {
+    if (entref.classnum != 0u || entref.entnum >= MAX_GENTITIES) {
         se::vm::AddInt(0, Inst);
         return;
     }
@@ -2206,18 +2337,16 @@ void __cdecl Builtin_SE_ClearAllEntityOutlines() {
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_AddDynamicLight() {
+    float origin[3]{}, rgb[3]{};
     if (se::vm::GetNumParam(Inst) < 3 ||
-        se::vm::GetType(0, Inst) != se::vm::kVarVector ||
-        se::vm::GetType(1, Inst) != se::vm::kVarVector) {
+        !ReadVec3ArgSafe(Inst, 0u, origin) ||
+        !ReadVec3ArgSafe(Inst, 1u, rgb)) {
         se::vm::AddInt(0, Inst);
         return;
     }
-    float origin[3]{}, rgb[3]{};
-    se::vm::GetVector(0, origin, Inst);
-    se::vm::GetVector(1, rgb, Inst);
-    const float radius = ReadNumArg(Inst, 2, 128.0f);
-    const float intensity = ReadNumArg(Inst, 3, 1.0f);
-    const int durMs = ReadIntArg(Inst, 4, 150);
+    const float radius = ReadNumArg(Inst, 2u, 128.0f);
+    const float intensity = ReadNumArg(Inst, 3u, 1.0f);
+    const int durMs = ReadIntArg(Inst, 4u, 150);
     const bool ok = se::overlay::AddDynamicLight(
         origin, rgb, radius, intensity, NowMs(),
         static_cast<std::uint32_t>((std::max)(16, durMs)));
@@ -2236,21 +2365,17 @@ void __cdecl Builtin_SE_SetStockHudHidden() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* comp = se::vm::GetString(0, Inst);
-    const bool hide = ReadIntArg(Inst, 1, 1) != 0;
-    const bool ok = (comp && se::overlay::SetStockHudHidden(comp, hide));
+    const char* comp = ReadStringArgSafe(Inst, 0u);
+    const bool hide = ReadIntArg(Inst, 1u, 1) != 0;
+    const bool ok = (comp && *comp && se::overlay::SetStockHudHidden(comp, hide));
     RefreshHealthHiddenFlag();
     se::vm::AddInt(ok ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_IsStockHudHidden() {
-    if (se::vm::GetNumParam(Inst) < 1) {
-        se::vm::AddInt(0, Inst);
-        return;
-    }
-    const char* comp = se::vm::GetString(0, Inst);
-    se::vm::AddInt((comp && se::overlay::IsStockHudHidden(comp)) ? 1 : 0, Inst);
+    const char* comp = ReadStringArgSafe(Inst, 0u);
+    se::vm::AddInt((comp && *comp && se::overlay::IsStockHudHidden(comp)) ? 1 : 0, Inst);
 }
 
 template <scriptInstance_t Inst>
@@ -2265,7 +2390,7 @@ void __cdecl Method_SetTextUnlimited(scr_entref_t entref) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
-    const char* txt = se::vm::GetString(0, SCRIPTINSTANCE_SERVER);
+    const char* txt = ReadStringArgSafe(SCRIPTINSTANCE_SERVER, 0u);
     if (!txt) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
@@ -2275,8 +2400,13 @@ void __cdecl Method_SetTextUnlimited(scr_entref_t entref) {
         se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
         return;
     }
-    // Clear stock configstring text index (+0x60) so stock HudElem doesn't double-draw
+    // Verify the HudElem slot is active (hudelem_s::type at +0x6E != HE_TYPE_FREE) before mutating.
     auto* elem = reinterpret_cast<std::uint8_t*>(kHudElemsAddr) + static_cast<std::size_t>(idx) * kHudElemStride;
+    if (elem[0x6Eu] == 0u) {
+        se::vm::AddInt(0, SCRIPTINSTANCE_SERVER);
+        return;
+    }
+    // Clear stock configstring text index (+0x60) so stock HudElem doesn't double-draw
     *reinterpret_cast<std::uint16_t*>(elem + 0x60u) = 0u;
     se::vm::AddInt(se::overlay::SetHudUnlimitedText(idx, txt) ? 1 : 0, SCRIPTINSTANCE_SERVER);
 }
@@ -2310,55 +2440,52 @@ void DrawWireframeSphere(const float origin[3], float radius, const float color[
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_Sphere() {
-    if (se::vm::GetNumParam(Inst) < 2) return;
     float origin[3]{};
-    se::vm::GetVector(0, origin, Inst);
-    const float radius = (std::max)(1.0f, ReadNumArg(Inst, 1, 16.0f));
+    if (se::vm::GetNumParam(Inst) < 2 || !ReadVec3ArgSafe(Inst, 0u, origin)) return;
+    const float radius = (std::max)(1.0f, (std::min)(16384.0f, ReadNumArg(Inst, 1u, 16.0f)));
     float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
-    ReadColorVecAndAlpha(Inst, 2, 3, rgba);
-    const int depthTest = ReadIntArg(Inst, 4, 0);
-    const int duration = ReadIntArg(Inst, 5, 1);
+    ReadColorVecAndAlpha(Inst, 2u, 3u, rgba);
+    const int depthTest = ReadIntArg(Inst, 4u, 0);
+    const int duration = (std::max)(1, ReadIntArg(Inst, 5u, 1));
     DrawWireframeSphere(origin, radius, rgba, depthTest, duration);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_DebugLine() {
-    if (se::vm::GetNumParam(Inst) < 2) return;
     float start[3]{}, end[3]{};
-    se::vm::GetVector(0, start, Inst);
-    se::vm::GetVector(1, end, Inst);
+    if (se::vm::GetNumParam(Inst) < 2 ||
+        !ReadVec3ArgSafe(Inst, 0u, start) ||
+        !ReadVec3ArgSafe(Inst, 1u, end)) return;
     float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
-    ReadColorVecAndAlpha(Inst, 2, 3, rgba);
-    const int depthTest = ReadIntArg(Inst, 4, 0);
-    const int duration = ReadIntArg(Inst, 5, 1);
+    ReadColorVecAndAlpha(Inst, 2u, 3u, rgba);
+    const int depthTest = ReadIntArg(Inst, 4u, 0);
+    const int duration = (std::max)(1, ReadIntArg(Inst, 5u, 1));
     CL_AddDebugLine(start, end, rgba, depthTest, duration);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_DebugBox() {
-    if (se::vm::GetNumParam(Inst) < 3) return;
     float origin[3]{}, mins[3]{}, maxs[3]{};
-    se::vm::GetVector(0, origin, Inst);
-    se::vm::GetVector(1, mins, Inst);
-    se::vm::GetVector(2, maxs, Inst);
+    if (se::vm::GetNumParam(Inst) < 3 ||
+        !ReadVec3ArgSafe(Inst, 0u, origin) ||
+        !ReadVec3ArgSafe(Inst, 1u, mins) ||
+        !ReadVec3ArgSafe(Inst, 2u, maxs)) return;
     float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
-    ReadColorVecAndAlpha(Inst, 3, 4, rgba);
-    const int depthTest = ReadIntArg(Inst, 5, 0);
-    const int duration = ReadIntArg(Inst, 6, 1);
+    ReadColorVecAndAlpha(Inst, 3u, 4u, rgba);
+    const int depthTest = ReadIntArg(Inst, 5u, 0);
+    const int duration = (std::max)(1, ReadIntArg(Inst, 6u, 1));
     kCL_AddDebugBox(origin, mins, maxs, rgba, depthTest, duration);
 }
 
 template <scriptInstance_t Inst>
 void __cdecl Builtin_SE_DebugPrint3D() {
-    if (se::vm::GetNumParam(Inst) < 2) return;
     float origin[3]{};
-    se::vm::GetVector(0, origin, Inst);
-    const char* txt = se::vm::GetString(1, Inst);
-    if (!txt) return;
+    const char* txt = ReadStringArgSafe(Inst, 1u);
+    if (se::vm::GetNumParam(Inst) < 2 || !ReadVec3ArgSafe(Inst, 0u, origin) || !txt) return;
     float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
-    ReadColorVecAndAlpha(Inst, 2, 3, rgba);
-    const float scale = ReadNumArg(Inst, 4, 1.0f);
-    const int duration = ReadIntArg(Inst, 5, 1);
+    ReadColorVecAndAlpha(Inst, 2u, 3u, rgba);
+    const float scale = (std::max)(0.05f, (std::min)(64.0f, ReadNumArg(Inst, 4u, 1.0f)));
+    const int duration = (std::max)(1, ReadIntArg(Inst, 5u, 1));
     kCL_AddDebugString(origin, rgba, scale, txt, duration);
 }
 
@@ -2451,10 +2578,25 @@ void SE_InstallRenderHooks() {
     const bool ok10 = guard.VerifyAndDetour("R_AddDObjToScene", 0x006BFDF0u,
         kExpRAddDObjToScene, sizeof(kExpRAddDObjToScene),
         reinterpret_cast<void*>(&hk_R_AddDObjToScene), reinterpret_cast<void**>(&R_AddDObjToScene_o));
+    static const std::uint8_t kExpREmitSpotBModel[] = {0x83, 0xEC, 0x34, 0x53, 0x8B, 0x5C, 0x24, 0x3C};
+    const bool ok11a = guard.VerifyAndDetour("R_EmitSpotLightBModelSurfs", 0x0071CAC0u,
+        kExpREmitSpotBModel, sizeof(kExpREmitSpotBModel),
+        reinterpret_cast<void*>(&hk_R_EmitSpotLightBModelSurfs),
+        &R_EmitSpotLightBModelSurfs_o);
+    static const std::uint8_t kExpREmitSpotWorld[] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0};
+    const bool ok11b = guard.VerifyAndDetour("R_EmitSpotLightWorldSurfs", 0x0071CBB0u,
+        kExpREmitSpotWorld, sizeof(kExpREmitSpotWorld),
+        reinterpret_cast<void*>(&hk_R_EmitSpotLightWorldSurfs),
+        reinterpret_cast<void**>(&R_EmitSpotLightWorldSurfs_o));
+    static const std::uint8_t kExpREmitSpotDObj[] = {0x83, 0xEC, 0x1C, 0xA1, 0x2C, 0x1F, 0xAD, 0x03};
+    const bool ok11 = guard.VerifyAndDetour("R_EmitSpotLightDObjSurfs", 0x0071D050u,
+        kExpREmitSpotDObj, sizeof(kExpREmitSpotDObj),
+        reinterpret_cast<void*>(&hk_R_EmitSpotLightDObjSurfs),
+        reinterpret_cast<void**>(&R_EmitSpotLightDObjSurfs_o));
 
     se::log::Info("render",
-        "render hooks installed img_rel=%d ownerdraw=%d ownerdraw_gfx=%d crosshair=%d health=%d he_destroy=%d he_reset=%d he_settext=%d r_reset=%d r_scene=%d r_dobj=%d",
-        ok1 ? 1 : 0, ok2 ? 1 : 0, ok2b ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0, ok5 ? 1 : 0, ok6 ? 1 : 0, ok7 ? 1 : 0, ok8 ? 1 : 0, ok9 ? 1 : 0, ok10 ? 1 : 0);
+        "render hooks installed img_rel=%d ownerdraw=%d ownerdraw_gfx=%d crosshair=%d health=%d he_destroy=%d he_reset=%d he_settext=%d r_reset=%d r_scene=%d r_dobj=%d r_spot_bmodel=%d r_spot_world=%d r_spot_dobj=%d",
+        ok1 ? 1 : 0, ok2 ? 1 : 0, ok2b ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0, ok5 ? 1 : 0, ok6 ? 1 : 0, ok7 ? 1 : 0, ok8 ? 1 : 0, ok9 ? 1 : 0, ok10 ? 1 : 0, ok11a ? 1 : 0, ok11b ? 1 : 0, ok11 ? 1 : 0);
 }
 
 void SE_RegisterRenderBuiltins() {
@@ -2583,10 +2725,10 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
             if (!hasSurf) continue;
             sawSurfMatch = true;
 
-            const float dx = drawPos[0] - inst.origin[0];
-            const float dy = drawPos[1] - inst.origin[1];
-            const float dz = drawPos[2] - inst.origin[2];
-            const float distSq = dx * dx + dy * dy + dz * dz;
+            const float deltaX = drawPos[0] - inst.origin[0];
+            const float deltaY = drawPos[1] - inst.origin[1];
+            const float deltaZ = drawPos[2] - inst.origin[2];
+            const float distSq = deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ;
             const float maxR = isSkinned ? (std::max)(56.0f, inst.radius * 2.0f) : (std::max)(24.0f, inst.radius * 1.5f);
             if (!isSkinned) {
                 if (distSq > maxR * maxR) continue;
@@ -2783,6 +2925,7 @@ void SE_OnPostDrawXModelSurf(GfxCmdBufContext context, const XSurface* xsurf, bo
 void SE_ShutdownRender(scriptInstance_t inst) {
     if (inst != SCRIPTINSTANCE_SERVER) return;
     se::overlay::ResetForMapShutdown();
+    g_pendingOverlayTexPurge.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_outlineListMutex);
         g_stagingOutlineInsts.clear();
@@ -2857,4 +3000,33 @@ bool SE_RenderLoadPostShaderOrdered(const char* id, const char* relPath, int pas
 
 std::uint64_t SE_GetTotalPresentFrames() {
     return g_totalPresentFrames.load(std::memory_order_relaxed);
+}
+
+bool SE_IsActiveGameplayForOverlays() {
+    const int connState = *reinterpret_cast<const int*>(kClientConnStateAddr);
+    if (connState != 10) return false; // Require CA_ACTIVE
+    const std::uint32_t keyCatchers = *reinterpret_cast<const std::uint32_t*>(kClientKeyCatchersAddr);
+    if ((keyCatchers & kKeyCatchUiMask) != 0u) return false; // Hide during pause/menu UI
+    dvar_s* clPaused = Dvar_FindVar("cl_paused");
+    if (clPaused && clPaused->current.integer != 0) return false;
+    return true;
+}
+
+void SE_RenderRestoreSwappedImageIfOwned(GfxImage* image) {
+    if (!image) return;
+    std::string evictedKey;
+    {
+        std::lock_guard<std::mutex> lock(g_swapMapMutex);
+        for (auto it = g_swappedImages.begin(); it != g_swappedImages.end(); ++it) {
+            if (it->second.gfx_image == image) {
+                RestoreSwappedImageRecordLocked(it->second);
+                evictedKey = it->first;
+                g_swappedImages.erase(it);
+                break;
+            }
+        }
+    }
+    if (!evictedKey.empty()) {
+        se::overlay::MarkImageSwapProcessed(evictedKey, true);
+    }
 }

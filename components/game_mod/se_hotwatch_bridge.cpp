@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "se_geom3d_bridge.hpp"
 #include "se_hotwatch_bridge.hpp"
 #include "se_script_vm.hpp"
 #include "se_stdlib_bridge.hpp"
@@ -13,9 +14,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -59,9 +62,11 @@ std::mutex g_cbMutex;
 SeHotWatchCallbacks g_callbacks{};
 
 // Render-thread owned D3D9 sampler texture cache (keyed by lowercase normalized relPath).
+std::mutex g_samplerCacheMutex;
 IDirect3DDevice9* g_boundDevice = nullptr;
 std::unordered_map<std::string, CachedSamplerTexture> g_samplerTexCache;
 std::atomic<bool> g_pendingTexPurge{false};
+std::atomic<std::uint32_t> g_boundSamplerSlotMask{0u};
 
 std::string ToLowerAscii(std::string_view s) {
     std::string out;
@@ -72,12 +77,29 @@ std::string ToLowerAscii(std::string_view s) {
     return out;
 }
 
+int SafeFloatToInt(float v, int defVal) {
+    if (!std::isfinite(v)) return defVal;
+    const double d = static_cast<double>(v);
+    constexpr double kMaxI = static_cast<double>((std::numeric_limits<int>::max)());
+    constexpr double kMinI = static_cast<double>((std::numeric_limits<int>::min)());
+    if (d >= kMaxI) return (std::numeric_limits<int>::max)();
+    if (d <= kMinI) return (std::numeric_limits<int>::min)();
+    return static_cast<int>(d);
+}
+
 int ReadIntArg(scriptInstance_t inst, unsigned int idx, int defVal) {
     if (se::vm::GetNumParam(inst) <= idx) return defVal;
     const int t = se::vm::GetType(idx, inst);
     if (t == se::vm::kVarInteger) return se::vm::GetInt(idx, inst);
-    if (t == se::vm::kVarFloat) return static_cast<int>(se::vm::GetFloat(idx, inst));
+    if (t == se::vm::kVarFloat) return SafeFloatToInt(se::vm::GetFloat(idx, inst), defVal);
     return defVal;
+}
+
+const char* ReadStringArgSafe(scriptInstance_t inst, unsigned int idx) {
+    if (se::vm::GetNumParam(inst) <= idx) return nullptr;
+    const int t = se::vm::GetType(idx, inst);
+    if (t != se::vm::kVarString && t != se::vm::kVarIString) return nullptr;
+    return se::vm::GetString(idx, inst);
 }
 
 void EnsureHotWatchDvar() {
@@ -105,7 +127,7 @@ void SyncHotWatchEnabledFromDvar() {
     }
 }
 
-void ReleaseAllSamplerTexturesOnRenderThread() {
+void ReleaseAllSamplerTexturesLocked() {
     for (auto& kv : g_samplerTexCache) {
         if (kv.second.tex) {
             kv.second.tex->Release();
@@ -115,8 +137,14 @@ void ReleaseAllSamplerTexturesOnRenderThread() {
     g_samplerTexCache.clear();
 }
 
+void ReleaseAllSamplerTexturesOnRenderThread() {
+    std::lock_guard<std::mutex> lock(g_samplerCacheMutex);
+    ReleaseAllSamplerTexturesLocked();
+}
+
 void InvalidateSamplerTextureOnRenderThread(std::string_view normalizedRelPath) {
     const std::string key = ToLowerAscii(normalizedRelPath);
+    std::lock_guard<std::mutex> lock(g_samplerCacheMutex);
     auto it = g_samplerTexCache.find(key);
     if (it != g_samplerTexCache.end()) {
         if (it->second.tex) {
@@ -132,19 +160,22 @@ IDirect3DTexture9* GetOrCreateSamplerTextureOnRenderThread(
     const se::hotwatch::ShaderTextureBinding& binding) {
     if (!dev || binding.normalized_rel_path.empty()) return nullptr;
 
-    if (g_boundDevice != dev) {
-        ReleaseAllSamplerTexturesOnRenderThread();
-        g_boundDevice = dev;
-    }
-
     const std::string key = ToLowerAscii(binding.normalized_rel_path);
-    auto it = g_samplerTexCache.find(key);
-    if (it != g_samplerTexCache.end()) {
-        if (it->second.tex) {
-            return it->second.tex;
+    {
+        std::lock_guard<std::mutex> lock(g_samplerCacheMutex);
+        if (g_boundDevice != dev) {
+            ReleaseAllSamplerTexturesLocked();
+            g_boundDevice = dev;
         }
-        if (it->second.load_failed && it->second.failed_gen == binding.generation) {
-            return nullptr;
+
+        auto it = g_samplerTexCache.find(key);
+        if (it != g_samplerTexCache.end()) {
+            if (it->second.tex) {
+                return it->second.tex;
+            }
+            if (it->second.load_failed && it->second.failed_gen == binding.generation) {
+                return nullptr;
+            }
         }
     }
 
@@ -155,29 +186,23 @@ IDirect3DTexture9* GetOrCreateSamplerTextureOnRenderThread(
             binding.normalized_rel_path, kSamplerImageExts, absPath, &reason)) {
         se::log::Warn("hotwatch", "sampler texture '%s' resolve failed: %s",
                       binding.normalized_rel_path.c_str(), reason.c_str());
+        std::lock_guard<std::mutex> lock(g_samplerCacheMutex);
         g_samplerTexCache[key] = CachedSamplerTexture{nullptr, 0u, 0u, binding.generation, true};
         return nullptr;
     }
 
     std::ifstream ifs(absPath, std::ios::binary);
     if (!ifs.is_open()) {
+        std::lock_guard<std::mutex> lock(g_samplerCacheMutex);
         g_samplerTexCache[key] = CachedSamplerTexture{nullptr, 0u, 0u, binding.generation, true};
         return nullptr;
     }
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(ifs)),
                                     std::istreambuf_iterator<char>());
     if (bytes.empty() || bytes.size() > se::sfs::kMaxFileBytes) {
+        std::lock_guard<std::mutex> lock(g_samplerCacheMutex);
         g_samplerTexCache[key] = CachedSamplerTexture{nullptr, 0u, 0u, binding.generation, true};
         return nullptr;
-    }
-
-    if (g_samplerTexCache.size() >= kMaxCachedSamplerTextures &&
-        g_samplerTexCache.find(key) == g_samplerTexCache.end()) {
-        auto victim = g_samplerTexCache.begin();
-        if (victim->second.tex) {
-            victim->second.tex->Release();
-        }
-        g_samplerTexCache.erase(victim);
     }
 
     const DWORD usage = IsD3D9ExAvailable() ? D3DUSAGE_DYNAMIC : 0u;
@@ -192,10 +217,31 @@ IDirect3DTexture9* GetOrCreateSamplerTextureOnRenderThread(
     if (FAILED(hr) || !tex) {
         se::log::Warn("hotwatch", "D3DXCreateTextureFromFileInMemoryEx failed for '%s' hr=0x%08X",
                       binding.normalized_rel_path.c_str(), static_cast<unsigned int>(hr));
+        std::lock_guard<std::mutex> lock(g_samplerCacheMutex);
         g_samplerTexCache[key] = CachedSamplerTexture{nullptr, 0u, 0u, binding.generation, true};
         return nullptr;
     }
 
+    std::lock_guard<std::mutex> lock(g_samplerCacheMutex);
+    if (g_boundDevice != dev) {
+        tex->Release();
+        return nullptr;
+    }
+    auto existing = g_samplerTexCache.find(key);
+    if (existing != g_samplerTexCache.end()) {
+        if (existing->second.tex) {
+            existing->second.tex->Release();
+        }
+        existing->second = CachedSamplerTexture{tex, info.Width, info.Height, 0u, false};
+        return tex;
+    }
+    if (g_samplerTexCache.size() >= kMaxCachedSamplerTextures) {
+        auto victim = g_samplerTexCache.begin();
+        if (victim->second.tex) {
+            victim->second.tex->Release();
+        }
+        g_samplerTexCache.erase(victim);
+    }
     g_samplerTexCache[key] = CachedSamplerTexture{tex, info.Width, info.Height, 0u, false};
     return tex;
 }
@@ -244,6 +290,14 @@ bool DefaultReloadImage(const se::hotwatch::DirtyAssetEvent& ev) {
     // Evict any cached shader sampler texture so it reloads on the next draw.
     const bool wasSamplerTex = se::hotwatch::IsRelPathBoundAsShaderTexture(ev.normalized_rel_path);
     InvalidateSamplerTextureOnRenderThread(ev.normalized_rel_path);
+
+    // L5-02: Route animated-image targets to se::geom3d reload instead of static RequestImageSwap.
+    bool matchedAnimated = false;
+    const bool animOk = SE_Geom3dReloadAnimatedImage(
+        ev.target_id.c_str(), ev.normalized_rel_path.c_str(), ev.abs_path, &matchedAnimated);
+    if (matchedAnimated) {
+        return animOk;
+    }
 
     if (se::overlay::IsImageSwapped(ev.target_id)) {
         std::ifstream ifs(ev.abs_path, std::ios::binary);
@@ -312,9 +366,9 @@ void __cdecl Builtin_SE_SetShaderTexture() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* shaderId = se::vm::GetString(0, Inst);
-    const int slot = ReadIntArg(Inst, 1, -1);
-    const char* sourceSpec = se::vm::GetString(2, Inst);
+    const char* shaderId = ReadStringArgSafe(Inst, 0u);
+    const int slot = ReadIntArg(Inst, 1u, -1);
+    const char* sourceSpec = ReadStringArgSafe(Inst, 2u);
     if (!shaderId || !*shaderId || !sourceSpec || !*sourceSpec) {
         se::vm::AddInt(0, Inst);
         return;
@@ -354,8 +408,8 @@ void __cdecl Builtin_SE_ClearShaderTexture() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* shaderId = se::vm::GetString(0, Inst);
-    const int slot = ReadIntArg(Inst, 1, -1);
+    const char* shaderId = ReadStringArgSafe(Inst, 0u);
+    const int slot = ReadIntArg(Inst, 1u, -1);
     const bool ok = (shaderId && *shaderId) && se::hotwatch::ClearShaderTexture(shaderId, slot);
     se::vm::AddInt(ok ? 1 : 0, Inst);
 }
@@ -370,15 +424,15 @@ void __cdecl Builtin_SE_WatchAsset() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* relPath = se::vm::GetString(0, Inst);
+    const char* relPath = ReadStringArgSafe(Inst, 0u);
     if (!relPath || !*relPath) {
         se::vm::AddInt(0, Inst);
         return;
     }
 
     se::hotwatch::AssetKind kind = se::hotwatch::AssetKind::Auto;
-    if (argc >= 2 && se::vm::GetType(1, Inst) == se::vm::kVarString) {
-        const char* kindStr = se::vm::GetString(1, Inst);
+    if (argc >= 2) {
+        const char* kindStr = ReadStringArgSafe(Inst, 1u);
         if (kindStr && *kindStr && !se::hotwatch::ParseAssetKind(kindStr, kind)) {
             se::log::Warn("hotwatch", "SE_WatchAsset invalid kind '%s'", kindStr);
             se::vm::AddInt(0, Inst);
@@ -387,8 +441,8 @@ void __cdecl Builtin_SE_WatchAsset() {
     }
 
     std::string targetId;
-    if (argc >= 3 && se::vm::GetType(2, Inst) == se::vm::kVarString) {
-        const char* tid = se::vm::GetString(2, Inst);
+    if (argc >= 3) {
+        const char* tid = ReadStringArgSafe(Inst, 2u);
         if (tid) targetId = tid;
     }
 
@@ -435,7 +489,7 @@ void __cdecl Builtin_SE_UnwatchAsset() {
         se::vm::AddInt(0, Inst);
         return;
     }
-    const char* relPath = se::vm::GetString(0, Inst);
+    const char* relPath = ReadStringArgSafe(Inst, 0u);
     const bool ok = (relPath && *relPath) && se::hotwatch::UnwatchAsset(relPath);
     se::vm::AddInt(ok ? 1 : 0, Inst);
 }
@@ -488,9 +542,12 @@ void SE_HotWatchTickOnRenderThread(IDirect3DDevice9* dev) {
         }
     }
 
-    if (dev && g_boundDevice != dev) {
-        ReleaseAllSamplerTexturesOnRenderThread();
-        g_boundDevice = dev;
+    if (dev) {
+        std::lock_guard<std::mutex> lock(g_samplerCacheMutex);
+        if (g_boundDevice != dev) {
+            ReleaseAllSamplerTexturesLocked();
+            g_boundDevice = dev;
+        }
     }
 
     SyncHotWatchEnabledFromDvar();
@@ -593,6 +650,7 @@ void SE_HotWatchBindSamplers(IDirect3DDevice9* dev, const char* shaderId) {
         resolveRt = g_callbacks.resolve_rt_tex;
     }
 
+    std::uint32_t boundMask = 0u;
     for (const auto& b : bindings) {
         if (b.slot < se::hotwatch::kMinShaderTextureSlot ||
             b.slot > se::hotwatch::kMaxShaderTextureSlot) {
@@ -611,6 +669,7 @@ void SE_HotWatchBindSamplers(IDirect3DDevice9* dev, const char* shaderId) {
         const DWORD sampler = static_cast<DWORD>(b.slot);
         dev->SetTexture(sampler, tex);
         if (tex) {
+            boundMask |= (1u << static_cast<unsigned int>(b.slot));
             dev->SetSamplerState(sampler, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
             dev->SetSamplerState(sampler, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
             dev->SetSamplerState(sampler, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
@@ -618,21 +677,32 @@ void SE_HotWatchBindSamplers(IDirect3DDevice9* dev, const char* shaderId) {
             dev->SetSamplerState(sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
         }
     }
+    if (boundMask != 0u) {
+        g_boundSamplerSlotMask.fetch_or(boundMask, std::memory_order_acq_rel);
+    }
 }
 
 void SE_HotWatchUnbindSamplers(IDirect3DDevice9* dev) {
-    if (!dev || !se::hotwatch::HasAnyShaderTextures()) {
+    if (g_boundSamplerSlotMask.load(std::memory_order_acquire) == 0u) {
+        return;
+    }
+    const std::uint32_t mask = g_boundSamplerSlotMask.exchange(0u, std::memory_order_acq_rel);
+    if (!dev || mask == 0u) {
         return;
     }
     for (int slot = se::hotwatch::kMinShaderTextureSlot;
          slot <= se::hotwatch::kMaxShaderTextureSlot; ++slot) {
-        dev->SetTexture(static_cast<DWORD>(slot), nullptr);
+        if ((mask & (1u << static_cast<unsigned int>(slot))) != 0u) {
+            dev->SetTexture(static_cast<DWORD>(slot), nullptr);
+        }
     }
 }
 
 void SE_HotWatchOnDeviceLost() {
     g_pendingTexPurge.store(false, std::memory_order_release);
-    ReleaseAllSamplerTexturesOnRenderThread();
+    g_boundSamplerSlotMask.store(0u, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_samplerCacheMutex);
+    ReleaseAllSamplerTexturesLocked();
     g_boundDevice = nullptr;
 }
 
