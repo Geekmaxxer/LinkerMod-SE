@@ -12,6 +12,7 @@ void SE_ShutdownCoop(scriptInstance_t inst);
 bool SE_CoopHandleServerCmd(int clientNum, const char* channel, const char* payload);
 bool SE_CoopHandleClientCmd(const char* channel, const char* payload);
 void SE_CoopTickTimeouts();
+void SE_CoopTickClient();
 const LmseNetApi* SE_GetNetApi();
 
 // Optional Wave 8 ImGui UI handler wiring for per-client targeted UI methods

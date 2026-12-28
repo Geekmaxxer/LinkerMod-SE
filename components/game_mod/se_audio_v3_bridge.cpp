@@ -39,6 +39,7 @@ constexpr int kContentsWaterMask     = 0x00000020; // CONTENTS_WATER (water volu
 
 constexpr float kTraceRateHz         = 15.0f;
 constexpr float kTraceIntervalSec    = 1.0f / kTraceRateHz;
+constexpr float kV3UpdateIntervalSec = 0.05f; // 20 Hz game-rate audio geometry/Doppler step
 
 static_assert(sizeof(col_context_t) == 0x28u, "col_context_t must be 40 bytes");
 static_assert(sizeof(trace_t) == 0x38u, "trace_t must be 56 bytes");
@@ -47,6 +48,7 @@ bool g_traceAddrsChecked = false;
 bool g_gTraceVerified = false;
 bool g_colCtxVerified = false;
 float g_traceAccumSec = kTraceIntervalSec; // run initial trace on first active frame
+float g_v3StepAccumSec = kV3UpdateIntervalSec; // run initial step on first active frame
 
 struct CachedTraceState {
     std::uint32_t handle = 0u;
@@ -361,6 +363,7 @@ void SE_AudioV3UpdateOnGameFrame(float dtSec) {
     // Lock-free atomic fast-path skip: zero overhead when no voice uses v3 occlusion/Doppler.
     if (!se::audio_v3::HasActiveVoices()) {
         g_traceAccumSec = kTraceIntervalSec;
+        g_v3StepAccumSec = kV3UpdateIntervalSec;
         return;
     }
 
@@ -369,6 +372,15 @@ void SE_AudioV3UpdateOnGameFrame(float dtSec) {
     }
     const float clampedDt = (dtSec > 0.25f) ? 0.25f : dtSec;
 
+    // Accumulate high-frequency poll-loop deltas to a steady 20 Hz geometry/Doppler step
+    // so scripts updating 3D emitters at 10-20 Hz never see Doppler velocity decay between ticks.
+    g_v3StepAccumSec += clampedDt;
+    if (g_v3StepAccumSec < kV3UpdateIntervalSec) {
+        return;
+    }
+    const float stepDt = (g_v3StepAccumSec > 0.25f) ? 0.25f : g_v3StepAccumSec;
+    g_v3StepAccumSec = 0.0f;
+
     float listenerPos[3]{0.0f, 0.0f, 0.0f};
     if (TryReadLiveListenerPosSeh(listenerPos) == 0) {
         return;
@@ -376,7 +388,7 @@ void SE_AudioV3UpdateOnGameFrame(float dtSec) {
 
     EnsureTraceAddressesVerified();
 
-    g_traceAccumSec += clampedDt;
+    g_traceAccumSec += stepDt;
     const bool doRaycastTick = (g_traceAccumSec >= kTraceIntervalSec);
     if (doRaycastTick) {
         g_traceAccumSec = 0.0f;
@@ -432,7 +444,7 @@ void SE_AudioV3UpdateOnGameFrame(float dtSec) {
         se::audio_v3::UpdateVoiceGeometry(
             h, voicePos, listenerPos,
             g_cachedListenerUnderwater, voiceUnderwater, losBlocked,
-            clampedDt);
+            stepDt);
 
         if (!se::audio_v3::GetVoiceEffectiveParams(h, snap)) {
             continue;
@@ -461,4 +473,5 @@ void SE_ShutdownAudioV3() {
     g_traceCache.fill(CachedTraceState{});
     g_cachedListenerUnderwater = false;
     g_traceAccumSec = kTraceIntervalSec;
+    g_v3StepAccumSec = kV3UpdateIntervalSec;
 }

@@ -83,12 +83,14 @@ std::atomic<std::uint32_t> g_nextClientMsgId{1u};
 std::mutex g_outboundServerMutex;
 std::deque<OutboundChunk> g_outboundServerQueue;
 std::atomic<std::size_t> g_outboundServerPending{0u};
+std::size_t g_serverChunksSentThisTick = 0u;
 
 std::mutex g_outboundClientMutex;
 std::deque<std::string> g_outboundClientQueue;
 std::atomic<std::size_t> g_outboundClientPending{0u};
 
 std::atomic<std::uint64_t> g_lastEvictMs{0u};
+std::atomic<std::uint64_t> g_lastClientEvictMs{0u};
 std::atomic<int> g_serverNetDepth{0};
 std::atomic<int> g_clientNetDepth{0};
 constexpr int kMaxNetRecursionDepth = 4;
@@ -322,19 +324,13 @@ bool SendLargeToClientInternal(int clientNum, const char* channel, const char* p
         return false;
     }
 
-    if (g_outboundServerQueue.empty() && cmds.size() <= kImmediateChunkBurst) {
-        for (const auto& cmd : cmds) {
-            se::vm::SV_GameSendServerCommand(clientNum, 1 /* SV_CMD_RELIABLE */, cmd.c_str());
-        }
-        return true;
-    }
-
+    // Enforce strict per-server-tick reliable command pacing so rapid bursts of
+    // small or large messages never overflow svs.clients[i].reliableCommands[128].
     const bool hadPending = !g_outboundServerQueue.empty();
-    std::size_t sentNow = 0u;
     for (auto& cmd : cmds) {
-        if (!hadPending && sentNow < kImmediateChunkBurst) {
+        if (!hadPending && g_serverChunksSentThisTick < kImmediateChunkBurst) {
             se::vm::SV_GameSendServerCommand(clientNum, 1 /* SV_CMD_RELIABLE */, cmd.c_str());
-            ++sentNow;
+            ++g_serverChunksSentThisTick;
         } else {
             g_outboundServerQueue.push_back(OutboundChunk{clientNum, std::move(cmd)});
         }
@@ -352,23 +348,18 @@ bool SendLargeToServerInternal(const char* channel, const char* payload) {
         return false;
     }
 
+    // Always enqueue and let SE_CoopTickClient() (on the client main thread in
+    // CL_FinishMove right before CL_WritePacket) call CL_AddReliableCommand under
+    // the closed-loop ACK window. This guarantees zero data races on
+    // clc.reliableSequence / clc.reliableCommands[] across server/client threads.
     std::lock_guard<std::mutex> lock(g_outboundClientMutex);
     if (g_outboundClientQueue.size() + cmds.size() > kMaxQueuedChunks) {
         se::log::Warn("coop", "client outbound chunk queue full; dropping msgId=%u ch=%s", msgId, channel);
         return false;
     }
 
-    // Closed-loop ACK-gated sending: never exceed kMaxClientChunksInFlight unacknowledged commands
-    // so CL_WritePacket's 2048-byte buffer (which re-serializes [reliableAcknowledge+1..reliableSequence]) never overflows.
-    const bool hadPending = !g_outboundClientQueue.empty();
-    int inFlight = ReadClientReliableInFlight();
     for (auto& cmd : cmds) {
-        if (!hadPending && inFlight < kMaxClientChunksInFlight) {
-            se::vm::CL_AddReliableCommand(0, cmd.c_str());
-            ++inFlight;
-        } else {
-            g_outboundClientQueue.push_back(std::move(cmd));
-        }
+        g_outboundClientQueue.push_back(std::move(cmd));
     }
     g_outboundClientPending.store(g_outboundClientQueue.size(), std::memory_order_release);
     return true;
@@ -1092,6 +1083,7 @@ void SE_ShutdownCoop(scriptInstance_t inst) {
         {
             std::lock_guard<std::mutex> lock(g_outboundServerMutex);
             g_outboundServerQueue.clear();
+            g_serverChunksSentThisTick = 0u;
             g_outboundServerPending.store(0u, std::memory_order_release);
         }
         g_serverNetDepth.store(0, std::memory_order_release);
@@ -1178,24 +1170,44 @@ bool SE_CoopHandleClientCmd(const char* channel, const char* payload) {
 void SE_CoopTickTimeouts() {
     CheckAndWarnInvalidMaxClientsOverride();
 
-    // Drain paced server->client chunks (fast atomic check first)
-    if (g_outboundServerPending.load(std::memory_order_acquire) > 0u) {
+    // Drain paced server->client chunks on the server thread (fast atomic check first)
+    {
         std::vector<OutboundChunk> batch;
-        batch.reserve(kMaxChunksPerTick);
         {
             std::lock_guard<std::mutex> lock(g_outboundServerMutex);
-            while (!g_outboundServerQueue.empty() && batch.size() < kMaxChunksPerTick) {
-                batch.push_back(std::move(g_outboundServerQueue.front()));
-                g_outboundServerQueue.pop_front();
+            g_serverChunksSentThisTick = 0u;
+            if (!g_outboundServerQueue.empty()) {
+                batch.reserve(kMaxChunksPerTick);
+                while (!g_outboundServerQueue.empty() && batch.size() < kMaxChunksPerTick) {
+                    batch.push_back(std::move(g_outboundServerQueue.front()));
+                    g_outboundServerQueue.pop_front();
+                }
+                g_serverChunksSentThisTick = batch.size();
+                g_outboundServerPending.store(g_outboundServerQueue.size(), std::memory_order_release);
             }
-            g_outboundServerPending.store(g_outboundServerQueue.size(), std::memory_order_release);
         }
         for (const auto& item : batch) {
             se::vm::SV_GameSendServerCommand(item.targetClientNum, 1 /* SV_CMD_RELIABLE */, item.wireCmd.c_str());
         }
     }
 
-    // Drain paced client->server chunks under closed-loop ACK window (never exceed kMaxClientChunksInFlight)
+    // Periodic eviction of stale incomplete server-side chunk buffers
+    const std::uint64_t now = NowMs();
+    std::uint64_t prev = g_lastEvictMs.load(std::memory_order_relaxed);
+    if (now >= prev && (now - prev) >= kEvictCheckIntervalMs) {
+        if (g_lastEvictMs.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
+            const std::size_t evSrv = g_serverReassembler.EvictExpired(now, se::net::kDefaultTimeoutMs);
+            if (evSrv > 0u) {
+                se::log::Warn("coop", "evicted expired incomplete chunk buffers server=%u",
+                              static_cast<unsigned int>(evSrv));
+            }
+        }
+    }
+}
+
+void SE_CoopTickClient() {
+    // Runs strictly on the client main thread (inside hk_CL_FinishMove, right before
+    // CL_WritePacket) so CL_AddReliableCommand never races with CL_WritePacket.
     if (g_outboundClientPending.load(std::memory_order_acquire) > 0u) {
         const int inFlight = ReadClientReliableInFlight();
         const int budget = kMaxClientChunksInFlight - inFlight;
@@ -1216,16 +1228,15 @@ void SE_CoopTickTimeouts() {
         }
     }
 
-    // Periodic eviction of stale incomplete chunk buffers
+    // Periodic eviction of stale incomplete client-side chunk buffers
     const std::uint64_t now = NowMs();
-    std::uint64_t prev = g_lastEvictMs.load(std::memory_order_relaxed);
+    std::uint64_t prev = g_lastClientEvictMs.load(std::memory_order_relaxed);
     if (now >= prev && (now - prev) >= kEvictCheckIntervalMs) {
-        if (g_lastEvictMs.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
-            const std::size_t evSrv = g_serverReassembler.EvictExpired(now, se::net::kDefaultTimeoutMs);
+        if (g_lastClientEvictMs.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
             const std::size_t evCli = g_clientReassembler.EvictExpired(now, se::net::kDefaultTimeoutMs);
-            if (evSrv > 0u || evCli > 0u) {
-                se::log::Warn("coop", "evicted expired incomplete chunk buffers server=%u client=%u",
-                              static_cast<unsigned int>(evSrv), static_cast<unsigned int>(evCli));
+            if (evCli > 0u) {
+                se::log::Warn("coop", "evicted expired incomplete chunk buffers client=%u",
+                              static_cast<unsigned int>(evCli));
             }
         }
     }

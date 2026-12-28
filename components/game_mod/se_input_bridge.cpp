@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "se_input_bridge.hpp"
+#include "se_coop_bridge.hpp"
 #include "../se_core/se_gamepad.hpp"
 #include <chrono>
 #include "se_script_vm.hpp"
@@ -150,6 +151,7 @@ int __cdecl hk_CL_MouseEvent(int clientX, int clientY, int deltaX, int deltaY) {
 }
 
 char __fastcall hk_CL_FinishMove(char* cmd, void* /*edx*/) {
+    SE_CoopTickClient();
     const char res = CL_FinishMove_o(cmd);
 
     const std::uint32_t mask = se::input::GetConsumeMask();

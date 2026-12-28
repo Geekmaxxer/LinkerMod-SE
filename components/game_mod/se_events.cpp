@@ -35,6 +35,7 @@
 #include "../se_core/se_script_detours.hpp"
 
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -206,13 +207,25 @@ void __cdecl hk_Scr_ShutdownSystem(scriptInstance_t inst, unsigned int sys, int 
     Scr_ShutdownSystem_o(inst, sys, bComplete);
 }
 
+std::chrono::steady_clock::time_point g_lastServerTickTime{};
+bool g_hasServerTickTime = false;
+
 void __cdecl hk_SV_MapRestart() {
+    const auto now = std::chrono::steady_clock::now();
+    float dtSec = 0.05f;
+    if (g_hasServerTickTime) {
+        const float elapsed = std::chrono::duration<float>(now - g_lastServerTickTime).count();
+        dtSec = (elapsed < 0.0005f) ? 0.0005f : ((elapsed > 0.1f) ? 0.1f : elapsed);
+    }
+    g_lastServerTickTime = now;
+    g_hasServerTickTime = true;
+
     SE_TickOnActiveQueue();
-    SE_ClientEntsTickServer(0.05f);
+    SE_ClientEntsTickServer(dtSec);
     SE_VmUtilsTickServer();
-    SE_ProjectileV2TickServer(0.05f);
+    SE_ProjectileV2TickServer(dtSec);
     SE_NetVarsTick();
-    SE_AudioV3UpdateOnGameFrame(0.05f);
+    SE_AudioV3UpdateOnGameFrame(dtSec);
     const int restartPending = *reinterpret_cast<const int*>(0x027F7064u);
     const bool svRunning = (com_sv_running != nullptr && com_sv_running->current.enabled);
     if (restartPending != 0 && svRunning) {
