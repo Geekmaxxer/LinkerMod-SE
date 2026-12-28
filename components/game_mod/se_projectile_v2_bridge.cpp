@@ -450,8 +450,8 @@ int __cdecl hk_FireWeapon(gentity_s* ent, int gametime, int eventParm) {
 
 #if defined(_M_IX86)
 static int __cdecl CallBulletProcessOriginal(gentity_s* attacker,
-                                             BulletFireParams* bp,
-                                             void* br,
+                                             BulletFireParams* fireParams,
+                                             void* traceRes,
                                              WeaponVariantDef* weapVariantDef,
                                              int dFlags,
                                              int gameTime,
@@ -465,8 +465,8 @@ static int __cdecl CallBulletProcessOriginal(gentity_s* attacker,
         push gameTime
         push dFlags
         push weapVariantDef
-        push br
-        push bp
+        push traceRes
+        push fireParams
         mov eax, attacker
         call origFn
         add esp, 0x1C
@@ -476,23 +476,23 @@ static int __cdecl CallBulletProcessOriginal(gentity_s* attacker,
 }
 
 static int __cdecl Bullet_Process_Impl(gentity_s* attacker,
-                                       BulletFireParams* bp,
-                                       void* br,
+                                       BulletFireParams* fireParams,
+                                       void* traceRes,
                                        WeaponVariantDef* weapVariantDef,
                                        int dFlags,
                                        int gameTime,
                                        int* outImpactFlags,
                                        int processFx) {
     const int ret = CallBulletProcessOriginal(
-        attacker, bp, br, weapVariantDef, dFlags, gameTime, outImpactFlags, processFx);
+        attacker, fireParams, traceRes, weapVariantDef, dFlags, gameTime, outImpactFlags, processFx);
 
-    if (br != nullptr &&
+    if (traceRes != nullptr &&
         se::proj_v2::HasWeaponLifecycleListeners(se::proj_v2::WeaponEventKind::BulletImpact) &&
         se::vm::IsVmActive(SCRIPTINSTANCE_SERVER)) {
         ScopedWeaponDepth guard(se::proj_v2::WeaponEventKind::BulletImpact);
         if (guard.entered) {
             BulletImpactPod pod{};
-            if (ReadBulletTraceResultsSeh(br, &pod) != 0) {
+            if (ReadBulletTraceResultsSeh(traceRes, &pod) != 0) {
                 const auto listeners = se::proj_v2::SnapshotListeners(se::proj_v2::WeaponEventKind::BulletImpact);
                 const char* weapName = (weapVariantDef && weapVariantDef->szInternalName)
                     ? weapVariantDef->szInternalName : "";
@@ -523,14 +523,14 @@ static int __cdecl Bullet_Process_Impl(gentity_s* attacker,
 __declspec(naked) void hk_Bullet_Process_Naked() {
     __asm {
         // Bullet_Process __usercall: eax = attacker, [esp+0x04..0x1C] = 7 stack args, caller cleans 0x1C
-        push [esp + 0x1C] // processFx
-        push [esp + 0x1C] // outImpactFlags
-        push [esp + 0x1C] // gameTime
-        push [esp + 0x1C] // dFlags
-        push [esp + 0x1C] // weapVariantDef
-        push [esp + 0x1C] // br
-        push [esp + 0x1C] // bp
-        push eax          // attacker
+        push dword ptr [esp + 0x1C] // processFx
+        push dword ptr [esp + 0x1C] // outImpactFlags
+        push dword ptr [esp + 0x1C] // gameTime
+        push dword ptr [esp + 0x1C] // dFlags
+        push dword ptr [esp + 0x1C] // weapVariantDef
+        push dword ptr [esp + 0x1C] // traceRes
+        push dword ptr [esp + 0x1C] // fireParams
+        push eax                    // attacker
         call Bullet_Process_Impl
         add esp, 0x20
         ret

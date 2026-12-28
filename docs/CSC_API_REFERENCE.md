@@ -1,6 +1,6 @@
 # LinkerMod-SE CSC (Client Script) API Reference
 
-LinkerMod-SE exposes **200 client CSC functions** and **9 client methods**, plus client-side `ReplaceFunc`, chainable `HookFunc`/`CallOriginal`, live `se_reloadscript` hot-reload, Dear ImGui `SE_UI_*` widgets, autoloaded `.csc` scripts, and the reliable 64 KiB Co-op Server <-> Client Network Message Bus.
+LinkerMod-SE exposes **350 client CSC functions** and **10 client methods**, plus client-side `ReplaceFunc`, chainable `HookFunc`/`CallOriginal`, live `se_reloadscript` hot-reload, Dear ImGui `SE_UI_*` widgets, autoloaded `.csc` scripts, and the reliable 64 KiB Co-op Server <-> Client Network Message Bus.
 
 ## 1. Client Script Autoload Lifecycle
 

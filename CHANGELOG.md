@@ -2,10 +2,13 @@
 
 All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https://github.com/Nukem9/LinkerMod) (`72ee05b`).
 
-## [2.1.0] - Unreleased
+## [2.1.0] - 2026-12-27
 
 ### Fixed
 - **Universal Steam CEG & 4GB LAA Retail Verification:** Replaced whole-file `BlackOps.exe` SHA-256 gating with PE header invariant checks (`Machine=0x014C`, `ImageBase=0x00400000`, `TimeDateStamp=0x4E601011`, `AddressOfEntryPoint=0x0056DA57`, `SizeOfImage=0x04277000`, German binary exclusion) plus 4 retail engine code/data memory anchors (`Com_Init` arena site, `DB_InitAssetEntryPool`, `CL_ParseSnapshot`, and `g_poolSize[0..7]`). Every legitimate Steam CEG copy (including 4GB LAA-patched executables) now receives full XAsset pool expansion (all 23 pools, including 254 weapons), the 64 MiB script compiler arena, and all runtime guards while still failing closed on modified or unsupported binaries.
+- **Persistent Lighting Handle Storage for Client Entities:** Replaced stack-local `cachedLightingHandle` pointers passed to retail `R_AddXModelToScene` (`0x006B2A70`) with persistent 64-byte-aligned per-slot storage so asynchronous lighting worker threads never dereference reclaimed stack memory when rendering large client-entity scenes.
+- **`Bullet_Process` Detour Stack Alignment:** Renamed the inline-assembly parameter `bp` to `fireParams` inside `CallBulletProcessOriginal` so MSVC x86 inline assembly pushes the 32-bit pointer rather than the 16-bit `BP` register (`66 55`).
+- **Crash Report Flush Ordering:** Flush `crash_<timestamp>.txt` (including native registers, stack trace, and active GSC `file:line:col` provenance) and `linkermod-se.log` immediately before invoking `MiniDumpWriteDump` (`MiniDumpNormal`) so actionable text diagnostics are always persisted cleanly on disk.
 
 ### Added
 - **Zero-Rebuild Runtime Asset Overrides:**

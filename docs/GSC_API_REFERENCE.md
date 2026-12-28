@@ -1,6 +1,6 @@
 # LinkerMod-SE GSC API Reference
 
-LinkerMod-SE exposes **277 server GSC functions** and **63 server entity/player/actor/HUD methods** without modifying stock BO1 `.gsc` scripts. All behavior-altering hooks remain dormant on vanilla and legacy mods until opted in.
+LinkerMod-SE exposes **470 server GSC functions** and **77 server entity/player/actor/HUD methods** without modifying stock BO1 `.gsc` scripts. All behavior-altering hooks remain dormant on vanilla and legacy mods until opted in.
 
 ## 1. Mod Manifest (`mods/<active_mod>/lmse.json`) & Loose Script Autoload
 
@@ -34,8 +34,8 @@ Place an optional `lmse.json` at your mod root to declare minimum LinkerMod-SE v
 ## 2. Introspection, VM Provenance & Function Detours
 
 ### Functions
-- `SE_GetVersion()` -> int packed version (`major * 10000 + minor * 100 + patch`, e.g. `10000` for `1.0.0`)
-- `SE_GetVersionString()` -> string (e.g. `"1.0.0"`)
+- `SE_GetVersion()` -> int packed version (`major * 10000 + minor * 100 + patch`, e.g. `20100` for `2.1.0`)
+- `SE_GetVersionString()` -> string (e.g. `"2.1.0"`)
 - `SE_HasFeature(featureName)` -> bool (`1` if supported, e.g. `"native_plugins"`, `"script_extender"`, `"coop_netbus"`)
 - `SE_HasPlugin(pluginName)` -> bool (`1` if a native plugin with that name is currently loaded)
 - `BuiltinFunctionExists(name)` -> bool

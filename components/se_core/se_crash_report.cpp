@@ -207,30 +207,6 @@ void HandleUnhandledException(PEXCEPTION_POINTERS exception_info, HMODULE game_m
                 report << buf;
             }
         }
-
-        if (se::GetConfig().enable_crash_dumps) {
-            auto pWriteDump = reinterpret_cast<decltype(&MiniDumpWriteDump)>(
-                GetProcAddress(dbg_help, "MiniDumpWriteDump"));
-            if (pWriteDump) {
-                std::error_code ec;
-                std::filesystem::create_directories(crash_dir, ec);
-                const std::filesystem::path dmp_path = crash_dir / ("crash_" + stamp + ".dmp");
-                HANDLE hFile = CreateFileW(dmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
-                                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (hFile != INVALID_HANDLE_VALUE) {
-                    MINIDUMP_EXCEPTION_INFORMATION mei{};
-                    mei.ThreadId = GetCurrentThreadId();
-                    mei.ExceptionPointers = exception_info;
-                    mei.ClientPointers = FALSE;
-                    const auto dump_type = static_cast<MINIDUMP_TYPE>(
-                        MiniDumpWithIndirectlyReferencedMemory | MiniDumpScanMemory);
-                    const BOOL wrote = pWriteDump(GetCurrentProcess(), GetCurrentProcessId(),
-                                                  hFile, dump_type, &mei, nullptr, nullptr);
-                    CloseHandle(hFile);
-                    report << "\nMinidump: " << dmp_path.string() << (wrote ? " (ok)\n" : " (failed)\n");
-                }
-            }
-        }
     }
 
     if (auto vm_fn = g_vm_stack_provider.load(std::memory_order_acquire)) {
@@ -240,6 +216,9 @@ void HandleUnhandledException(PEXCEPTION_POINTERS exception_info, HMODULE game_m
         }
     }
 
+    // Flush the readable crash report to disk BEFORE MiniDumpWriteDump so we always
+    // preserve the exact module+offset, registers, stack trace, and active VM stack
+    // even if DbgHelp stalls or the process is terminated during minidump capture.
     const std::string full_text = report.str();
     {
         std::error_code ec;
@@ -254,6 +233,35 @@ void HandleUnhandledException(PEXCEPTION_POINTERS exception_info, HMODULE game_m
                    ExceptionCodeName(code), DescribeModuleOffset(fault_addr).c_str(),
                    txt_path.string().c_str());
         log::Flush();
+    }
+
+    if (dbg_help && se::GetConfig().enable_crash_dumps) {
+        auto pWriteDump = reinterpret_cast<decltype(&MiniDumpWriteDump)>(
+            GetProcAddress(dbg_help, "MiniDumpWriteDump"));
+        if (pWriteDump) {
+            std::error_code ec;
+            std::filesystem::create_directories(crash_dir, ec);
+            const std::filesystem::path dmp_path = crash_dir / ("crash_" + stamp + ".dmp");
+            HANDLE hFile = CreateFileW(dmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                MINIDUMP_EXCEPTION_INFORMATION mei{};
+                mei.ThreadId = GetCurrentThreadId();
+                mei.ExceptionPointers = exception_info;
+                mei.ClientPointers = FALSE;
+                const BOOL wrote = pWriteDump(GetCurrentProcess(), GetCurrentProcessId(),
+                                              hFile, MiniDumpNormal, &mei, nullptr, nullptr);
+                CloseHandle(hFile);
+                if (wrote) {
+                    const std::filesystem::path txt_path = crash_dir / ("crash_" + stamp + ".txt");
+                    std::ofstream out(txt_path, std::ios::out | std::ios::app);
+                    if (out.is_open()) {
+                        out << "\nMinidump: " << dmp_path.string() << " (ok)\n";
+                        out.flush();
+                    }
+                }
+            }
+        }
     }
 
     if (out_summary && out_summary_size > 0) {

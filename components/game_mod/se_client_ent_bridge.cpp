@@ -139,6 +139,12 @@ std::unordered_map<std::string, XModel*> g_xmodelCache;
 std::unordered_map<std::string, std::uint16_t> g_tagAtomCache;
 std::atomic<bool> g_hasRenderCacheEntries{false};
 
+// Persistent non-stack lighting handles for R_AddXModelToScene (0x006B2A70),
+// which stores arg4 as a raw pointer in sceneModel->cachedLightingHandle (+0x34)
+// and dereferences it asynchronously on lighting worker threads during R_RenderScene.
+alignas(64) std::uint16_t g_rigidLightingHandles[se::client_ents::kMaxClientEnts]{};
+std::uint32_t g_rigidLightingEntityIds[se::client_ents::kMaxClientEnts]{};
+
 std::mutex g_triggerEventMutex;
 std::vector<se::client_ents::RadiusTriggerEvent> g_pendingTriggerEvents;
 std::atomic<std::uint32_t> g_pendingTriggerCount{0u};
@@ -624,6 +630,8 @@ void FreeAllRenderCacheResources() {
     g_renderCache.clear();
     g_xmodelCache.clear();
     g_tagAtomCache.clear();
+    std::memset(g_rigidLightingHandles, 0, sizeof(g_rigidLightingHandles));
+    std::memset(g_rigidLightingEntityIds, 0, sizeof(g_rigidLightingEntityIds));
     g_hasRenderCacheEntries.store(false, std::memory_order_release);
 }
 
@@ -1222,12 +1230,13 @@ void SE_ClientEntsSubmitToScene(const float viewOrigin[3], float dtSec) {
 
         if (!item.NeedsDObjPath()) {
             if (modelBudget == 0u) continue;
-            std::uint16_t lightingHandle = item.cachedLightingHandle;
-            if (TrySubmitXModelSeh(xmodel, item.origin, item.angles, item.scale, &lightingHandle) != 0) {
+            const std::size_t slotIdx = static_cast<std::size_t>(item.id & se::client_ents::kSlotIndexMask);
+            if (g_rigidLightingEntityIds[slotIdx] != item.id) {
+                g_rigidLightingEntityIds[slotIdx] = item.id;
+                g_rigidLightingHandles[slotIdx] = 0u;
+            }
+            if (TrySubmitXModelSeh(xmodel, item.origin, item.angles, item.scale, &g_rigidLightingHandles[slotIdx]) != 0) {
                 --modelBudget;
-                if (lightingHandle != item.cachedLightingHandle) {
-                    se::client_ents::UpdateCachedLightingHandle(item.id, lightingHandle);
-                }
             }
             continue;
         }
@@ -1363,6 +1372,8 @@ void SE_ShutdownClientEnts(scriptInstance_t inst) {
     }
 
     FreeAllRenderCacheResources();
+    std::memset(g_rigidLightingHandles, 0, sizeof(g_rigidLightingHandles));
+    std::memset(g_rigidLightingEntityIds, 0, sizeof(g_rigidLightingEntityIds));
     se::client_ents::ResetAll();
     g_lastRenderTickMs.store(0u, std::memory_order_release);
 }
