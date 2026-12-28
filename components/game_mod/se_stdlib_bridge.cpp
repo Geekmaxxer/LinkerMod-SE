@@ -164,7 +164,8 @@ se::json::JsonValue ReadVmUnionToJson(scriptInstance_t inst, int valType, Variab
             return se::json::JsonValue::MakeNull();
         }
         const unsigned int objType = se::vm::GetObjectType(inst, objId);
-        if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct) {
+        if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct &&
+            objType != se::vm::kObjTypeObject) {
             return se::json::JsonValue::MakeNull();
         }
         visited.insert(objId);

@@ -1361,7 +1361,8 @@ std::vector<std::string> ReadStringListArg(scriptInstance_t inst, unsigned int i
     if (t == se::vm::kVarPointer) {
         const unsigned int objId = se::vm::GetObject(idx, inst);
         const unsigned int objType = (objId != 0u) ? se::vm::GetObjectType(inst, objId) : 0u;
-        if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct) {
+        if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct &&
+            objType != se::vm::kObjTypeObject) {
             return out;
         }
         std::vector<se::vm::ChildVarEntry> children;
@@ -1752,7 +1753,8 @@ void __cdecl Builtin_SE_UI_SetTheme() {
     if (t0 == se::vm::kVarPointer) {
         const unsigned int objId = se::vm::GetObject(0, Inst);
         const unsigned int objType = (objId != 0u) ? se::vm::GetObjectType(Inst, objId) : 0u;
-        if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct) {
+        if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct &&
+            objType != se::vm::kObjTypeObject) {
             se::vm::AddInt(0, Inst);
             return;
         }

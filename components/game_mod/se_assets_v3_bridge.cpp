@@ -1007,7 +1007,8 @@ void __cdecl Builtin_SE_CreateWeaponProfile() {
     } else if (argType == se::vm::kVarPointer) {
         const unsigned int objId = se::vm::GetObject(1u, Inst);
         const unsigned int objType = se::vm::GetObjectType(Inst, objId);
-        if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct) {
+        if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct &&
+            objType != se::vm::kObjTypeObject) {
             se::vm::AddBool(false, Inst);
             return;
         }

@@ -853,7 +853,8 @@ bool ApplySetProjectileBehavior(gentity_s* projEnt, unsigned int propsParamIdx) 
 
     const unsigned int objId = se::vm::GetObject(propsParamIdx, inst);
     const unsigned int objType = se::vm::GetObjectType(inst, objId);
-    if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct) {
+    if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct &&
+        objType != se::vm::kObjTypeObject) {
         return false;
     }
 

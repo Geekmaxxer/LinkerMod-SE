@@ -202,7 +202,8 @@ bool TryGetVectorParam(unsigned int idx, scriptInstance_t inst, float outVec[3])
 bool IsArrayOrStructObject(scriptInstance_t inst, unsigned int objId) {
     if (objId == 0u) return false;
     const unsigned int objType = se::vm::GetObjectType(inst, objId);
-    return objType == se::vm::kObjTypeArray || objType == se::vm::kObjTypeStruct;
+    return objType == se::vm::kObjTypeArray || objType == se::vm::kObjTypeStruct ||
+           objType == se::vm::kObjTypeObject;
 }
 
 float GetParamNumber(unsigned int idx, scriptInstance_t inst, float fallback = 0.0f) {

@@ -1061,11 +1061,10 @@ void FillVarInfoFromChild(scriptInstance_t inst, const se::vm::ChildVarEntry& ch
 
     if (child.isIntKey) {
         std::snprintf(out.name, sizeof(out.name), "%d", child.intKey);
-    } else if (child.isStringKey && !child.stringKey.empty() && IsLikelyCString(child.stringKey.c_str())) {
-        CopyTruncated(out.name, sizeof(out.name), child.stringKey.c_str());
     } else {
-        // T5 entity/struct child rawName values are canonical field IDs; resolve via canonicalStrings first
-        // so unrelated SL strings (e.g. debug source lines) at the same numeric index are never misread as keys.
+        // T5 entity/struct/local child rawName values are canonical field IDs; resolve via
+        // canonicalStrings FIRST so unrelated SL strings (e.g. developer source lines) at the
+        // same numeric index in child.stringKey never shadow the real field identifier.
         if (canonicalRevCache && child.rawName > 0u && child.rawName < 65536u) {
             if (canonicalRevCache->empty()) {
                 *canonicalRevCache = BuildCanonicalReverseMap(inst);
@@ -1079,6 +1078,10 @@ void FillVarInfoFromChild(scriptInstance_t inst, const se::vm::ChildVarEntry& ch
                     }
                 }
             }
+        }
+        if (!out.name[0] && child.isStringKey && !child.stringKey.empty() &&
+            IsValidFieldIdentifier(child.stringKey.c_str())) {
+            CopyTruncated(out.name, sizeof(out.name), child.stringKey.c_str());
         }
         if (!out.name[0] && child.rawName > 0u && child.rawName < 65536u) {
             const char* direct = se::vm::SL_ConvertToString(child.rawName, inst);
@@ -1112,7 +1115,8 @@ void FillVarInfoFromChild(scriptInstance_t inst, const se::vm::ChildVarEntry& ch
         const unsigned int objId = child.u.pointerValue;
         if (objId != 0u) {
             const unsigned int objType = se::vm::GetObjectType(inst, objId);
-            if (objType == se::vm::kObjTypeArray || objType == se::vm::kObjTypeStruct) {
+            if (objType == se::vm::kObjTypeArray || objType == se::vm::kObjTypeStruct ||
+                objType == se::vm::kObjTypeObject) {
                 std::vector<se::vm::ChildVarEntry> sub;
                 if (se::vm::ReadArrayOrStructChildren(inst, objId, sub)) {
                     out.arraySize = static_cast<std::uint32_t>(sub.size());

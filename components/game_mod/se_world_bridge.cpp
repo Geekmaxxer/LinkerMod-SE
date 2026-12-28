@@ -1017,9 +1017,35 @@ void __cdecl GScr_SE_SpawnProjectile() {
     }
 
     gentity_s* ownerEnt = &g_entities[kDefaultWorldEntNum];
-    if (argc >= 4u && se::vm::IsDefined(3, SCRIPTINSTANCE_SERVER)) {
+    gentity_s* targetEnt = nullptr;
+
+    // Support both (weapon, origin, velocityVec[, owner[, target]]) and
+    // (weapon, origin, dirVec, speedNum[, owner[, target]]).
+    unsigned int ownerIdx = 3u;
+    unsigned int targetIdx = 4u;
+    if (argc >= 4u) {
+        const int t3 = se::vm::GetType(3, SCRIPTINSTANCE_SERVER);
+        if (t3 == se::vm::kVarFloat || t3 == se::vm::kVarInteger) {
+            float speed = 0.0f;
+            if (!TryGetFiniteFloatParam(3, SCRIPTINSTANCE_SERVER, speed) || speed < 0.0f) {
+                se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
+                return;
+            }
+            const float vSq = velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2];
+            if (vSq > 1e-6f && speed > 0.0f) {
+                const float scale = speed / std::sqrt(vSq);
+                velocity[0] *= scale;
+                velocity[1] *= scale;
+                velocity[2] *= scale;
+            }
+            ownerIdx = 4u;
+            targetIdx = 5u;
+        }
+    }
+
+    if (argc > ownerIdx && se::vm::IsDefined(ownerIdx, SCRIPTINSTANCE_SERVER)) {
         scr_entref_t ref{};
-        if (!TryGetEntityRefParam(3, SCRIPTINSTANCE_SERVER, ref) ||
+        if (!TryGetEntityRefParam(ownerIdx, SCRIPTINSTANCE_SERVER, ref) ||
             ref.classnum != 0u || ref.entnum >= MAX_GENTITIES ||
             !IsEntityInUse(static_cast<int>(ref.entnum))) {
             se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);
@@ -1028,10 +1054,9 @@ void __cdecl GScr_SE_SpawnProjectile() {
         ownerEnt = &g_entities[ref.entnum];
     }
 
-    gentity_s* targetEnt = nullptr;
-    if (argc >= 5u && se::vm::IsDefined(4, SCRIPTINSTANCE_SERVER)) {
+    if (argc > targetIdx && se::vm::IsDefined(targetIdx, SCRIPTINSTANCE_SERVER)) {
         scr_entref_t ref{};
-        if (!TryGetEntityRefParam(4, SCRIPTINSTANCE_SERVER, ref) ||
+        if (!TryGetEntityRefParam(targetIdx, SCRIPTINSTANCE_SERVER, ref) ||
             ref.classnum != 0u || ref.entnum >= MAX_GENTITIES ||
             !IsEntityInUse(static_cast<int>(ref.entnum))) {
             se::vm::AddUndefined(SCRIPTINSTANCE_SERVER);

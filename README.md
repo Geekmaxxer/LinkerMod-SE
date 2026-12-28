@@ -8,7 +8,7 @@ Upstream LinkerMod opened the door to custom maps and mods in Black Ops 1, but i
 
 ## What Changed Compared to Upstream LinkerMod
 
-| Area | Upstream LinkerMod (`72ee05b`) | LinkerMod-SE (`v2.1.0`) |
+| Area | Upstream LinkerMod (`72ee05b`) | LinkerMod-SE (`v2.1.1`) |
 | --- | --- | --- |
 | **Retail Steam Compatibility** | Fixed binary expectations | **Universal Steam CEG & 4GB LAA compatible** via PE invariants + retail code/data anchors (works across all legitimate per-account Steam `BlackOps.exe` builds, while failing closed on unsupported binaries) |
 | **Backwards Compatibility** | Baseline | 100% drop-in compatible with upstream LinkerMod mods, v1.0.x/v2.0.0 mods, and `LMSE_API_VERSION = 1` & `2` native plugins; all new hooks stay dormant until a mod opts in |

@@ -1372,7 +1372,8 @@ void __cdecl Builtin_SE_WorldDrawRibbon() {
     }
     const unsigned int arrObj = se::vm::GetObject(0u, Inst);
     const unsigned int objType = (arrObj != 0u) ? se::vm::GetObjectType(Inst, arrObj) : 0u;
-    if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct) {
+    if (objType != se::vm::kObjTypeArray && objType != se::vm::kObjTypeStruct &&
+        objType != se::vm::kObjTypeObject) {
         se::vm::AddInt(0, Inst);
         return;
     }

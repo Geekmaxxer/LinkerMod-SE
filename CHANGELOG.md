@@ -2,6 +2,26 @@
 
 All notable changes in **LinkerMod-SE** compared to upstream [LinkerMod](https://github.com/Nukem9/LinkerMod) (`72ee05b`).
 
+## [2.1.1] - 2026-12-28
+
+Stability, memory-safety, concurrency, compatibility, and defect-hardening release across the runtime, renderer, networking, audio DSP, debugger, plugin host, and script bridges (`LMSE_API_VERSION = 3` unchanged; full `v1` + `v2` + `v3` binary plugin compatibility preserved).
+
+### Fixed
+- **Retail 2-Slot Spotlight Buffer Overflow (`R_AddDynamicSpotLight`):** Clamped dynamic spotlight writes to the retail 2-slot `scene.dynamicSpotLights` array at `0x03ACDF18` (preventing heap/BSS corruption beyond index 1), preserving weapon-attached spotlights cleanly across scene frames.
+- **Client-Thread NetBus Race (`EXE_LOSTRELIABLECOMMANDS`):** Moved outbound client-to-server chunked NetBus command draining out of `SV_PostFrame` (server thread) into `SE_CoopTickClient` on the client main thread inside `CL_FinishMove`, eliminating the race on `clc.reliableSequence` (`0x028D9F20`) with `CL_WritePacket` and adding per-server-tick reliable-command pacing so sustained 64 KiB bursts complete cleanly without dropped commands.
+- **High-FPS Poll-Loop Delta & Doppler Timing (`hk_SV_MapRestart`):** Replaced hardcoded `0.05s` frame deltas inside `hk_SV_MapRestart` with clamped `steady_clock` wall-clock deltas for client entities, custom projectiles, and 3D Audio Engine v3, and added a 20 Hz step accumulator in `SE_AudioV3UpdateOnGameFrame` so 10-20 Hz scripted 3D emitters preserve accurate Doppler pitch shifts at 250+ FPS.
+- **`SpawnStruct()` Runtime Type Handling (`VAR_OBJECT` `0x11`):** Accepted `VAR_OBJECT` (`0x11`) alongside `VAR_ARRAY` and `VAR_STRUCT` across 7 script bridges (`se_assets_v3_bridge`, `se_debug_bridge`, `se_gameplay_bridge`, `se_geom3d_bridge`, `se_projectile_v2_bridge`, `se_stdlib_bridge`, `se_ui_bridge`) so `SpawnStruct()` descriptors work reliably with `SE_CreateWeaponProfile` and related struct-taking builtins.
+- **Canonical Entity Field Inspection Under `developer 1`:** Prioritized `gScrCompilePub[inst].canonicalStrings` reverse lookup before `child.isStringKey` in `FillVarInfoFromChild` (`se_debug_bridge.cpp`) so `developer 1` source-line SL strings cannot shadow entity or struct field names during live debugging.
+- **VM Debugger `IsDefined`, Stepping & SEH Deadlock Safety:** Fixed `se::vm::IsDefined` binding, hardened breakpoint stepping and entity inspection, and added automatic `RequestEmergencyResume()` in `DebuggerState::DispatchBreakpointHit` if an `OnBreakpointHit` plugin callback faults under SEH and leaves zero remaining listeners (preventing permanent VM pause deadlocks).
+- **Plugin SEH Isolation & Canonical Fault Reporting:** Hardened SEH guards across all 21 plugin callback paths (`OnLoad`, `OnUnload`, `OnMapLoad`, `OnMapShutdown`, `OnPreMapRestart`, `OnFrameTick`, `OnD3D9Present`, `OnImGuiDraw`, `OnPmovePre`/`Post`, `OnCalcView`, `OnCalcViewmodel`, `OnBulletFire`, `OnNetMessage`, `OnBreakpointHit`, `OnConsoleOutput`, `OnScriptReload`, GSC/CSC builtins, divide-by-zero, and custom commands) and removed duplicate error logging on `OnImGuiDraw` eviction so only the faulted plugin is cleanly evicted while BO1 and healthy sibling plugins continue uninterrupted.
+- **`SE_SpawnProjectile` Speed Overload Restoration:** Restored the `(weapon, origin, dirVec, speed[, owner[, target]])` argument form alongside `(weapon, origin, velocityVec[, owner[, target]])` in `GScr_SE_SpawnProjectile`.
+- **Parsers, Sandbox FS, Audio DSP, NavMesh & D3D9 Hardening:**
+  - Validated SFNT/TTC font tables before passing buffers to `stb_truetype`; hardened RFC 8259 JSON recursion bounds and iterative destruction against stack overflow; fixed UTF-8 wide-path conversion and Windows reserved device-name checks in sandboxed `userdata/` File I/O.
+  - Hardened `stb_vorbis`, biquad/reverb/occlusion/Doppler audio DSP, Detour NavMesh queries, `BG_Pmove` v2, and RTT cameras against `NaN`/`Inf`, zero-length vectors, and malformed binary inputs while preserving 0 heap allocations on the audio DSP thread.
+  - Hardened D3D9 resource lifecycle across repeated `vid_restart`, resolution changes, Alt-Tab focus loss, and ESC pause cycling with RTT cameras, multi-pass HLSL shaders, live `.hlsl` hot-watch, ImGui, 3D outlines, spotlights, animated images, and `.ttf` fonts active simultaneously.
+  - Hardened `winmm.dll` proxy initialization and crash report archiving (`crash_<timestamp>.txt` + minidump persistence).
+  - Hardened all ~907 GSC and CSC builtins against hostile wrong-type, freed-entity, out-of-range, `NaN`, and invalid-name arguments.
+
 ## [2.1.0] - 2026-12-27
 
 ### Fixed
