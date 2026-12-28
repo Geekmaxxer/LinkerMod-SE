@@ -2190,9 +2190,6 @@ void SE_UiRenderFrame(IDirect3DDevice9* device) {
             DWORD excCode = 0u;
             const void* excAddr = nullptr;
             if (!SehInvokePluginUiCb(entry.fn, g_imguiCtx, &info, entry.user_data, &excCode, &excAddr)) {
-                se::log::Error("ui", "plugin UI draw callback handle=%u pluginId=%u faulted exc=0x%08lX addr=0x%p",
-                               entry.handle, entry.pluginId,
-                               static_cast<unsigned long>(excCode), excAddr);
                 se::ui::UnregisterPluginCallback(entry.handle);
                 SE_MarkPluginFaultedWithAddress(entry.pluginId, "OnImGuiDraw",
                                                 static_cast<unsigned long>(excCode), excAddr);

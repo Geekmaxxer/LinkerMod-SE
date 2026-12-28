@@ -688,13 +688,26 @@ void DebuggerState::DispatchBreakpointHit(int inst, std::uint32_t bpId, const ch
     }
     const char* safeFile = file ? file : "";
     std::vector<std::uint32_t> faultedPlugins;
+    bool anyFaulted = false;
     for (const auto& tap : snapshot) {
         if (!tap.cb) continue;
         if (ContainsPluginId(faultedPlugins, tap.pluginId)) continue;
         TapExceptionInfo exc{};
         if (!SehInvokeBpTap(tap.cb, static_cast<int32_t>(inst), bpId, safeFile, line, column, tap.userData, &exc)) {
+            anyFaulted = true;
             if (tap.pluginId != 0u) faultedPlugins.push_back(tap.pluginId);
             HandleTapFault(tap.handle, tap.pluginId, "OnBreakpointHit", exc.code, exc.address);
+        }
+    }
+    if (anyFaulted) {
+        bool remainingTaps = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            remainingTaps = !bp_taps_.empty();
+        }
+        if (!remainingTaps) {
+            // No debugger callback remains to call Continue(); auto-resume so the VM never deadlocks.
+            RequestEmergencyResume();
         }
     }
 }
