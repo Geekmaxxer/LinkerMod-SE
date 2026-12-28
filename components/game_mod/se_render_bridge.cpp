@@ -1657,7 +1657,12 @@ void __cdecl hk_R_RenderScene(refdef_s* refdef, int frameTime) {
         if (const SeWorldLightsFn worldLightsCb = g_worldLightsCb.load(std::memory_order_acquire)) {
             worldLightsCb();
         }
-        SE_ClientEntsSubmitToScene(refdef->vieworg, 0.016f);
+        // Retail BlackOps.exe refdef_s::vieworg is at +0x20 (verified in se_render_v3_bridge.cpp,
+        // se_audio_v3_bridge.cpp, and se_gameplay_bridge.cpp); upstream r_scene.h omits fov_y at +0x1C.
+        constexpr std::size_t kRetailRefdefViewOrgOff = 0x20u;
+        const auto* retailViewOrg = reinterpret_cast<const float*>(
+            reinterpret_cast<const std::uint8_t*>(refdef) + kRetailRefdefViewOrgOff);
+        SE_ClientEntsSubmitToScene(retailViewOrg, 0.016f);
 
         const bool hasHl = se::overlay::HasEntityHighlights();
         if (hasHl || g_hasActiveOutlineDraws.load(std::memory_order_relaxed)) {
